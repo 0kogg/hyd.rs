@@ -1,3 +1,4 @@
+pub mod campaign_icons;
 pub mod encode;
 pub mod graph;
 pub mod template;
@@ -7,8 +8,10 @@ pub mod view;
 use std::collections::HashMap;
 
 use image::RgbaImage;
-use risk_core::{Game, TerritoryType};
+use risk_core::{Feature, Game, TerritoryType};
 use risk_map::RkmMetadata;
+
+pub use campaign_icons::{draw_campaign_icons, draw_campaign_rails};
 
 pub use encode::{downscale, encode_png, golden_pixel_hash, MAP_TARGET_WIDTH};
 pub use graph::render_alliance_graph_png;
@@ -85,7 +88,26 @@ pub fn render_game_png_with_supply(
         }
     }
 
-    template.draw_text_layer(&mut rgba);
+    if game.is_feature_enabled(Feature::Campaign) && !game.campaign.is_empty() {
+        let centroids = template.territory_centroids();
+        draw_campaign_rails(
+            &mut rgba,
+            template.width,
+            template.height,
+            &game.campaign,
+            &centroids,
+        );
+        template.draw_text_layer(&mut rgba);
+        draw_campaign_icons(
+            &mut rgba,
+            template.width,
+            template.height,
+            &game.campaign,
+            &centroids,
+        );
+    } else {
+        template.draw_text_layer(&mut rgba);
+    }
 
     let players: Vec<_> = game.players.iter().cloned().collect();
     draw_dynamic_game_ui(
@@ -204,5 +226,94 @@ mod tests {
         let pop_img = image::load_from_memory(&pop_png).unwrap();
         assert_eq!(pop_img.width(), 400);
         assert_eq!(pop_img.height(), 400);
+    }
+
+    #[test]
+    fn renders_campaign_icons_rails_and_unsupplied_hatch() {
+        let root = repo_root();
+        let rkm_bytes = std::fs::read(root.join("res/maps/europe.rkm")).unwrap();
+        let rkm = decode_rkm(&rkm_bytes).unwrap();
+        let template = MapRenderTemplate::build(&rkm).unwrap();
+        let meta: RkmMetadata = serde_json::from_slice(
+            &std::fs::read(root.join("res/maps/metadata/europe.json")).unwrap(),
+        )
+        .unwrap();
+        let save: LegacySave = serde_json::from_slice(
+            &std::fs::read(root.join("src/test/resources/fixtures/conquest.json")).unwrap(),
+        )
+        .unwrap();
+        let mut game = Game::from_legacy_save(save).unwrap();
+        game.feature_flags.push(risk_core::LegacyFeatureFlag {
+            feature: Feature::Campaign,
+            enabled: true,
+        });
+        game.campaign.settlements.insert(
+            "10L".to_owned(),
+            risk_core::SettlementState {
+                tier: risk_core::SettlementTier::Metropolis,
+                turns_held: 0,
+            },
+        );
+        game.campaign.settlements.insert(
+            "12F".to_owned(),
+            risk_core::SettlementState {
+                tier: risk_core::SettlementTier::City,
+                turns_held: 0,
+            },
+        );
+        game.campaign.buildings.insert(
+            "10L".to_owned(),
+            risk_core::BuildingState {
+                kind: risk_core::BuildingKind::Factory,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.campaign.buildings.insert(
+            "11L".to_owned(),
+            risk_core::BuildingState {
+                kind: risk_core::BuildingKind::Airport,
+                level: 1,
+                damaged: true,
+            },
+        );
+        game.campaign.buildings.insert(
+            "12F".to_owned(),
+            risk_core::BuildingState {
+                kind: risk_core::BuildingKind::Fort,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.campaign.buildings.insert(
+            "11F".to_owned(),
+            risk_core::BuildingState {
+                kind: risk_core::BuildingKind::AntiAir,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.campaign
+            .rails
+            .insert(risk_core::CampaignState::normalize_rail("10L", "11L"));
+        let mut unsupplied = std::collections::BTreeSet::new();
+        unsupplied.insert("11F".to_owned());
+
+        let mut typo = TypographyEngine::new(&root.join("res/font"));
+        let png = render_game_png_with_supply(
+            &game,
+            &rkm.display_name,
+            &template,
+            &meta,
+            None,
+            &mut typo,
+            Some(&unsupplied),
+        )
+        .expect("render campaign");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() > 20_000);
+        let out_dir = root.join("heydan-rs/spike-out");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let _ = std::fs::write(out_dir.join("campaign-europe.png"), &png);
     }
 }

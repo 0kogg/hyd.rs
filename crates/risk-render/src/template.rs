@@ -173,6 +173,33 @@ impl MapRenderTemplate {
         self.territories.contains_key(id)
     }
 
+    /// Computes integer pixel centroids `(x, y)` for every territory in this template.
+    pub fn territory_centroids(&self) -> HashMap<String, (i32, i32)> {
+        let mut out = HashMap::with_capacity(self.territories.len());
+        for (id, comps) in &self.territories {
+            let mut sx = 0u64;
+            let mut sy = 0u64;
+            let mut count = 0u64;
+            for comp in comps {
+                for &span in &comp.spans {
+                    let y = unpack_y(span) as u64;
+                    let x_start = unpack_x_start(span) as u64;
+                    let len = unpack_len(span) as u64;
+                    if len == 0 {
+                        continue;
+                    }
+                    sx += (x_start + len / 2) * len;
+                    sy += y * len;
+                    count += len;
+                }
+            }
+            if let (Some(cx), Some(cy)) = (sx.checked_div(count), sy.checked_div(count)) {
+                out.insert(id.clone(), (cx as i32, cy as i32));
+            }
+        }
+        out
+    }
+
     /// Paints a regular territory onto an RGBA pixel slice using precomputed horizontal spans.
     pub fn fill_territory(&self, rgba: &mut [u8], id: &str, fill: [u8; 4]) {
         let Some(components) = self.territories.get(id) else {

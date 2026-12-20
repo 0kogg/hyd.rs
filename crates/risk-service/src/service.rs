@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
-use risk_core::{compute_all_unsupplied, Feature, Game, LegacySave};
+use risk_core::{compute_all_unsupplied_with_campaign, Feature, Game, LegacySave};
 use risk_map::{
     decode_any_map, read_any_display_name, AdjacencyTable, AnyMap, Biome, RkmMap, RkmMetadata,
 };
@@ -184,7 +184,11 @@ impl GameService {
                     .lock()
                     .map_err(|_| "typography mutex poisoned".to_owned())?;
                 let unsupplied = if game.is_feature_enabled(Feature::Campaign) {
-                    Some(compute_all_unsupplied(&game.claims, &bundle.adjacency))
+                    Some(compute_all_unsupplied_with_campaign(
+                        &game.claims,
+                        &bundle.adjacency,
+                        Some(&game.campaign),
+                    ))
                 } else {
                     None
                 };

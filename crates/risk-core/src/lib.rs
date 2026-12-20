@@ -4,8 +4,14 @@ pub mod legacy;
 pub mod palettes;
 
 pub use campaign::{
-    biome_defense_bonus, compute_all_unsupplied, compute_supply_status, tick_nation_supply,
-    CampaignAttack, CampaignState, SupplyStatus, MAX_DEFENSE_SIDES, SUPPLY_COLLAPSE_TURNS,
+    biome_defense_bonus, compute_all_unsupplied, compute_all_unsupplied_with_campaign,
+    compute_supply_status, compute_supply_status_with_campaign, execute_bombing_strike,
+    on_territory_captured, tick_nation_campaign_turn, tick_nation_supply, BuildingKind,
+    BuildingState, CampaignAttack, CampaignState, CampaignTurnReport, NationEconomy,
+    SettlementState, SettlementTier, StrikeOutcome, SupplyStatus, BOMBER_FUNDS_COST,
+    BOMBER_MANPOWER_COST, CITY_FUNDS_COST, MAX_ATTACK_SIDES, MAX_DEFENSE_SIDES,
+    METROPOLIS_FUNDS_COST, RAIL_FUNDS_COST, RAIL_MANPOWER_COST, SETTLEMENT_AUTO_UPGRADE_TURNS,
+    SUPPLY_COLLAPSE_TURNS, TOWN_FUNDS_COST,
 };
 
 pub use game::{
@@ -505,12 +511,13 @@ mod tests {
         assert!(st.unsupplied.contains("C"));
         assert!(st.unsupplied.contains("D"));
 
-        // Protect D (Airport); C must collapse after 3 ticks while D stays owned.
+        // Protect D alone (separate enclave with no edge to C) so C collapses after 3 ticks while D stays owned.
+        let adj_split = mk_map(vec![("A", "B"), ("B", "C")]);
         let mut cstate = CampaignState::default();
         cstate.protected_territories.insert("D".to_owned());
-        assert!(tick_nation_supply("n1", &mut claims, &mut cstate, &adj).is_empty());
-        assert!(tick_nation_supply("n1", &mut claims, &mut cstate, &adj).is_empty());
-        let collapsed = tick_nation_supply("n1", &mut claims, &mut cstate, &adj);
+        assert!(tick_nation_supply("n1", &mut claims, &mut cstate, &adj_split).is_empty());
+        assert!(tick_nation_supply("n1", &mut claims, &mut cstate, &adj_split).is_empty());
+        let collapsed = tick_nation_supply("n1", &mut claims, &mut cstate, &adj_split);
         assert_eq!(collapsed, vec!["C".to_owned()]);
         assert!(claims
             .iter()
@@ -561,5 +568,118 @@ mod tests {
         )
         .unwrap();
         assert!(!plain.to_legacy_save().extra.contains_key("campaign"));
+    }
+
+    #[test]
+    fn campaign_economy_settlements_airports_rails_and_bombing() {
+        use risk_map::{Border, RkmMap, Territory};
+        let vertices = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|id| Territory {
+                id: id.to_owned(),
+                nuclei: vec![],
+            })
+            .collect();
+        let edges = vec![("A", "B"), ("B", "C"), ("C", "D")]
+            .into_iter()
+            .map(|(a, b)| Border {
+                from: a.to_owned(),
+                to: b.to_owned(),
+            })
+            .collect();
+        let adj = AdjacencyTable::from_map(&RkmMap {
+            codename: "test".to_owned(),
+            display_name: "Test".to_owned(),
+            author: "Test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        });
+        let mk_claim = |nid: &str, tid: &str, ttype: TerritoryType| LegacyClaim {
+            identifier: StringId::new(nid),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: tid.to_owned(),
+                },
+                territory_type: ttype,
+            },
+        };
+        let mut claims = vec![
+            mk_claim("n1", "A", TerritoryType::Capital),
+            mk_claim("n2", "B", TerritoryType::Plain),
+            mk_claim("n1", "C", TerritoryType::Plain),
+            mk_claim("n1", "D", TerritoryType::Plain),
+        ];
+
+        // Undamaged Airport on D supplies the entire connected enclave (C and D).
+        let mut state = CampaignState::default();
+        state.buildings.insert(
+            "D".to_owned(),
+            BuildingState {
+                kind: BuildingKind::Airport,
+                level: 1,
+                damaged: false,
+            },
+        );
+        let st = compute_supply_status_with_campaign("n1", &claims, &adj, Some(&state));
+        assert!(st.unsupplied.is_empty());
+
+        // Damaging the Airport cuts off both C and D.
+        state.buildings.get_mut("D").unwrap().damaged = true;
+        let st_dmg = compute_supply_status_with_campaign("n1", &claims, &adj, Some(&state));
+        assert!(st_dmg.unsupplied.contains("C"));
+        assert!(st_dmg.unsupplied.contains("D"));
+
+        // Player-built Rail between A and C reconnects both C and D across the gap.
+        state.rails.insert(CampaignState::normalize_rail("A", "C"));
+        let st_rail = compute_supply_status_with_campaign("n1", &claims, &adj, Some(&state));
+        assert!(st_rail.unsupplied.is_empty());
+
+        // Settlement growth + capture degradation + factory income + repair cost.
+        state.settlements.insert(
+            "A".to_owned(),
+            SettlementState {
+                tier: SettlementTier::Town,
+                turns_held: SETTLEMENT_AUTO_UPGRADE_TURNS - 1,
+            },
+        );
+        state.buildings.insert(
+            "A".to_owned(),
+            BuildingState {
+                kind: BuildingKind::Factory,
+                level: 1,
+                damaged: false,
+            },
+        );
+        assert_eq!(state.calc_income("n1", &claims), 2 + 2 + 5);
+        assert_eq!(state.calc_manpower("n1", &claims), 10 + 10);
+        assert_eq!(BuildingKind::Factory.repair_cost(), 6);
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let report = tick_nation_campaign_turn("n1", &mut claims, &mut state, &adj, &mut rng);
+        assert_eq!(
+            report.upgraded_settlements,
+            vec![("A".to_owned(), SettlementTier::City)]
+        );
+        assert_eq!(state.settlements["A"].tier, SettlementTier::City);
+        assert_eq!(state.calc_manpower("n1", &claims), 10 + 12);
+
+        // Capturing A degrades City -> Town and marks Factory damaged.
+        on_territory_captured(&mut state, "A");
+        assert_eq!(state.settlements["A"].tier, SettlementTier::Town);
+        assert!(state.buildings["A"].damaged);
+
+        // Bombing strike deducts funds/manpower and returns Ok (Hit or Intercepted).
+        state.economy_mut("n2").funds = BOMBER_FUNDS_COST;
+        state.economy_mut("n2").manpower = BOMBER_MANPOWER_COST;
+        let outcome = execute_bombing_strike("n2", "n1", "C", &claims, &mut state, &adj, &mut rng)
+            .expect("bombing strike");
+        assert_eq!(state.economy["n2"].funds, 0);
+        assert!(matches!(
+            outcome,
+            StrikeOutcome::Hit { .. } | StrikeOutcome::Intercepted
+        ));
     }
 }

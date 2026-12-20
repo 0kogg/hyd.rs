@@ -302,6 +302,25 @@ impl Game {
         }
     }
 
+    /// Full end-of-turn `Campaign` tick (supply collapse, income, settlement growth, events).
+    pub fn tick_nation_campaign_turn(
+        &mut self,
+        nation_id: &str,
+        adjacency: &AdjacencyTable,
+        rng: &mut impl Rng,
+    ) -> crate::campaign::CampaignTurnReport {
+        if !self.is_feature_enabled(Feature::Campaign) || self.phase != GamePhase::Active {
+            return crate::campaign::CampaignTurnReport::default();
+        }
+        crate::campaign::tick_nation_campaign_turn(
+            nation_id,
+            &mut self.claims,
+            &mut self.campaign,
+            adjacency,
+            rng,
+        )
+    }
+
     /// Ticks supply-line collapse counters for `nation_id` when `Feature::Campaign` is enabled.
     pub fn tick_nation_supply(
         &mut self,
@@ -421,6 +440,20 @@ impl Game {
             .collect();
         claims.sort_unstable();
         claims.hash(&mut hasher);
+        if self.is_feature_enabled(Feature::Campaign) {
+            for (tid, s) in &self.campaign.settlements {
+                tid.hash(&mut hasher);
+                (s.tier as u8).hash(&mut hasher);
+            }
+            for (tid, b) in &self.campaign.buildings {
+                tid.hash(&mut hasher);
+                (b.kind as u8).hash(&mut hasher);
+                b.damaged.hash(&mut hasher);
+            }
+            for pair in &self.campaign.rails {
+                pair.hash(&mut hasher);
+            }
+        }
         hasher.finish()
     }
 
@@ -661,7 +694,17 @@ impl Game {
             return 0;
         }
         let threshold = self.constants.claim_increase_threshold.max(1) as usize;
-        let max_allowance = self.constants.initial_claim_amount + (owned_count / threshold) as u32;
+        let mut max_allowance =
+            self.constants.initial_claim_amount + (owned_count / threshold) as u32;
+        if self.is_feature_enabled(Feature::Campaign)
+            && self
+                .campaign
+                .economy
+                .get(nation_id)
+                .is_some_and(|e| e.bombing_penalty_turns > 0)
+        {
+            max_allowance = max_allowance.saturating_sub(1).max(1);
+        }
         let claimable = self.claimable_territories(nation_id, adjacency).len() as u32;
         claimable.min(max_allowance)
     }
@@ -1076,6 +1119,12 @@ impl Game {
                                     self.claims[chosen].territory.territory_type =
                                         TerritoryType::Capital;
                                 }
+                            }
+                            if self.is_feature_enabled(Feature::Campaign) {
+                                crate::campaign::on_territory_captured(
+                                    &mut self.campaign,
+                                    &territory_id,
+                                );
                             }
                             let won = LegacyClaim {
                                 identifier: StringId::new(nation_id),

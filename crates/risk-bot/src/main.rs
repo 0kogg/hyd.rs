@@ -110,6 +110,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 commands::admin::addmap(),
                 commands::admin::adjustmap(),
                 commands::admin::namestyle(),
+                commands::campaign::campaign(),
+                commands::campaign::build(),
+                commands::campaign::strike(),
             ],
             ..Default::default()
         })

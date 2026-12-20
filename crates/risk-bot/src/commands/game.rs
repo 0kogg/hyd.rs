@@ -1,8 +1,8 @@
 use poise::serenity_prelude as serenity;
 use rand::rngs::OsRng;
 use risk_core::{
-    compute_all_unsupplied, CampaignAttack, ClaimOverride, EndReason, Feature, GamePhase,
-    StandardAttack, TerritoryType,
+    compute_all_unsupplied_with_campaign, CampaignAttack, ClaimOverride, EndReason, Feature,
+    GamePhase, StandardAttack, TerritoryType,
 };
 use risk_service::{
     build_turn_embed, parse_color, parse_territories, sanitize_error_message, to_title_case,
@@ -91,10 +91,16 @@ pub async fn claim(
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let mut rng = OsRng;
     let claim_res = if game.is_feature_enabled(Feature::Campaign) {
-        let unsupplied = compute_all_unsupplied(&game.claims, &bundle.adjacency);
+        let unsupplied = compute_all_unsupplied_with_campaign(
+            &game.claims,
+            &bundle.adjacency,
+            Some(&game.campaign),
+        );
+        let camp_snapshot = game.campaign.clone();
         let resolver = CampaignAttack {
             biomes: &bundle.biomes,
             unsupplied: &unsupplied,
+            state: &camp_snapshot,
         };
         game.claim(
             &nation_id,
@@ -130,7 +136,7 @@ pub async fn claim(
         }
     };
 
-    let collapsed = game.tick_nation_supply(&nation_id, &bundle.adjacency);
+    let camp_report = game.tick_nation_campaign_turn(&nation_id, &bundle.adjacency, &mut rng);
     let update_ev = game.update(true, &bundle.adjacency)?;
     let ended = game.phase == GamePhase::Ended;
     if ended {
@@ -141,12 +147,7 @@ pub async fn claim(
     }
 
     let mut summary = risk_service::format_claim_summary(&claim_ev, &update_ev, &game);
-    if !collapsed.is_empty() {
-        summary.push_str(&format!(
-            "\nUnsupplied collapse: **{}** reverted to unclaimed.",
-            collapsed.join(", ")
-        ));
-    }
+    append_campaign_report(&mut summary, &camp_report);
     let png = ctx.data().service.render_game(game.clone()).await?;
     let spec = build_turn_embed(
         &game,
@@ -222,11 +223,12 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     }
 
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
-    let collapsed = game
+    let mut rng = OsRng;
+    let camp_report = game
         .current_player()
         .and_then(|p| game.nation_by_leader(&p.identifier.id))
         .map(|n| n.identifier.id.clone())
-        .map(|nid| game.tick_nation_supply(&nid, &bundle.adjacency))
+        .map(|nid| game.tick_nation_campaign_turn(&nid, &bundle.adjacency, &mut rng))
         .unwrap_or_default();
     let update_ev = game.update(true, &bundle.adjacency)?;
     let ended = game.phase == GamePhase::Ended;
@@ -237,12 +239,7 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     }
 
     let mut summary = risk_service::format_skip_summary(&update_ev);
-    if !collapsed.is_empty() {
-        summary.push_str(&format!(
-            "\nUnsupplied collapse: **{}** reverted to unclaimed.",
-            collapsed.join(", ")
-        ));
-    }
+    append_campaign_report(&mut summary, &camp_report);
     let spec = build_turn_embed(
         &game,
         &bundle.rkm.display_name,
@@ -275,6 +272,26 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     }
     ctx.channel_id().send_message(ctx.http(), msg).await?;
     Ok(())
+}
+
+fn append_campaign_report(summary: &mut String, report: &risk_core::CampaignTurnReport) {
+    if !report.collapsed.is_empty() {
+        summary.push_str(&format!(
+            "\nUnsupplied collapse: **{}** reverted to unclaimed.",
+            report.collapsed.join(", ")
+        ));
+    }
+    if !report.upgraded_settlements.is_empty() {
+        let items: Vec<String> = report
+            .upgraded_settlements
+            .iter()
+            .map(|(tid, tier)| format!("`{tid}` -> {}", tier.as_str()))
+            .collect();
+        summary.push_str(&format!("\nSettlement growth: {}.", items.join(", ")));
+    }
+    if let Some(ref ev) = report.event_note {
+        summary.push_str(&format!("\nEvent: {ev}"));
+    }
 }
 
 /// Show the current map and whose turn it is.
