@@ -110,13 +110,6 @@ Relative to `RISKRIEG_HOME` (auto-detects `./res` or `../res` if unset):
 
 `/config` and `/services` manage most of these at runtime.
 
-### Bot name style
-
-- `/namestyle set` saves a global style and rolls it out across the bot's servers. Pick a font and effect, then enter a six-digit hex color such as `#5865F2`. Gradient requires a second color.
-- `/namestyle reset` clears the custom style across servers. If some servers could not be updated, the bot keeps the reset pending and tries again on restart.
-
-Only the bot's configured owners can run these commands. The bot needs **Change Nickname** in each target server. The preference is stored in `res/config/bot/name-style.json`.
-
 ### Optional environment settings
 
 - `RISKRIEG_HOME`: runtime data root (auto-detects `./res` or `../res`).
