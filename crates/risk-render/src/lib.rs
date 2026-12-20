@@ -526,6 +526,38 @@ mod tests {
                 damaged: false,
             },
         );
+        multi.campaign.buildings.insert(
+            "7E".to_owned(),
+            risk_core::BuildingState {
+                kind: risk_core::BuildingKind::CommandPost,
+                level: 1,
+                damaged: false,
+            },
+        );
+        multi.campaign.buildings.insert(
+            "10G".to_owned(),
+            risk_core::BuildingState {
+                kind: risk_core::BuildingKind::RepairDepot,
+                level: 1,
+                damaged: false,
+            },
+        );
+        multi.campaign.buildings.insert(
+            "1E".to_owned(),
+            risk_core::BuildingState {
+                kind: risk_core::BuildingKind::ResearchCenter,
+                level: 2,
+                damaged: false,
+            },
+        );
+        multi.campaign.buildings.insert(
+            "1N".to_owned(),
+            risk_core::BuildingState {
+                kind: risk_core::BuildingKind::ResearchCenter,
+                level: 3,
+                damaged: false,
+            },
+        );
         multi
             .campaign
             .rails

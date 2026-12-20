@@ -14,6 +14,11 @@ const FILL_FACTORY: [u8; 4] = [250, 168, 48, 255];
 const FILL_FORT: [u8; 4] = [118, 178, 245, 255];
 const FILL_AIRPORT: [u8; 4] = [84, 226, 220, 255];
 const FILL_AA: [u8; 4] = [246, 108, 108, 255];
+const FILL_COMMAND: [u8; 4] = [248, 86, 86, 255];
+const FILL_REPAIR: [u8; 4] = [68, 224, 152, 255];
+const FILL_RESEARCH: [u8; 4] = [174, 138, 255, 255];
+const FILL_SILO: [u8; 4] = [255, 212, 42, 255];
+const RING_SILO: [u8; 4] = [255, 198, 36, 255];
 const FILL_DAMAGED: [u8; 4] = [165, 150, 145, 235];
 const SLASH_RED: [u8; 4] = [235, 58, 58, 255];
 
@@ -101,8 +106,25 @@ pub fn draw_campaign_icons(
                 FILL_AIRPORT,
             ),
             BuildingKind::AntiAir => (&["...oo", "..oo.", ".oo..", ".ooo.", "ooooo"], FILL_AA),
+            BuildingKind::CommandPost => {
+                (&["..o..", ".ooo.", "oo.oo", ".o.o.", "o...o"], FILL_COMMAND)
+            }
+            BuildingKind::RepairDepot => {
+                (&["..o..", "..o..", "ooooo", "..o..", "..o.."], FILL_REPAIR)
+            }
+            BuildingKind::ResearchCenter if building.level >= 3 => (
+                &[
+                    ".oo.oo.", "oo...oo", "...o...", "..ooo..", ".oo.oo.", "o..o..o",
+                ],
+                FILL_SILO,
+            ),
+            BuildingKind::ResearchCenter => (
+                &[".ooo.", "..o..", "..o..", ".ooo.", "ooooo"],
+                FILL_RESEARCH,
+            ),
         };
-        blit_badge_icon(
+        let is_silo = building.kind == BuildingKind::ResearchCenter && building.level >= 3;
+        blit_badge_icon_with_ring(
             rgba,
             width,
             height,
@@ -113,6 +135,11 @@ pub fn draw_campaign_icons(
             scale,
             radius,
             building.damaged,
+            if is_silo && !building.damaged {
+                RING_SILO
+            } else {
+                BADGE_RING
+            },
         );
     }
 }
@@ -130,8 +157,31 @@ fn blit_badge_icon(
     radius: i32,
     damaged: bool,
 ) {
+    blit_badge_icon_with_ring(
+        rgba, w, h, cx, cy, rows, fill, scale, radius, damaged, BADGE_RING,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_badge_icon_with_ring(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    cx: i32,
+    cy: i32,
+    rows: &[&str],
+    fill: [u8; 4],
+    scale: i32,
+    radius: i32,
+    damaged: bool,
+    ring_override: [u8; 4],
+) {
     let bg = if damaged { BADGE_BG_DMG } else { BADGE_BG };
-    let ring = if damaged { BADGE_RING_DMG } else { BADGE_RING };
+    let ring = if damaged {
+        BADGE_RING_DMG
+    } else {
+        ring_override
+    };
     let fg = if damaged { FILL_DAMAGED } else { fill };
 
     // Crisp circular badge backing with ring so icons pop over every map color.
