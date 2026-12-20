@@ -162,7 +162,7 @@ pub async fn kick(
             .map(|b| b.rkm.display_name.as_str())
             .unwrap_or(""),
         update_ev.as_ref(),
-        &format!("**{kicked_name}** was kicked from the game."),
+        &risk_service::format_kick_summary(&kicked_name),
         bundle.as_ref().map(|b| &b.adjacency),
     );
     ctx.send(

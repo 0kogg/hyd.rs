@@ -234,10 +234,10 @@ pub fn build_reminder_message(game: &Game) -> Option<serenity::CreateMessage> {
             .map(|c| c.name.as_str())
             .unwrap_or("");
         let desc = if color_name.is_empty() {
-            format!("**{}** — it is your turn.{staleness}", player.name)
+            format!("**{}**: it is your turn.{staleness}", player.name)
         } else {
             format!(
-                "**{}** ({color_name}) — it is your turn.{staleness}",
+                "**{}** ({color_name}): it is your turn.{staleness}",
                 player.name
             )
         };
@@ -349,7 +349,7 @@ pub fn build_reminder_message(game: &Game) -> Option<serenity::CreateMessage> {
     let embed = serenity::CreateEmbed::new()
         .color(color)
         .title("Setup Reminder")
-        .description(format!("All capitals claimed — run /start!{staleness}"))
+        .description(format!("All capitals claimed. Run /start!{staleness}"))
         .field("Map", map_val, true)
         .field("Territories", territories_val, true)
         .field("Next", "`/start`", true);

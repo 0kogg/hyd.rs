@@ -1,4 +1,4 @@
-# Phase 0 — Verified Baseline Inventory
+# Phase 0: Verified Baseline Inventory
 
 - **Reference repository:** `d:\Projects\heydan.risk`
 - **Reference commit:** `4e33c8798fab63d855fe2e3b5b5ac24a5904bf66`
@@ -33,9 +33,9 @@ From `src/main/java/com/riskrieg/bot/Main.java`:
 ## 3. Core Patch Scope (`core-patch/`)
 
 Replaces 5 upstream classes + 1 package-private helper in `com.riskrieg:core:3.0.0-4.2206-beta`:
-- `GameUtil.java` — bounded L1/L2 adjacency cache, direct-loop `territoryIsClaimed` / `territoryIsOfType`
-- `Nation.java` — single-pass claim/neighbor/claimable lookups
-- `Conquest.java`, `Regicide.java`, `Brawl.java`, `ModeSupport.java` — read-only `allianceStatus()`, single-pass `update(boolean)` defeated/stalemate checks, `ThreadLocalRandom` capital relocation
+- `GameUtil.java`: bounded L1/L2 adjacency cache, direct-loop `territoryIsClaimed` / `territoryIsOfType`
+- `Nation.java`: single-pass claim/neighbor/claimable lookups
+- `Conquest.java`, `Regicide.java`, `Brawl.java`, `ModeSupport.java`: read-only `allianceStatus()`, single-pass `update(boolean)` defeated/stalemate checks, `ThreadLocalRandom` capital relocation
 
 ## 4. Bundled Fonts & Exact Renderer Usage
 
@@ -56,14 +56,14 @@ Every file in `res/maps/*.rkm` passed end-of-file alignment and SHA-512 checksum
 
 1. **Signature (8 bytes):** `83 52 4B 4D 0D 0A 1A 0A` (`\x83RKM\r\n\x1a\n`)
 2. **Chunks:** repeated `tag: [u8; 4]`, `len: u32 (big-endian)`, `payload: [u8; len]`:
-   - `MCNM` — UTF-8 map codename (e.g. `europe`)
-   - `MDNM` — UTF-8 display name (e.g. `Europe`)
-   - `MATN` — UTF-8 author name (e.g. `Aaron`)
-   - `VTCS` — `vertex_count: u32 BE`, then per vertex: `id_len: u32 BE`, `id: UTF-8`, `nucleus_count: u32 BE`, then per nucleus: `x: u32 BE`, `y: u32 BE`
-   - `EDGS` — `edge_count: u32 BE`, then per edge: `a_len: u32 BE`, `a: UTF-8`, `b_len: u32 BE`, `b: UTF-8`
-   - `MIBS` — raw PNG bytes (base layer; `europe.rkm` is `2360 × 1480`, indexed 4-bit PNG)
-   - `MITX` — raw PNG bytes (text layer; `europe.rkm` is `2360 × 1480`, indexed 8-bit PNG)
-   - `CKSM` — 64 raw bytes = `SHA-512(file_bytes[0..cksm_chunk_offset])` (includes 8-byte signature)
+   - `MCNM`: UTF-8 map codename (e.g. `europe`)
+   - `MDNM`: UTF-8 display name (e.g. `Europe`)
+   - `MATN`: UTF-8 author name (e.g. `Aaron`)
+   - `VTCS`: `vertex_count: u32 BE`, then per vertex: `id_len: u32 BE`, `id: UTF-8`, `nucleus_count: u32 BE`, then per nucleus: `x: u32 BE`, `y: u32 BE`
+   - `EDGS`: `edge_count: u32 BE`, then per edge: `a_len: u32 BE`, `a: UTF-8`, `b_len: u32 BE`, `b: UTF-8`
+   - `MIBS`: raw PNG bytes (base layer; `europe.rkm` is `2360 x 1480`, indexed 4-bit PNG)
+   - `MITX`: raw PNG bytes (text layer; `europe.rkm` is `2360 x 1480`, indexed 8-bit PNG)
+   - `CKSM`: 64 raw bytes = `SHA-512(file_bytes[0..cksm_chunk_offset])` (includes 8-byte signature)
 
 All 17 maps use the exact chunk order `MCNM,MDNM,MATN,VTCS,EDGS,MIBS,MITX,CKSM`:
 - Smallest: `checkerboard.rkm` (10,339 bytes, V=64, E=112)

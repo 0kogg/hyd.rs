@@ -59,7 +59,7 @@ impl BotState {
             upstream_invite_default,
             uptime_kuma_url,
             locales,
-            version: format!("heydan.rs v{}", env!("CARGO_PKG_VERSION")),
+            version: format!("heydan.risk (hyd.rs, BETA) v{}", env!("CARGO_PKG_VERSION")),
         }
     }
 

@@ -3,6 +3,7 @@ pub mod backup;
 pub mod bundles;
 pub mod configs;
 pub mod env;
+pub mod migrate;
 pub mod paths;
 
 pub use atomic::{read_json, write_bytes_atomic, write_json_atomic, StorageError};
@@ -13,6 +14,7 @@ pub use configs::{
     PlayersColorEntry, PlayersColorFile, PlayersColorId, ServerConfig,
 };
 pub use env::load_dotenv;
+pub use migrate::{migrate_from_java, resolve_source_res_dir, MigrateOptions, MigrateReport};
 pub use paths::DataPaths;
 
 #[cfg(test)]
@@ -116,5 +118,97 @@ mod tests {
         std::env::remove_var("HEYDAN_TEST_B");
         std::env::remove_var("HEYDAN_TEST_C");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn migrate_from_java_dry_run_copy_and_write_env() {
+        let base = std::env::temp_dir().join(format!("heydan-migrate-{}", uuid::Uuid::new_v4()));
+        let src = base.join("java");
+        let dst = base.join("rust");
+
+        std::fs::create_dir_all(src.join("res/auth")).unwrap();
+        std::fs::create_dir_all(src.join("res/saves/100")).unwrap();
+        std::fs::create_dir_all(src.join("res/config/bot")).unwrap();
+        std::fs::create_dir_all(src.join("res/config/server")).unwrap();
+        std::fs::write(
+            src.join("res/auth/auth.json"),
+            r#"{"token":"test-token-123","ownerIds":["42","99"],"clientId":"777"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("res/config/bot/config.json"),
+            r#"{"registerCommandsOnStartup":false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("res/config/server/config-100.json"),
+            r#"{"guildId":100,"mentionOnTurn":true}"#,
+        )
+        .unwrap();
+        std::fs::write(src.join("res/saves/100/.riskrieg-stale.tmp"), b"ignore me").unwrap();
+
+        let fixture = repo_root().join("src/test/resources/fixtures/conquest.json");
+        std::fs::copy(&fixture, src.join("res/saves/100/200.json")).unwrap();
+
+        // Dry run validates without creating destination files.
+        let dry = migrate_from_java(
+            &src,
+            &dst,
+            &MigrateOptions {
+                dry_run: true,
+                write_env: true,
+                ..Default::default()
+            },
+        )
+        .expect("dry run");
+        assert!(dry.wrote_env);
+        assert_eq!(dry.validated_saves, 1);
+        assert!(dry.warnings.is_empty());
+        assert!(!dst.join(".env").exists());
+        assert!(!dst.join("res/saves/100/200.json").exists());
+
+        // Real migration copies data and skips .riskrieg-*.tmp.
+        let live = migrate_from_java(
+            &src,
+            &dst,
+            &MigrateOptions {
+                write_env: true,
+                ..Default::default()
+            },
+        )
+        .expect("live migrate");
+        assert!(live.wrote_env);
+        assert_eq!(live.validated_saves, 1);
+        assert!(dst.join(".env").is_file());
+        assert!(dst.join("res/saves/100/200.json").is_file());
+        assert!(!dst.join("res/saves/100/.riskrieg-stale.tmp").exists());
+        let env_text = std::fs::read_to_string(dst.join(".env")).unwrap();
+        assert!(env_text.contains("DISCORD_TOKEN=test-token-123"));
+        assert!(env_text.contains("DISCORD_OWNER_IDS=42,99"));
+        assert!(env_text.contains("DISCORD_CLIENT_ID=777"));
+
+        // Re-running without --overwrite skips existing files.
+        let rerun = migrate_from_java(
+            &src,
+            &dst,
+            &MigrateOptions {
+                write_env: true,
+                ..Default::default()
+            },
+        )
+        .expect("rerun migrate");
+        assert_eq!(rerun.copied, 0);
+        assert!(rerun.skipped_existing >= 4);
+
+        // Same location short-circuits cleanly.
+        let same = migrate_from_java(&src, &src, &MigrateOptions::default()).unwrap();
+        assert!(same.same_location);
+
+        // Non-existent source fails cleanly.
+        assert!(
+            migrate_from_java(&base.join("missing"), &dst, &MigrateOptions::default()).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

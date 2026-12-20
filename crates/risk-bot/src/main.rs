@@ -10,7 +10,10 @@ use poise::serenity_prelude as serenity;
 use risk_map::decode_rkm;
 use risk_render::TypographyEngine;
 use risk_service::GameService;
-use risk_storage::{load_dotenv, read_json, write_json_atomic, AuthConfig, BotConfig, DataPaths};
+use risk_storage::{
+    load_dotenv, migrate_from_java, read_json, write_json_atomic, AuthConfig, BotConfig, DataPaths,
+    MigrateOptions,
+};
 use tracing::{info, warn};
 
 use crate::state::BotState;
@@ -40,6 +43,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         Some("--check") => {
             return run_check(&paths);
+        }
+        Some("--migrate") => {
+            return run_migrate(&args[1..], &paths);
         }
         _ => {}
     }
@@ -149,12 +155,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 fn print_help() {
     println!(
-        "heydan.rs v{}\n\n\
+        "heydan.risk (hyd.rs, BETA) v{}\n\n\
          USAGE:\n\
-           risk-bot           Start the Discord bot (reads .env, DISCORD_TOKEN, or res/auth/auth.json)\n\
-           risk-bot --init    Create required data directories and template config files\n\
-           risk-bot --check   Verify credentials, maps (SHA-512), fonts, and assets without connecting\n\
-           risk-bot --help    Show this help message\n\n\
+           risk-bot                              Start the Discord bot (reads .env, DISCORD_TOKEN, or res/auth/auth.json)\n\
+           risk-bot --init                       Create required data directories and template config files\n\
+           risk-bot --check                      Verify credentials, maps (SHA-512), fonts, and assets without connecting\n\
+           risk-bot --migrate <from> [OPTIONS]   Copy and validate saves, configs, maps, and assets from Java heydan.risk\n\
+           risk-bot --help                       Show this help message\n\n\
+         MIGRATE OPTIONS:\n\
+           --to <dir>        Destination root directory (defaults to RISKRIEG_HOME / current root)\n\
+           --dry-run         Validate and preview migration without writing any files\n\
+           --overwrite       Replace files that already exist in the destination\n\
+           --write-env       Generate <dest>/.env from source res/auth/auth.json instead of copying auth.json\n\
+           --skip-auth       Do not copy auth.json or generate .env\n\n\
          ENV VARS:\n\
            RISKRIEG_HOME             Override data root directory (auto-detects ./res or ../res)\n\
            DISCORD_TOKEN             Bot token (overrides res/auth/auth.json)\n\
@@ -164,6 +177,125 @@ fn print_help() {
            RUST_LOG                  Log level filter (default: info)",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn run_migrate(
+    args: &[String],
+    default_paths: &DataPaths,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut from: Option<std::path::PathBuf> = None;
+    let mut to: Option<std::path::PathBuf> = None;
+    let mut opts = MigrateOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dry-run" => opts.dry_run = true,
+            "--overwrite" => opts.overwrite = true,
+            "--write-env" => opts.write_env = true,
+            "--skip-auth" => opts.skip_auth = true,
+            "--to" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("Missing directory path after --to.".into());
+                };
+                to = Some(std::path::PathBuf::from(val));
+            }
+            "--help" | "-h" => {
+                print_help();
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown --migrate option: {other}").into());
+            }
+            other => {
+                if from.is_some() {
+                    return Err(format!(
+                        "Unexpected extra argument '{other}'. Usage: risk-bot --migrate <from> [OPTIONS]"
+                    )
+                    .into());
+                }
+                from = Some(std::path::PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(from_dir) = from else {
+        return Err(
+            "Missing source path. Usage: risk-bot --migrate <heydan.risk-dir> [--to <dest>] [--dry-run] [--overwrite] [--write-env] [--skip-auth]"
+                .into(),
+        );
+    };
+    let dest_root = to.unwrap_or_else(|| default_paths.root().to_path_buf());
+
+    let report = migrate_from_java(&from_dir, &dest_root, &opts)?;
+    let mode_label = if report.dry_run { " (DRY RUN)" } else { "" };
+    println!("=== heydan.risk -> hyd.rs migration{mode_label} ===");
+    println!("Source:      {}", report.source_res.display());
+    println!("Destination: {}", report.dest_root.display());
+
+    if report.same_location {
+        println!(
+            "Source and destination point to the same res/ directory; hyd.rs reads Java saves and configs in place with no copy needed."
+        );
+        if report.wrote_env {
+            println!("Generated .env from res/auth/auth.json (secret values not printed).");
+        }
+        return Ok(());
+    }
+
+    println!(
+        "{}: {} file(s) | Skipped existing: {} | Validated saves: {} | Validated maps: {}",
+        if report.dry_run {
+            "Would copy"
+        } else {
+            "Copied"
+        },
+        report.copied,
+        report.skipped_existing,
+        report.validated_saves,
+        report.validated_maps
+    );
+    if !report.by_category.is_empty() {
+        let breakdown: Vec<String> = report
+            .by_category
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        println!("Breakdown:   {}", breakdown.join(", "));
+    }
+    if report.wrote_env {
+        println!(
+            "{} .env from res/auth/auth.json (secret values not printed).",
+            if report.dry_run {
+                "Would generate"
+            } else {
+                "Generated"
+            }
+        );
+    } else if report.copied_auth {
+        println!(
+            "{} res/auth/auth.json (secret values not printed). Pass --write-env to convert it to .env instead.",
+            if report.dry_run {
+                "Would copy"
+            } else {
+                "Copied"
+            }
+        );
+    }
+    for warn in &report.warnings {
+        println!("[WARN] {warn}");
+    }
+    println!();
+    if report.dry_run {
+        println!("Dry run complete. Re-run without --dry-run to apply.");
+    } else {
+        println!(
+            "Migration complete! Next: stop the Java heydan.risk bot, then run `risk-bot --check`."
+        );
+    }
+    Ok(())
 }
 
 fn run_init(paths: &DataPaths) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -207,7 +339,7 @@ fn run_init(paths: &DataPaths) -> Result<(), Box<dyn std::error::Error + Send + 
 
 fn run_check(paths: &DataPaths) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut ok = true;
-    println!("=== heydan.rs preflight check ===");
+    println!("=== heydan.risk (hyd.rs, BETA) preflight check ===");
     println!("data_root: {}", paths.root().display());
 
     // 1. Auth

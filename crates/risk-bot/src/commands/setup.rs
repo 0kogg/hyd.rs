@@ -151,7 +151,7 @@ pub async fn create(
                     "A round is already running in this channel. Finish it first, or ask a moderator to run `/end`."
                 }
                 risk_core::GamePhase::Ended => {
-                    "The previous round just ended — wait a moment or run `/end`, then try `/create` again."
+                    "The previous round just ended. Wait a moment or run `/end`, then try `/create` again."
                 }
             };
             ctx.send(
@@ -465,7 +465,7 @@ pub async fn start(
         &game,
         &bundle.rkm.display_name,
         None,
-        "The game has started!",
+        &risk_service::format_start_summary(turn_order),
         Some(&bundle.adjacency),
     );
 

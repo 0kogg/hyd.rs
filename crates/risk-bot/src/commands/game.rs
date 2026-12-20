@@ -119,13 +119,7 @@ pub async fn claim(
         ctx.data().service.save_game(&gid, &game)?;
     }
 
-    let summary = format!(
-        "**{}** claimed {} free, won {}, defended {}.",
-        claim_ev.leader.name,
-        claim_ev.free_claims.len(),
-        claim_ev.won_claims.len(),
-        claim_ev.defended_claims.len()
-    );
+    let summary = risk_service::format_claim_summary(&claim_ev, &update_ev, &game);
     let png = ctx.data().service.render_game(game.clone()).await?;
     let spec = build_turn_embed(
         &game,
@@ -209,11 +203,7 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
         ctx.data().service.save_game(&gid, &game)?;
     }
 
-    let summary = update_ev
-        .previous
-        .as_ref()
-        .map(|p| format!("**{}** was skipped.", p.name))
-        .unwrap_or_else(|| "Turn skipped.".to_owned());
+    let summary = risk_service::format_skip_summary(&update_ev);
     let spec = build_turn_embed(
         &game,
         &bundle.rkm.display_name,
@@ -580,7 +570,7 @@ pub async fn stats(
         .iter()
         .enumerate()
         .map(|(rank, (count, _, name, cname))| {
-            format!("{}. **{name}** ({cname}) — {count}", rank + 1)
+            format!("{}. **{name}** ({cname}): {count}", rank + 1)
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -671,7 +661,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
             .map(|b| b.rkm.display_name.as_str())
             .unwrap_or(""),
         update_ev.as_ref(),
-        &format!("**{leaving_name}** has left the game."),
+        &risk_service::format_leave_summary(&leaving_name),
         bundle.as_ref().map(|b| &b.adjacency),
     );
     ctx.send(

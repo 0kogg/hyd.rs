@@ -1,13 +1,17 @@
-# hyd.rs
+# heydan.risk (`hyd.rs`)
 
-Native Rust rewrite of [heydan.risk](https://github.com/0kogg/heydan.risk) (Riskrieg fork). [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0)
+> **BETA:** This Rust version is currently in beta and may still have bugs or rough edges. Please report issues at **[0kogg/hyd.rs/issues](https://github.com/0kogg/hyd.rs/issues)**.
 
-Built with Serenity, Poise, Tokio, and `cosmic-text`. Keeps existing `.rkm` maps, `.rkp` palettes, JSON saves, and slash commands—plus clearer error messages, 2-hour setup round auto-expiry, and simpler setup.
+Official instance: [add the bot to your server](https://discord.com/oauth2/authorize?client_id=1573355910762598500) · [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0)
+
+A fork of Riskrieg, rewritten in Rust. Serenity + Poise + Tokio + `cosmic-text`, with fast map rendering, per-game turn locking, cached renders, automatic turn pings, 2-hour setup round auto-expiry, and daily backups.
 
 ## Install
 
 ```bash
-cp .env.example .env            # set DISCORD_TOKEN=... (or use res/auth/auth.json)
+cp .env.example .env            # put your DISCORD_TOKEN in it
+# or use Java-compatible auth.json:
+# mkdir -p res/auth && cp auth.example.json res/auth/auth.json
 # put maps at res/maps/<codename>.rkm and res/maps/metadata/<codename>.json
 
 cargo build --release --locked -p risk-bot
@@ -15,14 +19,64 @@ cargo build --release --locked -p risk-bot
 ./target/release/risk-bot --check
 ```
 
-## Run
+## Migrate from heydan.risk (Java)
+
+`hyd.rs` reads the exact same `res/` layout, save format, `.rkm` maps, and config JSON files as Java `heydan.risk`.
+
+If you want to keep a separate copy for `hyd.rs`:
+
+```bash
+# Preview and validate saves, maps (SHA-512), and configs without writing anything
+./target/release/risk-bot --migrate /path/to/heydan.risk --dry-run
+
+# Copy data into this checkout (use --write-env to convert auth.json into .env)
+./target/release/risk-bot --migrate /path/to/heydan.risk --write-env
+
+# Verify everything before starting the bot
+./target/release/risk-bot --check
+```
+
+Flags for `--migrate`:
+
+- `--to <dir>`: destination root (defaults to `RISKRIEG_HOME` / current root)
+- `--dry-run`: validate and preview without writing any files
+- `--overwrite`: replace existing files in the destination (default skips existing files)
+- `--write-env`: write `DISCORD_TOKEN`, `DISCORD_OWNER_IDS`, and `DISCORD_CLIENT_ID` into `<dest>/.env` without printing secret values
+- `--skip-auth`: skip copying `res/auth/auth.json` or generating `.env`
+
+Stop the Java `heydan.risk` process before starting `hyd.rs` with the same bot token.
+
+Or reuse the Java `res/` folder in place with no copy:
+
+```bash
+RISKRIEG_HOME="/path/to/heydan.risk" ./target/release/risk-bot
+```
+
+## Update
+
+```bash
+git pull
+cargo build --release --locked -p risk-bot
+```
+
+Restart your running process or service after rebuilding.
+
+## Run without systemd
 
 ```bash
 ./run.sh                        # Linux / macOS
 .\run.ps1                       # Windows (or .\setup.ps1 the first time)
 ```
 
-Or with Docker:
+Or directly:
+
+```bash
+RISKRIEG_HOME="$PWD" ./target/release/risk-bot
+```
+
+`RISKRIEG_HOME` decides where `<root>/res/...` is read from. If unset, it checks `./res`, then `../res`. **Keep it consistent**: switching roots makes existing saves look missing.
+
+## Docker (optional)
 
 ```bash
 cp .env.example .env
@@ -30,34 +84,53 @@ cp .env.example .env
 docker compose up -d
 ```
 
-For systemd, see [systemd/heydan-rs.service](systemd/heydan-rs.service).
+## Systemd service (optional)
+
+See [systemd/heydan-rs.service](systemd/heydan-rs.service) for a ready-to-edit unit file. Never run the Java and Rust services at the same time with the same bot token and writable `res/saves/`.
 
 ## CLI flags
 
-- `risk-bot` — start the bot
-- `risk-bot --init` — create `res/` folders and template `config.json` / `auth.json`
-- `risk-bot --check` — verify credentials, maps (SHA-512), capital mask, fonts, and locales without connecting
-- `risk-bot --help` — show usage and env vars
+- `risk-bot`: start the bot
+- `risk-bot --init`: create `res/` directories and template `config.json` / `auth.json`
+- `risk-bot --check`: verify credentials, maps (SHA-512), capital mask, fonts, and locales without connecting
+- `risk-bot --migrate <from>`: copy and validate saves, configs, maps, and assets from Java `heydan.risk`
+- `risk-bot --help`: show usage and env vars
 
-## Environment & config paths
+## Config paths
 
-Data root resolves from `RISKRIEG_HOME`, else `./res`, else `../res`.
+Relative to `RISKRIEG_HOME` (auto-detects `./res` or `../res` if unset):
 
 | Path | Use |
 | --- | --- |
-| `.env` or `res/auth/auth.json` | Bot token (`DISCORD_TOKEN`), optional owner IDs |
+| `.env` or `res/auth/auth.json` | Bot token (`DISCORD_TOKEN`), owner IDs |
 | `res/config/bot/config.json` | Global settings |
 | `res/config/server/config-<guildId>.json` | Per-server settings |
 | `res/config/service/automatic-ping/<guildId>/<channelId>.json` | Turn ping schedules |
 | `res/backups/` | Daily save backups |
 
-Optional env vars: `RISKRIEG_HOME`, `DISCORD_TOKEN`, `DISCORD_OWNER_IDS`, `RISKRIEG_UPSTREAM_INVITE`, `RISKRIEG_UPTIME_KUMA_URL`, `RUST_LOG`.
+`/config` and `/services` manage most of these at runtime.
 
-## Round expiry & errors
+### Bot name style
+
+- `/namestyle set` saves a global style and rolls it out across the bot's servers. Pick a font and effect, then enter a six-digit hex color such as `#5865F2`. Gradient requires a second color.
+- `/namestyle reset` clears the custom style across servers. If some servers could not be updated, the bot keeps the reset pending and tries again on restart.
+
+Only the bot's configured owners can run these commands. The bot needs **Change Nickname** in each target server. The preference is stored in `res/config/bot/name-style.json`.
+
+### Optional environment settings
+
+- `RISKRIEG_HOME`: runtime data root (auto-detects `./res` or `../res`).
+- `DISCORD_TOKEN`: bot token (overrides `res/auth/auth.json`).
+- `DISCORD_OWNER_IDS`: comma-separated owner Discord user IDs.
+- `RISKRIEG_UPSTREAM_INVITE`: default community/server invite shown in `/help`. `/config server` overrides it per guild.
+- `RISKRIEG_UPTIME_KUMA_URL`: full Uptime Kuma push URL. Sends `status=up&msg=OK&ping=0` every 60 seconds. Leave blank to disable.
+- `RUST_LOG`: log level filter (default: `info`).
+
+### Round expiry & errors
 
 - Setup rounds with **no players** expire after 2 hours: `"Round ended because no one joined it in 2 hours."`
 - Setup rounds with players that are **not started** expire after 2 hours of inactivity: `"Round ended because it was not started after 2 hours."`
-- `/create` detects existing rounds (auto-expiring stale ones) and gives plain-English next steps instead of vague errors.
+- `/create` detects existing rounds (auto-expiring stale ones) and returns plain-English next steps instead of vague errors.
 
 ## Develop
 
@@ -68,4 +141,19 @@ cargo test --workspace
 cargo run --release -p risk-soak -- .. spike-out
 ```
 
-Upstream reference: [0kogg/heydan.risk](https://github.com/0kogg/heydan.risk) (Java, security updates only) · [Riskrieg/core](https://github.com/Riskrieg/core)
+Benchmarks and Phase 2 notes: [BENCHMARKS.md](BENCHMARKS.md) and [PHASE0_INVENTORY.md](PHASE0_INVENTORY.md).
+
+## Layout
+
+```text
+crates/risk-map/       .rkm codec (SHA-512 verified), metadata, adjacency
+crates/risk-core/      game engine (Conquest, Regicide, Brawl), palettes, .rkp, LegacySave
+crates/risk-render/    MapRenderTemplate, cosmic-text typography, alliance graph, PNG encode
+crates/risk-storage/   RISKRIEG_HOME paths, .env, atomic JSON, ZIP backups, locales
+crates/risk-service/   per-game locks, RenderCache, metrics, TurnEmbedUtil formatting
+crates/risk-bot/       Serenity + Poise Discord bot (23 commands + background services)
+tools/soak/            typography/emoji spike and synthetic benchmark harness
+systemd/               heydan-rs.service template
+```
+
+Upstream: [0kogg/heydan.risk](https://github.com/0kogg/heydan.risk) (Java, security updates only) · [Riskrieg/core](https://github.com/Riskrieg/core) · [community Discord](https://discord.gg/weU8jYDbW4)

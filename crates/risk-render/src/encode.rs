@@ -4,9 +4,10 @@ use sha2::{Digest, Sha256};
 
 use crate::template::RenderError;
 
-pub const MAP_TARGET_WIDTH: u32 = 1280;
+pub const MAP_TARGET_WIDTH: u32 = 1600;
 
-/// Mirrors `ImageUtil.downscale`: successive half-size passes then final bicubic resize.
+/// Downscales using successive half-size passes and a final Lanczos3 pass for
+/// crisp 1px borders and readable territory labels without blocky pixelation.
 pub fn downscale(img: RgbaImage, target_width: u32) -> RgbaImage {
     if target_width == 0 || img.width() <= target_width {
         return img;
@@ -15,7 +16,7 @@ pub fn downscale(img: RgbaImage, target_width: u32) -> RgbaImage {
     while current.width() / 2 >= target_width {
         let nw = (current.width() / 2).max(1);
         let nh = ((current.height() as f32 / 2.0).round() as u32).max(1);
-        current = resize(&current, nw, nh, FilterType::CatmullRom);
+        current = resize(&current, nw, nh, FilterType::Lanczos3);
     }
     if current.width() == target_width {
         return current;
@@ -23,7 +24,7 @@ pub fn downscale(img: RgbaImage, target_width: u32) -> RgbaImage {
     let nh = ((current.height() as f32 * (target_width as f32 / current.width() as f32)).round()
         as u32)
         .max(1);
-    resize(&current, target_width, nh, FilterType::CatmullRom)
+    resize(&current, target_width, nh, FilterType::Lanczos3)
 }
 
 /// Lossless PNG encoder using fast compression (matches Java ImageIO `quality=0.85f` intent).

@@ -1,4 +1,6 @@
-use risk_core::{EndReason, Game, GameMode, GamePhase, UpdateEvent};
+use risk_core::{
+    ClaimEvent, EndReason, Game, GameMode, GamePhase, LegacyClaim, TurnOrder, UpdateEvent,
+};
 use risk_map::AdjacencyTable;
 
 use crate::parse::to_title_case;
@@ -152,7 +154,7 @@ pub fn build_turn_embed(
             EndReason::Defeat => game
                 .players
                 .front()
-                .map(|p| format!("Victory — {}", p.name))
+                .map(|p| format!("Victory: {}", p.name))
                 .unwrap_or_else(|| "Victory".to_owned()),
             EndReason::AlliedVictory => "Allied Victory".to_owned(),
             EndReason::Stalemate => "Stalemate".to_owned(),
@@ -162,18 +164,24 @@ pub fn build_turn_embed(
 
     let trailing = match game.phase {
         GamePhase::Ended => match end_reason {
-            EndReason::NoPlayers => "All players have left the game.".to_owned(),
+            EndReason::NoPlayers => {
+                "There are no players left in the game, so the game has ended.".to_owned()
+            }
             EndReason::Defeat => {
                 let winner = game
                     .players
                     .front()
                     .map(|p| format!("**{}**", p.name))
                     .unwrap_or_else(|| "**The remaining player**".to_owned());
-                format!("{winner} wins the game!")
+                format!("{winner} has won the game!")
             }
-            EndReason::AlliedVictory => "The remaining players win by allied victory!".to_owned(),
-            EndReason::Stalemate => "The game ended in a stalemate.".to_owned(),
-            EndReason::None => String::new(),
+            EndReason::AlliedVictory => {
+                "Allied victory! The remaining players have won the game.".to_owned()
+            }
+            EndReason::Stalemate => {
+                "A stalemate has been reached! The game is now over.".to_owned()
+            }
+            EndReason::None => "The game is now over.".to_owned(),
         },
         GamePhase::Active => {
             if let (Some(nation), Some(adj)) = (game.current_nation(), adjacency) {
@@ -246,4 +254,101 @@ pub fn build_turn_embed(
         image_filename,
         active_player_id,
     }
+}
+
+/// Exact wording matching `TurnEmbedUtil.formatStartSummary`.
+pub fn format_start_summary(order: TurnOrder) -> String {
+    let (name, desc) = match order {
+        TurnOrder::Standard => (
+            "Standard",
+            "Players take turns in order of their chosen colors.",
+        ),
+        TurnOrder::ReverseStandard => (
+            "Reverse Standard",
+            "Players take turns in reverse order of their chosen colors.",
+        ),
+        TurnOrder::Random => ("Random", "Players take turns in a random order."),
+    };
+    format!("Turn order: **{name}**.\n*{desc}*\n\nThe game has begun!")
+}
+
+/// Exact wording matching `TurnEmbedUtil.formatSkipSummary`.
+pub fn format_skip_summary(update: &UpdateEvent) -> String {
+    match &update.previous {
+        Some(prev) => format!("**{}** has skipped their turn.", prev.name),
+        None => "Turn skipped.".to_owned(),
+    }
+}
+
+/// Exact wording matching `TurnEmbedUtil.formatLeaveSummary`.
+pub fn format_leave_summary(leaving_name: &str) -> String {
+    format!("**{leaving_name}** has left the game.")
+}
+
+/// Exact wording matching `TurnEmbedUtil.formatKickSummary`.
+pub fn format_kick_summary(kicked_name: &str) -> String {
+    format!("**{kicked_name}** has been kicked from the game.")
+}
+
+/// Exact wording matching `TurnEmbedUtil.formatClaimSummary`.
+pub fn format_claim_summary(
+    claim_event: &ClaimEvent,
+    update_event: &UpdateEvent,
+    game: &Game,
+) -> String {
+    let mut claim_lines: Vec<String> = Vec::new();
+    if !claim_event.free_claims.is_empty() {
+        claim_lines.push(format!(
+            "**{}** has claimed: {}",
+            claim_event.leader.name,
+            join_claim_ids(&claim_event.free_claims)
+        ));
+    }
+    if !claim_event.won_claims.is_empty() {
+        claim_lines.push(format!(
+            "**{}** has taken: {}",
+            claim_event.leader.name,
+            join_claim_ids(&claim_event.won_claims)
+        ));
+    }
+    if !claim_event.defended_claims.is_empty() {
+        claim_lines.push(format!(
+            "Territories defended: {}",
+            join_claim_ids(&claim_event.defended_claims)
+        ));
+    }
+
+    let mut defeated = update_event.defeated.clone();
+    defeated.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.identifier.id.cmp(&b.identifier.id))
+    });
+    let defeated_lines: Vec<String> = defeated
+        .iter()
+        .map(|p| format!("**{}** has been defeated!", p.name))
+        .collect();
+
+    if claim_lines.is_empty() && defeated_lines.is_empty() && game.phase != GamePhase::Ended {
+        claim_lines.push("Turn advanced.".to_owned());
+    }
+
+    let mut out = claim_lines.join("\n");
+    if !defeated_lines.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&defeated_lines.join("\n"));
+    }
+    out
+}
+
+fn join_claim_ids(claims: &[LegacyClaim]) -> String {
+    let mut ids: Vec<&str> = claims
+        .iter()
+        .map(|c| c.territory.identity.raw_value.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.join(", ")
 }

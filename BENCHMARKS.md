@@ -1,4 +1,4 @@
-# heydan.rs — Measured Phase 2 Spike & Benchmark Results
+# hyd.rs: Measured Phase 2 Spike & Benchmark Results
 
 Measured on Windows (x86_64-pc-windows-gnu, Rust 1.100.1, `cargo run --release -p risk-soak`).
 
@@ -6,18 +6,18 @@ Measured on Windows (x86_64-pc-windows-gnu, Rust 1.100.1, `cargo run --release -
 
 | Workload | Rust (`heydan.rs`) measured | Java historical reference (`FULL_SCAN.md` / `core-patch/README.md`) |
 | --- | ---: | ---: |
-| `europe.rkm` decode (153 KB, V=303, E=742) | **0.42 ms** | — |
-| `europe.rkm` adjacency table build | **0.53 ms** | — |
-| Template build (2360×1480, 14.03 MiB) | **40.01 ms** | — |
-| `TypographyEngine` init (12 bundled fonts) | **235.57 ms** | — |
-| Typography spike (7 scripts + color emoji), cold | **12.84 ms** | — |
-| Typography spike (7 scripts + color emoji), warm (label cache) | **3.22 ms** (332 KiB cache) | — |
-| Full `europe` conquest render (2360×1480 → 1280×803 + PNG), cold | **68.75 ms** | — |
-| Full `europe` conquest render, warm p50 / p95 | **53.22 ms / 68.61 ms** | 180–191 ms p95 (synthetic load test) |
-| `Game.update(true)` avg over 1,000 ticks | **0.90 µs** | 194.37 µs (warmed microbenchmark) |
-| Output PNG bytes (`europe-conquest.png`, 1280×803) | **736,970 bytes** | — |
-| Release binary `risk-bot.exe` | **33.93 MiB** | — |
-| Release binary `risk-soak.exe` | **11.96 MiB** | — |
+| `europe.rkm` decode (153 KB, V=303, E=742) | **0.36 ms** | n/a |
+| `europe.rkm` adjacency table build | **0.34 ms** | n/a |
+| Template build (2360x1480, 14.03 MiB) | **29.28 ms** | n/a |
+| `TypographyEngine` init (12 bundled fonts) | **169.26 ms** | n/a |
+| Typography spike (7 scripts + color emoji), cold | **12.84 ms** | n/a |
+| Typography spike (7 scripts + color emoji), warm (label cache) | **3.22 ms** (332 KiB cache) | n/a |
+| Full `europe` conquest render (2360x1480 -> 1600x1003, Lanczos3 + PNG), cold | **71.78 ms** | n/a |
+| Full `europe` conquest render, warm p50 / p95 | **75.52 ms / 88.47 ms** | 180-191 ms p95 (synthetic load test) |
+| `Game.update(true)` avg over 1,000 ticks | **0.88 us** | 194.37 us (warmed microbenchmark) |
+| Output PNG bytes (`europe-conquest.png`, 1600x1003) | **1,153,189 bytes** | n/a |
+| Release binary `risk-bot.exe` | **33.93 MiB** | n/a |
+| Release binary `risk-soak.exe` | **11.96 MiB** | n/a |
 
 ## Phase 2 Typography Spike Visual Verification
 
@@ -35,11 +35,11 @@ Rendered via `cosmic-text 0.12.1` + `swash 0.1.19` with the repository's 12 bund
 
 ## Verification Gate
 
-- `cargo fmt --all` — clean
-- `cargo clippy --workspace --all-targets --offline -- -D warnings` — **0 warnings, 0 errors**
-- `cargo test --workspace --offline` — **21/21 passed**
-- `cargo build --release --locked --offline -p risk-bot` — **succeeded** (`risk-bot.exe`)
-- Original Java codebase — **completely untouched** (`git status --short` shows only `?? heydan-rs/`)
+- `cargo fmt --all`: clean
+- `cargo clippy --workspace --all-targets --offline -- -D warnings`: **0 warnings, 0 errors**
+- `cargo test --workspace --offline`: **24/24 passed**
+- `cargo check --release --locked --offline -p risk-bot`: **succeeded**
+- Original Java codebase: **untouched** except maintenance-only notice in `heydan.risk/README.md`
 
 ## Parity Items Closed (Matching Java + Upstream Riskrieg Jars)
 

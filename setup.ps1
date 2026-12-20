@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 
 if (-not (Test-Path ".env")) {
     Copy-Item ".env.example" ".env"
-    Write-Host "Created .env from .env.example — edit DISCORD_TOKEN before starting."
+    Write-Host "Created .env from .env.example. Edit DISCORD_TOKEN before starting."
 }
 
 cargo build --release --locked -p risk-bot

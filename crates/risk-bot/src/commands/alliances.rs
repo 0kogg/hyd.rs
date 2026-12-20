@@ -97,7 +97,7 @@ pub async fn ally(
             .color(DEFAULT_BORDER_RGB)
             .title(title)
             .description(format!(
-                "**{}** and **{}** — {:?}",
+                "**{}** and **{}**: {:?}",
                 ev.ally_leader.name, ev.coally_leader.name, ev.status
             ))
             .footer(serenity::CreateEmbedFooter::new(&ctx.data().version));

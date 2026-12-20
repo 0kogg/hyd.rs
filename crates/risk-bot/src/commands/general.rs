@@ -6,8 +6,8 @@ use risk_storage::read_json;
 use crate::state::{make_error_embed, BotError, Context};
 
 const BOT_INVITE: &str = "https://discord.com/oauth2/authorize?client_id=1573355910762598500";
-const SOURCE_URL: &str = "https://git.callisto.qzz.io/okogg/heydan.risk";
-const ISSUES_URL: &str = "https://git.callisto.qzz.io/okogg/heydan.risk/issues";
+const SOURCE_URL: &str = "https://github.com/0kogg/hyd.rs";
+const ISSUES_URL: &str = "https://github.com/0kogg/hyd.rs/issues";
 
 #[derive(poise::ChoiceParameter)]
 pub enum ModeChoice {
@@ -67,44 +67,58 @@ pub async fn help(
     #[description = "Game mode to explain"] mode: Option<ModeChoice>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
+    let avatar_url = ctx.cache().current_user().face();
+
     let mut embed = serenity::CreateEmbed::new()
         .color(GENERIC_CMD_RGB)
-        .author(serenity::CreateEmbedAuthor::new("heydan.rs").url(SOURCE_URL))
+        .author(
+            serenity::CreateEmbedAuthor::new("heydan.risk (hyd.rs, BETA)")
+                .url(SOURCE_URL)
+                .icon_url(&avatar_url),
+        )
         .title("Getting Started")
+        .description(
+            "Turn-based territory strategy on real maps. Pick a board, claim land, and outlast your rivals.",
+        )
+        .thumbnail(&avatar_url)
         .field(
             "01 · Setup",
-            "`/create` · `/join` · `/map` · `/claim` (capital) · `/start`",
+            "`/create` new game · `/join` pick a color\n`/map` choose a board · `/start` begin",
             false,
         )
         .field(
             "02 · Play",
-            "`/claim` · `/skip` · `/turn` · `/stats` · `/ally` · `/unally` · `/alliances` · `/leave`",
+            "`/claim` take your turn · `/turn` view the map\n`/skip` pass · `/stats` standings · `/alliances` diplomacy",
             false,
         )
         .field(
             "03 · Configure",
-            "`/palette` · `/services` · `/config` · `/kick` · `/end`",
+            "`/services` turn reminders · `/config` server settings\n`/help mode:[name]` game-mode rules",
+            false,
+        );
+
+    if let Some(m) = mode {
+        let details = match m {
+            ModeChoice::Conquest => {
+                "**Conquest**: claim a capital, then expand and fight until one player or alliance remains."
+            }
+            ModeChoice::Regicide => {
+                "**Regicide**: expand and attack like Conquest, but losing your capital eliminates you."
+            }
+            ModeChoice::Brawl => {
+                "**Brawl**: players claim one territory per turn until the board is full, then fight for control."
+            }
+        };
+        embed = embed.field("Game mode", details, false);
+    }
+
+    embed = embed
+        .field(
+            "Behavior",
+            "Allies cannot attack each other. Games save automatically and are backed up daily.",
             false,
         )
         .footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
-
-    if let Some(m) = mode {
-        let (title, desc) = match m {
-            ModeChoice::Conquest => (
-                "Conquest",
-                "Eliminate all opponents by capturing their territories. Capturing a capital relocates it randomly.",
-            ),
-            ModeChoice::Regicide => (
-                "Regicide",
-                "Capture an opponent's capital to immediately defeat them.",
-            ),
-            ModeChoice::Brawl => (
-                "Brawl",
-                "Claim 1 territory per turn until the entire map is claimed, then normal allowances apply.",
-            ),
-        };
-        embed = embed.field(format!("Game mode · {title}"), desc, false);
-    }
 
     let mut buttons = vec![
         serenity::CreateButton::new_link(BOT_INVITE).label("Invite"),
