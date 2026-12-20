@@ -13,7 +13,8 @@ use risk_storage::{
 
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
-    annotate_turn_spec_handles, download_trusted_attachment, format_player_bold, turn_spec_to_embed,
+    annotate_turn_spec_handles, delete_ephemeral_ack, download_trusted_attachment,
+    format_player_bold, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -171,21 +172,13 @@ pub async fn kick(
         bundle.as_ref().map(|b| &b.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed(
-                "kick",
-                "You have kicked a player from the game.",
-            ))
-            .ephemeral(true),
-    )
-    .await?;
     ctx.channel_id()
         .send_message(
             ctx.http(),
             serenity::CreateMessage::new().embed(turn_spec_to_embed(&spec)),
         )
         .await?;
+    delete_ephemeral_ack(ctx).await;
     Ok(())
 }
 

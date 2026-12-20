@@ -12,8 +12,9 @@ use risk_service::{
 use crate::commands::setup::PaletteChoice;
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
-    annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
-    format_player_name, parse_rkp_or_preset, should_mention_on_turn, turn_spec_to_embed,
+    annotate_turn_spec_handles, delete_ephemeral_ack, download_trusted_attachment,
+    format_player_bold, format_player_name, parse_rkp_or_preset, should_mention_on_turn,
+    turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -159,13 +160,6 @@ pub async fn claim(
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed("claim", "Claim successfully processed."))
-            .ephemeral(true),
-    )
-    .await?;
-
     let mut msg = serenity::CreateMessage::new()
         .embed(turn_spec_to_embed(&spec))
         .add_file(serenity::CreateAttachment::bytes(
@@ -182,6 +176,7 @@ pub async fn claim(
         }
     }
     ctx.channel_id().send_message(ctx.http(), msg).await?;
+    delete_ephemeral_ack(ctx).await;
     Ok(())
 }
 
@@ -251,13 +246,6 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed("skip", "Player successfully skipped."))
-            .ephemeral(true),
-    )
-    .await?;
-
     let mut msg = serenity::CreateMessage::new().embed(turn_spec_to_embed(&spec));
     if !ended {
         let png = ctx.data().service.render_game(game).await?;
@@ -274,6 +262,7 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
         }
     }
     ctx.channel_id().send_message(ctx.http(), msg).await?;
+    delete_ephemeral_ack(ctx).await;
     Ok(())
 }
 
@@ -888,13 +877,6 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
         bundle.as_ref().map(|b| &b.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed("leave", "You have left the game."))
-            .ephemeral(true),
-    )
-    .await?;
-
     let mut msg = serenity::CreateMessage::new().embed(turn_spec_to_embed(&spec));
     if !ended && !game.map_codename.is_empty() {
         let png = ctx.data().service.render_game(game).await?;
@@ -904,5 +886,6 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
         ));
     }
     ctx.channel_id().send_message(ctx.http(), msg).await?;
+    delete_ephemeral_ack(ctx).await;
     Ok(())
 }

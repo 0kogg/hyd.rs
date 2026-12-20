@@ -216,3 +216,11 @@ pub fn annotate_turn_spec_handles(
         }
     }
 }
+
+/// Deletes the deferred ephemeral slash-command ack so no lingering confirmation box stays on screen
+/// after a public embed is posted (matching the Java bot's clean channel behavior).
+pub async fn delete_ephemeral_ack(ctx: crate::state::Context<'_>) {
+    if let poise::Context::Application(app_ctx) = ctx {
+        let _ = app_ctx.interaction.delete_response(ctx.http()).await;
+    }
+}
