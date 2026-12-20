@@ -12,7 +12,7 @@ A fork of Riskrieg, rewritten in Rust.
 cp .env.example .env            # put your DISCORD_TOKEN in it
 # or use Java-compatible auth.json:
 # mkdir -p res/auth && cp auth.example.json res/auth/auth.json
-# put maps at res/maps/<codename>.rkm and res/maps/metadata/<codename>.json
+# maps (17 .rkm + metadata), fonts, images, colors, and lang are already bundled in res/
 
 cargo build --release --locked -p risk-bot
 ./target/release/risk-bot --init
