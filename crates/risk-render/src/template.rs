@@ -229,9 +229,9 @@ impl MapRenderTemplate {
             return;
         };
         let stripe = [
-            (fill[0] as f32 * 0.58) as u8,
-            (fill[1] as f32 * 0.58) as u8,
-            (fill[2] as f32 * 0.58) as u8,
+            (fill[0] as f32 * 0.48) as u8,
+            (fill[1] as f32 * 0.48) as u8,
+            (fill[2] as f32 * 0.48) as u8,
             fill[3],
         ];
         let w = self.width as usize;
@@ -248,7 +248,7 @@ impl MapRenderTemplate {
                     .iter_mut()
                     .enumerate()
                 {
-                    if (x_start + dx + y) % 10 < 3 {
+                    if (x_start + dx + y) % 14 < 5 {
                         px.copy_from_slice(&stripe);
                     } else {
                         px.copy_from_slice(&fill);

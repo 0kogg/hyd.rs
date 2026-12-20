@@ -2,15 +2,25 @@ use std::collections::HashMap;
 
 use risk_core::{BuildingKind, CampaignState, SettlementTier};
 
-const OUTLINE: [u8; 4] = [24, 24, 24, 240];
-const FILL_LIGHT: [u8; 4] = [250, 246, 232, 245];
-const FILL_GOLD: [u8; 4] = [245, 194, 66, 245];
-const FILL_DAMAGED: [u8; 4] = [140, 130, 125, 220];
-const SLASH_RED: [u8; 4] = [215, 58, 58, 255];
-const RAIL_CASING: [u8; 4] = [38, 30, 20, 230];
-const RAIL_CORE: [u8; 4] = [245, 190, 58, 250];
+const BADGE_BG: [u8; 4] = [20, 22, 26, 230];
+const BADGE_RING: [u8; 4] = [245, 240, 225, 245];
+const BADGE_BG_DMG: [u8; 4] = [54, 24, 24, 235];
+const BADGE_RING_DMG: [u8; 4] = [235, 75, 75, 255];
 
-/// Draws player-built rail connections beneath territory labels and icons.
+const FILL_TOWN: [u8; 4] = [248, 244, 228, 255];
+const FILL_CITY: [u8; 4] = [255, 222, 118, 255];
+const FILL_METRO: [u8; 4] = [255, 196, 48, 255];
+const FILL_FACTORY: [u8; 4] = [250, 168, 48, 255];
+const FILL_FORT: [u8; 4] = [118, 178, 245, 255];
+const FILL_AIRPORT: [u8; 4] = [84, 226, 220, 255];
+const FILL_AA: [u8; 4] = [246, 108, 108, 255];
+const FILL_DAMAGED: [u8; 4] = [165, 150, 145, 235];
+const SLASH_RED: [u8; 4] = [235, 58, 58, 255];
+
+const RAIL_CASING: [u8; 4] = [32, 24, 16, 240];
+const RAIL_CORE: [u8; 4] = [250, 194, 52, 255];
+
+/// Draws bold player-built rail lines beneath territory labels and icons.
 pub fn draw_campaign_rails(
     rgba: &mut [u8],
     width: u32,
@@ -22,12 +32,12 @@ pub fn draw_campaign_rails(
         let (Some(&(x0, y0)), Some(&(x1, y1))) = (centroids.get(a), centroids.get(b)) else {
             continue;
         };
-        draw_dashed_line(rgba, width, height, x0, y0, x1, y1, 10, 6, 4, RAIL_CASING);
-        draw_dashed_line(rgba, width, height, x0, y0, x1, y1, 10, 6, 2, RAIL_CORE);
+        draw_dashed_line(rgba, width, height, x0, y0, x1, y1, 16, 8, 7, RAIL_CASING);
+        draw_dashed_line(rgba, width, height, x0, y0, x1, y1, 16, 8, 3, RAIL_CORE);
     }
 }
 
-/// Draws crisp flat settlement and building silhouettes at each territory centroid.
+/// Draws bold, high-contrast badged settlement and building silhouettes at each territory centroid.
 pub fn draw_campaign_icons(
     rgba: &mut [u8],
     width: u32,
@@ -39,66 +49,86 @@ pub fn draw_campaign_icons(
         let Some(&(cx, cy)) = centroids.get(tid) else {
             continue;
         };
-        let mask: &[&str] = match settlement.tier {
-            SettlementTier::Town => &[
-                "..###..", ".#ooo#.", "#ooooo#", "#o#o#o#", "#ooooo#", ".#####.",
-            ],
-            SettlementTier::City => &[
-                "...###.....",
-                "..#ooo#.##.",
-                ".##ooo##oo#",
-                "#oo#o##ooo#",
-                "#ooooooooo#",
-                "#o#o#oo#o#o",
-                "###########",
-            ],
-            SettlementTier::Metropolis => &[
-                ".....#.....",
-                "...#####...",
-                ".##ooooo##.",
-                "#oo#ggg#oo#",
-                "#o#ooooo#o#",
-                "#o#o#g#o#o#",
-                "#ooooooooo#",
-                "###########",
-            ],
+        let (mask, fill): (&[&str], [u8; 4]) = match settlement.tier {
+            SettlementTier::Town => (&["..o..", ".ooo.", "ooooo", "o.o.o", "ooooo"], FILL_TOWN),
+            SettlementTier::City => (
+                &["..oo...", "..oo.oo", "o.oo.oo", "o.o..oo", "ooooooo"],
+                FILL_CITY,
+            ),
+            SettlementTier::Metropolis => (
+                &[
+                    "...o...", ".o.o.o.", ".ooooo.", "oo.o.oo", "oo...oo", "ooooooo",
+                ],
+                FILL_METRO,
+            ),
         };
-        blit_bitmap_icon(rgba, width, height, cx, cy + 18, mask, 2, false);
+        blit_badge_icon(rgba, width, height, cx, cy + 28, mask, fill, 3, 14, false);
     }
 
     for (tid, building) in &state.buildings {
         let Some(&(cx, cy)) = centroids.get(tid) else {
             continue;
         };
-        let mask: &[&str] = match building.kind {
-            BuildingKind::Factory => &[
-                "#..#...", "#..#...", "#..###.", "#.##o##", "#ooooo#", "#o#o#o#", "#######",
-            ],
-            BuildingKind::Fort => &[
-                "#.#.#.#", "#######", "#ooooo#", "#o###o#", ".#ooo#.", "..###..",
-            ],
-            BuildingKind::Airport => &[
-                "...#...", "..#o#..", "###o###", ".#ooo#.", "..#o#..", ".##o##.", "..###..",
-            ],
-            BuildingKind::AntiAir => &[
-                ".....##", "....#o#", "...#o#.", ".####..", "#oooo#.", "######.",
-            ],
+        let (mask, fill): (&[&str], [u8; 4]) = match building.kind {
+            BuildingKind::Factory => (
+                &["o...o", "o...o", "o.ooo", "ooooo", "o.o.o", "ooooo"],
+                FILL_FACTORY,
+            ),
+            BuildingKind::Fort => (
+                &["o.o.o", "ooooo", "ooooo", "oo.oo", ".ooo.", "..o.."],
+                FILL_FORT,
+            ),
+            BuildingKind::Airport => (
+                &["..o..", "..o..", "ooooo", "..o..", "..o..", ".ooo."],
+                FILL_AIRPORT,
+            ),
+            BuildingKind::AntiAir => (&["...oo", "..oo.", ".oo..", ".ooo.", "ooooo"], FILL_AA),
         };
-        blit_bitmap_icon(rgba, width, height, cx, cy - 20, mask, 2, building.damaged);
+        blit_badge_icon(
+            rgba,
+            width,
+            height,
+            cx,
+            cy - 28,
+            mask,
+            fill,
+            3,
+            14,
+            building.damaged,
+        );
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blit_bitmap_icon(
+fn blit_badge_icon(
     rgba: &mut [u8],
     w: u32,
     h: u32,
     cx: i32,
     cy: i32,
     rows: &[&str],
+    fill: [u8; 4],
     scale: i32,
+    radius: i32,
     damaged: bool,
 ) {
+    let bg = if damaged { BADGE_BG_DMG } else { BADGE_BG };
+    let ring = if damaged { BADGE_RING_DMG } else { BADGE_RING };
+    let fg = if damaged { FILL_DAMAGED } else { fill };
+
+    // Crisp circular badge backing with ring so icons pop over every map color.
+    let r2 = radius * radius;
+    let inner_r2 = (radius - 2) * (radius - 2);
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let d2 = dx * dx + dy * dy;
+            if d2 <= r2 {
+                let c = if d2 >= inner_r2 { ring } else { bg };
+                put_px(rgba, w, h, cx + dx, cy + dy, c);
+            }
+        }
+    }
+
     let rows_h = rows.len() as i32;
     let cols_w = rows.first().map(|r| r.len()).unwrap_or(0) as i32;
     let start_x = cx - (cols_w * scale) / 2;
@@ -106,24 +136,9 @@ fn blit_bitmap_icon(
 
     for (ry, row) in rows.iter().enumerate() {
         for (rx, ch) in row.chars().enumerate() {
-            let color = match ch {
-                '#' => OUTLINE,
-                'o' => {
-                    if damaged {
-                        FILL_DAMAGED
-                    } else {
-                        FILL_LIGHT
-                    }
-                }
-                'g' => {
-                    if damaged {
-                        FILL_DAMAGED
-                    } else {
-                        FILL_GOLD
-                    }
-                }
-                _ => continue,
-            };
+            if ch != 'o' {
+                continue;
+            }
             for sy in 0..scale {
                 for sx in 0..scale {
                     put_px(
@@ -132,7 +147,7 @@ fn blit_bitmap_icon(
                         h,
                         start_x + rx as i32 * scale + sx,
                         start_y + ry as i32 * scale + sy,
-                        color,
+                        fg,
                     );
                 }
             }
@@ -140,12 +155,11 @@ fn blit_bitmap_icon(
     }
 
     if damaged {
-        let diag = (rows_h.min(cols_w) * scale).max(6);
-        for d in 0..diag {
-            let px = start_x + d;
-            let py = start_y + d;
-            put_px(rgba, w, h, px, py, SLASH_RED);
-            put_px(rgba, w, h, px + 1, py, SLASH_RED);
+        let span = radius - 3;
+        for d in -span..=span {
+            for t in -1..=1 {
+                put_px(rgba, w, h, cx + d + t, cy + d, SLASH_RED);
+            }
         }
     }
 }
