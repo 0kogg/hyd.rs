@@ -18,4 +18,4 @@ Tracks planned features and polish items after the core port, `.rsm`/`.rsp` form
 - Real geographic biome tags across all 17 bundled `.rsm` maps (`plains`, `forest`, `hills`, `mountain`, `desert`, `urban`), subtle cartographic unclaimed-land biome color tints in `Campaign` games, and Campaign info in `/help`.
 - Option A crisp `Arial` color list font, `1600px` `Lanczos3` map rendering, exact Java `/help`, `/stats`, and `TurnEmbedUtil` wording.
 - `Nickname (@username)` player formatting across embeds, stored per game on `/join` with cache fallback.
-- Java-style interaction followup delivery (`↩ Original message was deleted`) with clean ephemeral ack deletion across all 15 public commands.
+- Java-style ephemeral ACK embed followed by public interaction followup reply (runner sees map replying to ACK; others see `Original message was deleted`) across all 15 public commands.

@@ -217,22 +217,12 @@ pub fn annotate_turn_spec_handles(
     }
 }
 
-/// Deletes the deferred ephemeral slash-command ack so no lingering confirmation box stays on screen
-/// after a public embed is posted (matching the Java bot's clean channel behavior).
-pub async fn delete_ephemeral_ack(ctx: crate::state::Context<'_>) {
-    if let poise::Context::Application(app_ctx) = ctx {
-        let _ = app_ctx.interaction.delete_response(ctx.http()).await;
-    }
-}
-
-/// Sends a public interaction followup linked to the deferred ephemeral command response,
-/// then deletes the ephemeral `@original` ack so no lingering confirmation box remains.
+/// Sends an ephemeral green ACK embed first, then posts the public result embed as an
+/// interaction followup replying to that ACK (matching the Java bot exactly).
 ///
-/// Because Discord treats the first webhook POST after a defer as the initial response edit
-/// (inheriting the ephemeral flag), callers that have not yet sent an ephemeral ack pass
-/// `ack_text: Some(...)` so `@original` is resolved first. Deleting `@original` afterward
-/// makes Discord render `Original message was deleted` right above the public embed,
-/// matching the Java bot's `hook.setEphemeral(false).sendMessage(...)` behavior.
+/// The runner sees the public map embed replying to their ephemeral ACK. Because the ACK is
+/// ephemeral, everyone else (and the runner after dismissing it) sees Discord's
+/// `Original message was deleted` indicator right above the public embed.
 /// Falls back to a standalone channel message if the followup fails or for prefix commands.
 pub async fn send_public_followup(
     ctx: crate::state::Context<'_>,
@@ -243,11 +233,12 @@ pub async fn send_public_followup(
 ) -> Result<(), crate::state::BotError> {
     if let poise::Context::Application(app_ctx) = ctx {
         if let Some(ack) = ack_text {
+            let ack_embed = crate::state::make_success_embed(&ctx.command().name, ack);
             let _ = app_ctx
                 .interaction
                 .edit_response(
                     ctx.http(),
-                    serenity::EditInteractionResponse::new().content(ack),
+                    serenity::EditInteractionResponse::new().embed(ack_embed),
                 )
                 .await;
         }
@@ -266,7 +257,6 @@ pub async fn send_public_followup(
             .await
         {
             Ok(_) => {
-                let _ = app_ctx.interaction.delete_response(ctx.http()).await;
                 return Ok(());
             }
             Err(err) => {
@@ -285,6 +275,5 @@ pub async fn send_public_followup(
         msg = msg.add_file(att);
     }
     ctx.channel_id().send_message(ctx.http(), msg).await?;
-    delete_ephemeral_ack(ctx).await;
     Ok(())
 }
