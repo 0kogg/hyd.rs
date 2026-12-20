@@ -270,7 +270,7 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     }
     send_public_followup(
         ctx,
-        Some("Skip successfully processed."),
+        Some("Player successfully skipped."),
         mention,
         turn_spec_to_embed(&spec),
         attachment,
@@ -887,7 +887,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     }
     send_public_followup(
         ctx,
-        Some("Leave successfully processed."),
+        Some("You have left the game."),
         None,
         turn_spec_to_embed(&spec),
         attachment,

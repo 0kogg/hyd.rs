@@ -472,7 +472,7 @@ pub async fn start(
         .unwrap_or_else(|| "map.png".to_owned());
     send_public_followup(
         ctx,
-        Some("Start successfully processed."),
+        Some("The game has been started."),
         mention,
         turn_spec_to_embed(&spec),
         Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),

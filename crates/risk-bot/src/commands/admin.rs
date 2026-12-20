@@ -174,7 +174,7 @@ pub async fn kick(
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
     send_public_followup(
         ctx,
-        Some("Kick successfully processed."),
+        Some("You have kicked a player from the game."),
         None,
         turn_spec_to_embed(&spec),
         None,
