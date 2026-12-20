@@ -37,18 +37,27 @@ pub fn draw_campaign_rails(
     }
 }
 
-/// Draws bold, high-contrast badged settlement and building silhouettes at each territory centroid.
+/// Draws bold, high-contrast badged settlement and building silhouettes strictly inside each
+/// territory, avoiding both the territory's own label and neighboring labels (e.g. `1F` vs `9D`).
 pub fn draw_campaign_icons(
     rgba: &mut [u8],
     width: u32,
     height: u32,
     state: &CampaignState,
-    centroids: &HashMap<String, (i32, i32)>,
+    template: &crate::template::MapRenderTemplate,
 ) {
+    let mut placed: HashMap<&str, Vec<(i32, i32, i32)>> = HashMap::new();
     for (tid, settlement) in &state.settlements {
-        let Some(&(cx, cy)) = centroids.get(tid) else {
+        if !template.has_territory(tid) {
             continue;
-        };
+        }
+        let avoid = placed.get(tid.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let (cx, cy, radius) = template.find_icon_anchor(tid, true, 13, avoid);
+        placed
+            .entry(tid.as_str())
+            .or_default()
+            .push((cx, cy, radius));
+        let scale = if radius <= 10 { 2 } else { 3 };
         let (mask, fill): (&[&str], [u8; 4]) = match settlement.tier {
             SettlementTier::Town => (&["..o..", ".ooo.", "ooooo", "o.o.o", "ooooo"], FILL_TOWN),
             SettlementTier::City => (
@@ -62,13 +71,22 @@ pub fn draw_campaign_icons(
                 FILL_METRO,
             ),
         };
-        blit_badge_icon(rgba, width, height, cx, cy + 28, mask, fill, 3, 14, false);
+        blit_badge_icon(
+            rgba, width, height, cx, cy, mask, fill, scale, radius, false,
+        );
     }
 
     for (tid, building) in &state.buildings {
-        let Some(&(cx, cy)) = centroids.get(tid) else {
+        if !template.has_territory(tid) {
             continue;
-        };
+        }
+        let avoid = placed.get(tid.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let (cx, cy, radius) = template.find_icon_anchor(tid, false, 13, avoid);
+        placed
+            .entry(tid.as_str())
+            .or_default()
+            .push((cx, cy, radius));
+        let scale = if radius <= 10 { 2 } else { 3 };
         let (mask, fill): (&[&str], [u8; 4]) = match building.kind {
             BuildingKind::Factory => (
                 &["o...o", "o...o", "o.ooo", "ooooo", "o.o.o", "ooooo"],
@@ -89,11 +107,11 @@ pub fn draw_campaign_icons(
             width,
             height,
             cx,
-            cy - 28,
+            cy,
             mask,
             fill,
-            3,
-            14,
+            scale,
+            radius,
             building.damaged,
         );
     }

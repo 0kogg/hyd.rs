@@ -200,6 +200,207 @@ impl MapRenderTemplate {
         out
     }
 
+    /// Finds an icon anchor `(x, y, radius)` strictly inside territory `id` that avoids covering
+    /// the territory's own label, neighboring labels (e.g. `1F` -> `9D`), and already-placed badges.
+    pub fn find_icon_anchor(
+        &self,
+        id: &str,
+        prefer_below: bool,
+        base_radius: i32,
+        avoid: &[(i32, i32, i32)],
+    ) -> (i32, i32, i32) {
+        let Some(comps) = self.territories.get(id) else {
+            return (0, 0, base_radius);
+        };
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut sx = 0u64;
+        let mut sy = 0u64;
+        let mut count = 0u64;
+
+        for comp in comps {
+            for &span in &comp.spans {
+                let y = unpack_y(span);
+                let x0 = unpack_x_start(span);
+                let len = unpack_len(span);
+                if len == 0 {
+                    continue;
+                }
+                let x1 = x0 + len - 1;
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                sx += (x0 as u64 + len as u64 / 2) * len as u64;
+                sy += y as u64 * len as u64;
+                count += len as u64;
+            }
+        }
+        let (Some(cx_u), Some(cy_u)) = (sx.checked_div(count), sy.checked_div(count)) else {
+            return (0, 0, base_radius);
+        };
+        let cx = cx_u as i32;
+        let cy = cy_u as i32;
+
+        // Build compact local ownership + text-pixel masks inside the territory bounding box.
+        let bw = (max_x - min_x + 1) as usize;
+        let bh = (max_y - min_y + 1) as usize;
+        if bw == 0 || bh == 0 || bw * bh > 2_000_000 {
+            let dy = if prefer_below { 24 } else { -24 };
+            return (cx, cy + dy, base_radius);
+        }
+        let mut inside = vec![false; bw * bh];
+        for comp in comps {
+            for &span in &comp.spans {
+                let y = (unpack_y(span) - min_y) as usize;
+                let x0 = (unpack_x_start(span) - min_x) as usize;
+                let len = unpack_len(span) as usize;
+                let row = y * bw;
+                for cell in &mut inside[row + x0..row + x0 + len] {
+                    *cell = true;
+                }
+            }
+        }
+        let w_u = self.width as usize;
+        let mut text_mask = vec![false; bw * bh];
+        for tp in &self.text_pixels {
+            let ty = tp.index / w_u;
+            let tx = tp.index % w_u;
+            if tx >= min_x as usize
+                && tx <= max_x as usize
+                && ty >= min_y as usize
+                && ty <= max_y as usize
+            {
+                let lx = (tx - min_x as usize) as i32;
+                let ly = (ty - min_y as usize) as i32;
+                // Pad text pixels slightly so badges stay completely clear of ID digits.
+                for oy in -3..=3 {
+                    let ny = ly + oy;
+                    if ny < 0 || ny as usize >= bh {
+                        continue;
+                    }
+                    let row = ny as usize * bw;
+                    for ox in -3..=3 {
+                        let nx = lx + ox;
+                        if nx >= 0 && (nx as usize) < bw {
+                            text_mask[row + nx as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let pref_x = cx;
+        let pref_y = cy + if prefer_below { 24 } else { -24 };
+
+        let score_at = |gx: i32, gy: i32, r: i32| -> (f32, f32) {
+            let mut total = 0u32;
+            let mut in_cnt = 0u32;
+            let mut text_cnt = 0u32;
+            let r2 = r * r;
+            // Sample every 2px for speed while remaining accurate at radius 10..14.
+            let mut dy = -r;
+            while dy <= r {
+                let mut dx = -r;
+                while dx <= r {
+                    if dx * dx + dy * dy <= r2 {
+                        total += 1;
+                        let lx = (gx + dx) - min_x as i32;
+                        let ly = (gy + dy) - min_y as i32;
+                        if lx >= 0 && ly >= 0 && (lx as usize) < bw && (ly as usize) < bh {
+                            let idx = (ly as usize) * bw + (lx as usize);
+                            if inside[idx] {
+                                in_cnt += 1;
+                            }
+                            if text_mask[idx] {
+                                text_cnt += 1;
+                            }
+                        }
+                    }
+                    dx += 2;
+                }
+                dy += 2;
+            }
+            let frac_in = if total == 0 {
+                0.0
+            } else {
+                in_cnt as f32 / total as f32
+            };
+            let frac_text = if total == 0 {
+                0.0
+            } else {
+                text_cnt as f32 / total as f32
+            };
+            let dist = (((gx - pref_x).pow(2) + (gy - pref_y).pow(2)) as f32).sqrt();
+            let mut overlap_penalty = 0.0f32;
+            for &(ax, ay, ar) in avoid {
+                let min_d = (r + ar + 4) as f32;
+                let d = (((gx - ax).pow(2) + (gy - ay).pow(2)) as f32).sqrt();
+                if d < min_d {
+                    overlap_penalty += (min_d - d) * 18.0 + 140.0;
+                }
+            }
+            // Heavily prioritize staying 100% inside the territory, off text labels, and off other badges.
+            let score = frac_in * 100.0 - frac_text * 260.0 - overlap_penalty - dist * 0.10;
+            (score, frac_in)
+        };
+
+        let pick_for_radius = |r: i32| -> (i32, i32, f32, f32) {
+            let step = (bw.max(bh) / 14).clamp(4, 14) as i32;
+            let mut best = (cx, cy, f32::NEG_INFINITY, 0.0f32);
+            let mut gy = min_y as i32 + r / 2;
+            while gy <= max_y as i32 - r / 2 {
+                let mut gx = min_x as i32 + r / 2;
+                while gx <= max_x as i32 - r / 2 {
+                    let lx = (gx - min_x as i32) as usize;
+                    let ly = (gy - min_y as i32) as usize;
+                    if lx < bw && ly < bh && inside[ly * bw + lx] {
+                        let (sc, frac_in) = score_at(gx, gy, r);
+                        if sc > best.2 {
+                            best = (gx, gy, sc, frac_in);
+                        }
+                    }
+                    gx += step;
+                }
+                gy += step;
+            }
+            // Also check horizontal flank candidates beside centroid (great for wide flat tiles like 1F).
+            for dx in [22, -22, 32, -32, 42, -42] {
+                let gx = cx + dx;
+                let gy = cy;
+                let lx = gx - min_x as i32;
+                let ly = gy - min_y as i32;
+                if lx >= 0
+                    && ly >= 0
+                    && (lx as usize) < bw
+                    && (ly as usize) < bh
+                    && inside[(ly as usize) * bw + (lx as usize)]
+                {
+                    let (sc, frac_in) = score_at(gx, gy, r);
+                    if sc > best.2 {
+                        best = (gx, gy, sc, frac_in);
+                    }
+                }
+            }
+            best
+        };
+
+        let (bx, by, _bsc, bfrac) = pick_for_radius(base_radius);
+        if bfrac >= 0.85 {
+            return (bx, by, base_radius);
+        }
+        // Compact badge for small/narrow territories so it stays clean and off neighbor labels.
+        let small_r = (base_radius - 4).max(9);
+        let (sx_pos, sy_pos, _ssc, sfrac) = pick_for_radius(small_r);
+        if sfrac >= bfrac {
+            (sx_pos, sy_pos, small_r)
+        } else {
+            (bx, by, base_radius)
+        }
+    }
+
     /// Paints a regular territory onto an RGBA pixel slice using precomputed horizontal spans.
     pub fn fill_territory(&self, rgba: &mut [u8], id: &str, fill: [u8; 4]) {
         let Some(components) = self.territories.get(id) else {

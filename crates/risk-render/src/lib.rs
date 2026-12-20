@@ -103,7 +103,7 @@ pub fn render_game_png_with_supply(
             template.width,
             template.height,
             &game.campaign,
-            &centroids,
+            template,
         );
     } else {
         template.draw_text_layer(&mut rgba);
@@ -261,6 +261,38 @@ mod tests {
                 turns_held: 0,
             },
         );
+        game.campaign.settlements.insert(
+            "1F".to_owned(),
+            risk_core::SettlementState {
+                tier: risk_core::SettlementTier::Town,
+                turns_held: 0,
+            },
+        );
+        game.campaign.settlements.insert(
+            "10D".to_owned(),
+            risk_core::SettlementState {
+                tier: risk_core::SettlementTier::Town,
+                turns_held: 0,
+            },
+        );
+        game.claims.push(risk_core::LegacyClaim {
+            identifier: risk_core::StringId::new(game.nations[1].identifier.id.clone()),
+            territory: risk_core::LegacyClaimedTerritory {
+                identity: risk_core::LegacyTerritoryIdentity {
+                    raw_value: "1F".to_owned(),
+                },
+                territory_type: TerritoryType::Plain,
+            },
+        });
+        game.claims.push(risk_core::LegacyClaim {
+            identifier: risk_core::StringId::new(game.nations[1].identifier.id.clone()),
+            territory: risk_core::LegacyClaimedTerritory {
+                identity: risk_core::LegacyTerritoryIdentity {
+                    raw_value: "10D".to_owned(),
+                },
+                territory_type: TerritoryType::Plain,
+            },
+        });
         game.campaign.buildings.insert(
             "10L".to_owned(),
             risk_core::BuildingState {
