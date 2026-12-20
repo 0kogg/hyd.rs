@@ -418,7 +418,8 @@ impl MapRenderTemplate {
         }
         let w = self.width as usize;
         let h = self.height as usize;
-        let mut owner_grid = vec![0u16; w * h];
+        let total = w * h;
+        let mut owner_grid = vec![0u16; total];
         const UNCLAIMED: u16 = u16::MAX;
 
         // First mark every unclaimed territory so border rays can distinguish land vs sea.
@@ -455,23 +456,204 @@ impl MapRenderTemplate {
             }
         }
 
-        // Scale border thickness proportionally to map width (5-6px at 2360px -> ~3.7px at 1600px).
-        let border_px = ((self.width as f32 / 2360.0) * 5.5).round().clamp(3.0, 7.0) as i32;
-        let diag_px = ((border_px as f32) * 0.75).round().max(2.0) as i32;
-        let bridge_px: i32 = ((self.width as f32 / 2360.0) * 9.0)
-            .round()
-            .clamp(5.0, 11.0) as i32;
+        // Scale border thickness and tile-border bridge radius proportionally to map width.
+        let border_px = ((self.width as f32 / 2360.0) * 6.0).round().clamp(3.0, 7.0) as usize;
+        let gap_px = ((self.width as f32 / 2360.0) * 4.0).round().clamp(3.0, 5.0) as usize;
 
-        let dirs: [(i32, i32, i32); 8] = [
-            (1, 0, border_px),
-            (-1, 0, border_px),
-            (0, 1, border_px),
-            (0, -1, border_px),
-            (1, 1, diag_px),
-            (1, -1, diag_px),
-            (-1, 1, diag_px),
-            (-1, -1, diag_px),
+        // Step 1: Simultaneously dilate all land labels across narrow brown tile borders (<= 2*gap_px).
+        // Curved/tangent internal seams between same-nation tiles merge seamlessly with zero streaks.
+        let mut bridge = owner_grid.clone();
+        let mut next_bridge = bridge.clone();
+        for _ in 0..gap_px {
+            let mut changed = false;
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..w {
+                    let idx = row + x;
+                    if bridge[idx] != 0 {
+                        continue;
+                    }
+                    let mut val = 0u16;
+                    if x > 0 && bridge[idx - 1] != 0 {
+                        val = bridge[idx - 1];
+                    } else if x + 1 < w && bridge[idx + 1] != 0 {
+                        val = bridge[idx + 1];
+                    } else if y > 0 && bridge[idx - w] != 0 {
+                        val = bridge[idx - w];
+                    } else if y + 1 < h && bridge[idx + w] != 0 {
+                        val = bridge[idx + w];
+                    }
+                    if val != 0 {
+                        next_bridge[idx] = val;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            bridge.copy_from_slice(&next_bridge);
+        }
+
+        // Step 2: Shrink true ocean (bridge == 0) back by gap_px across unowned border pixels only,
+        // so coastlines match the exact thickness of enemy/unclaimed frontiers without creeping into
+        // same-nation internal borders.
+        let mut is_sea = vec![false; total];
+        for (sea, &b) in is_sea.iter_mut().zip(&bridge) {
+            if b == 0 {
+                *sea = true;
+            }
+        }
+        let mut next_sea = is_sea.clone();
+        for _ in 0..gap_px {
+            let mut changed = false;
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..w {
+                    let idx = row + x;
+                    if is_sea[idx] || owner_grid[idx] != 0 {
+                        continue;
+                    }
+                    let touch = (x > 0 && is_sea[idx - 1])
+                        || (x + 1 < w && is_sea[idx + 1])
+                        || (y > 0 && is_sea[idx - w])
+                        || (y + 1 < h && is_sea[idx + w]);
+                    if touch {
+                        next_sea[idx] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            is_sea.copy_from_slice(&next_sea);
+        }
+
+        // Step 3: Seed a uniform chamfer distance field (cardinal = 10, diagonal = 14) strictly
+        // from true outer frontier edges (enemy, unclaimed, or sea), then expand inward inside each
+        // nation's own pixels.
+        let max_cost = (border_px * 10) as u16;
+        const INF: u16 = u16::MAX;
+        let mut dist = vec![INF; total];
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); max_cost as usize + 1];
+
+        let push_seed = |idx: usize, d: u16, dist: &mut [u16], buckets: &mut [Vec<usize>]| {
+            if d <= max_cost && d < dist[idx] {
+                dist[idx] = d;
+                buckets[d as usize].push(idx);
+            }
+        };
+
+        for &(tid, _n_idx, _, _) in claims {
+            let Some(components) = self.territories.get(tid) else {
+                continue;
+            };
+            for comp in components {
+                for &span in &comp.spans {
+                    let y = unpack_y(span) as usize;
+                    let x0 = unpack_x_start(span) as usize;
+                    let len = unpack_len(span) as usize;
+                    let row = y * w;
+                    for dx in 0..len {
+                        let x = x0 + dx;
+                        let idx = row + x;
+                        let at_edge = x == 0
+                            || y == 0
+                            || x + 1 >= w
+                            || y + 1 >= h
+                            || is_sea[idx - 1]
+                            || is_sea[idx + 1]
+                            || is_sea[idx - w]
+                            || is_sea[idx + w];
+                        if at_edge {
+                            push_seed(idx, 15, &mut dist, &mut buckets);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also seed enemy/unclaimed frontiers where bridge meets a different non-zero label.
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let idx = row + x;
+                let code = bridge[idx];
+                if code == 0 || code == UNCLAIMED {
+                    continue;
+                }
+                let mut foreign = false;
+                if x > 0 {
+                    let q = bridge[idx - 1];
+                    if q != 0 && q != code {
+                        foreign = true;
+                    }
+                }
+                if !foreign && x + 1 < w {
+                    let q = bridge[idx + 1];
+                    if q != 0 && q != code {
+                        foreign = true;
+                    }
+                }
+                if !foreign && y > 0 {
+                    let q = bridge[idx - w];
+                    if q != 0 && q != code {
+                        foreign = true;
+                    }
+                }
+                if !foreign && y + 1 < h {
+                    let q = bridge[idx + w];
+                    if q != 0 && q != code {
+                        foreign = true;
+                    }
+                }
+                if foreign {
+                    push_seed(idx, 0, &mut dist, &mut buckets);
+                }
+            }
+        }
+
+        // Dial's bucket Dijkstra within each nation's bridged mask up to max_cost.
+        let n_dirs: [(isize, isize, u16); 8] = [
+            (1, 0, 10),
+            (-1, 0, 10),
+            (0, 1, 10),
+            (0, -1, 10),
+            (1, 1, 14),
+            (1, -1, 14),
+            (-1, 1, 14),
+            (-1, -1, 14),
         ];
+        for cost in 0..=max_cost as usize {
+            while let Some(idx) = buckets[cost].pop() {
+                if dist[idx] != cost as u16 {
+                    continue;
+                }
+                let code = bridge[idx];
+                let x = (idx % w) as isize;
+                let y = (idx / w) as isize;
+                for &(dx, dy, step) in &n_dirs {
+                    let nc = cost as u16 + step;
+                    if nc > max_cost {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                        continue;
+                    }
+                    let nidx = ny as usize * w + nx as usize;
+                    if bridge[nidx] != code {
+                        continue;
+                    }
+                    if nc < dist[nidx] {
+                        dist[nidx] = nc;
+                        buckets[nc as usize].push(nidx);
+                    }
+                }
+            }
+        }
 
         let border_color_for = |fill: [u8; 4]| -> [u8; 4] {
             let lum = 0.299 * fill[0] as f32 + 0.587 * fill[1] as f32 + 0.114 * fill[2] as f32;
@@ -503,7 +685,6 @@ impl MapRenderTemplate {
             let Some(components) = self.territories.get(tid) else {
                 continue;
             };
-            let code = (n_idx + 1) as u16;
             let (fill, mask_fill) = nation_colors[n_idx];
             let border_col = border_color_for(fill);
             let tint_alpha = if is_capital { 0.44 } else { 0.34 };
@@ -513,63 +694,17 @@ impl MapRenderTemplate {
                     let y = unpack_y(span) as usize;
                     let x0 = unpack_x_start(span) as usize;
                     let len = unpack_len(span) as usize;
-                    let yi = y as i32;
+                    let row = y * w;
 
                     for dx in 0..len {
                         let x = x0 + dx;
-                        let xi = x as i32;
-                        let off = (y * w + x) * 4;
-                        let base = [rgba[off], rgba[off + 1], rgba[off + 2], 255];
+                        let idx = row + x;
+                        let off = idx * 4;
 
-                        let mut is_frontier = false;
-                        'ray: for &(ux, uy, max_d) in &dirs {
-                            let mut left_own = false;
-                            let mut hit_same = false;
-                            let mut steps = 0;
-                            while steps < max_d + bridge_px {
-                                steps += 1;
-                                let nx = xi + ux * steps;
-                                let ny = yi + uy * steps;
-                                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
-                                    if left_own {
-                                        break;
-                                    }
-                                    // Hit map edge within border_px.
-                                    is_frontier = true;
-                                    break 'ray;
-                                }
-                                let g = owner_grid[ny as usize * w + nx as usize];
-                                if !left_own {
-                                    if steps > max_d {
-                                        break;
-                                    }
-                                    if g != code {
-                                        left_own = true;
-                                        if g != 0 {
-                                            // Directly hit another nation or unclaimed tile.
-                                            is_frontier = true;
-                                            break 'ray;
-                                        }
-                                    }
-                                } else if g != 0 {
-                                    if g == code {
-                                        hit_same = true;
-                                    } else {
-                                        is_frontier = true;
-                                        break 'ray;
-                                    }
-                                    break;
-                                }
-                            }
-                            if left_own && !hit_same {
-                                is_frontier = true;
-                                break 'ray;
-                            }
-                        }
-
-                        if is_frontier {
+                        if dist[idx] <= max_cost {
                             rgba[off..off + 4].copy_from_slice(&border_col);
                         } else {
+                            let base = [rgba[off], rgba[off + 1], rgba[off + 2], 255];
                             let mut col = blend(base, fill, tint_alpha);
                             if is_capital && has_mask {
                                 if let Some(mask) = capital_mask {
