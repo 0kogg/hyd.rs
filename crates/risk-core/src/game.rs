@@ -1159,6 +1159,10 @@ impl Game {
                             // Remaining stacked claim on a tile already captured earlier this turn.
                             continue;
                         }
+                        if self.is_feature_enabled(Feature::Campaign) {
+                            let econ = self.campaign.economy_mut(nation_id);
+                            econ.ammo = econ.ammo.saturating_sub(1);
+                        }
                         if attack.success(
                             nation_id,
                             &defender_id,

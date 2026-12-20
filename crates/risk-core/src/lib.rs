@@ -6,15 +6,18 @@ pub mod palettes;
 pub use campaign::{
     biome_defense_bonus, compute_all_unsupplied, compute_all_unsupplied_with_campaign,
     compute_supply_status, compute_supply_status_with_campaign, demolish_building,
+    effective_building_cost, effective_nuke_cost, effective_rail_cost, effective_strike_cost,
     execute_bombing_strike, execute_nuclear_strike, on_territory_captured, repair_all_buildings,
-    tick_nation_campaign_turn, tick_nation_supply, upgrade_building, BuildingKind, BuildingState,
-    CampaignAttack, CampaignState, CampaignTurnReport, NationEconomy, NukeOutcome, NukeTier,
-    SettlementState, SettlementTier, StrikeOutcome, SupplyStatus, BOMBER_FUNDS_COST,
-    BOMBER_MANPOWER_COST, CITY_FUNDS_COST, MAX_ATTACK_SIDES, MAX_DEFENSE_SIDES,
-    METROPOLIS_FUNDS_COST, NUKE_BOMBER_FUNDS_COST, NUKE_BOMBER_MANPOWER_COST,
+    research_tech, tick_nation_campaign_turn, tick_nation_supply, upgrade_building, BuildingKind,
+    BuildingState, CampaignAttack, CampaignState, CampaignTurnReport, NationEconomy, NationTech,
+    NukeOutcome, NukeTier, SettlementState, SettlementTier, StrikeOutcome, SupplyStatus,
+    TechBranch, BASE_AMMO_PER_TURN, BOMBER_FUNDS_COST, BOMBER_MANPOWER_COST, CITY_FUNDS_COST,
+    MAX_AMMO, MAX_ATTACK_SIDES, MAX_DEFENSE_SIDES, METROPOLIS_FUNDS_COST, NUKE_BOMBER_AMMO_COST,
+    NUKE_BOMBER_FUNDS_COST, NUKE_BOMBER_MANPOWER_COST, NUKE_MISSILE_AMMO_COST,
     NUKE_MISSILE_FUNDS_COST, NUKE_MISSILE_MANPOWER_COST, RAIL_FUNDS_COST, RAIL_MANPOWER_COST,
     RESEARCH_LV2_FUNDS_COST, RESEARCH_LV3_FUNDS_COST, SETTLEMENT_AUTO_UPGRADE_TURNS,
-    SILO_UPKEEP_PER_TURN, SUPPLY_COLLAPSE_TURNS, TOWN_FUNDS_COST,
+    SILO_UPKEEP_PER_TURN, STARTING_AMMO, STRIKE_AMMO_COST, SUPPLY_COLLAPSE_TURNS, TECH_LV1_COST,
+    TECH_LV2_COST, TECH_LV3_COST, TOWN_FUNDS_COST,
 };
 
 pub use game::{
@@ -667,7 +670,7 @@ mod tests {
             vec![("A".to_owned(), SettlementTier::City)]
         );
         assert_eq!(state.settlements["A"].tier, SettlementTier::City);
-        assert_eq!(state.calc_manpower("n1", &claims), 10 + 12);
+        assert_eq!(state.calc_manpower("n1", &claims), 10 + 12 + 2);
 
         // Capturing A degrades City -> Town and marks Factory damaged.
         on_territory_captured(&mut state, "A");
@@ -928,5 +931,40 @@ mod tests {
         assert!(!game.campaign.buildings.contains_key("E"));
         assert!(!game.campaign.economy.contains_key(&n2));
         assert!(game.campaign.rails.is_empty());
+
+        // 8. Unified tech tree, civilian population bonus, and generous ammo + AmmoCamp.
+        game.campaign.buildings.insert(
+            "A".to_owned(),
+            BuildingState {
+                kind: BuildingKind::ResearchCenter,
+                level: 3,
+                damaged: false,
+            },
+        );
+        game.campaign.buildings.insert(
+            "B".to_owned(),
+            BuildingState {
+                kind: BuildingKind::AmmoCamp,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.campaign.economy_mut(&n1).funds = 100;
+        let (br, lv, cost) =
+            research_tech(&mut game.campaign, &n1, TechBranch::Military, &game.claims).unwrap();
+        assert_eq!((br, lv, cost), (TechBranch::Military, 1, TECH_LV1_COST));
+        assert_eq!(
+            effective_building_cost(&game.campaign, &n1, BuildingKind::CommandPost),
+            6
+        );
+        assert_eq!(
+            effective_strike_cost(&game.campaign, &n1),
+            BOMBER_FUNDS_COST - 2
+        );
+        let (_, _, _) =
+            research_tech(&mut game.campaign, &n1, TechBranch::Industry, &game.claims).unwrap();
+        let ammo_inc = game.campaign.calc_ammo_income(&n1, &game.claims);
+        assert!(ammo_inc >= BASE_AMMO_PER_TURN + 8);
+        assert!(game.campaign.calc_population(&n1, &game.claims) >= 10);
     }
 }

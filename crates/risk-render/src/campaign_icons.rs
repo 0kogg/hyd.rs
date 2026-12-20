@@ -18,6 +18,7 @@ const FILL_COMMAND: [u8; 4] = [248, 86, 86, 255];
 const FILL_REPAIR: [u8; 4] = [68, 224, 152, 255];
 const FILL_RESEARCH: [u8; 4] = [174, 138, 255, 255];
 const FILL_SILO: [u8; 4] = [255, 212, 42, 255];
+const FILL_AMMO: [u8; 4] = [235, 148, 86, 255];
 const RING_SILO: [u8; 4] = [255, 198, 36, 255];
 const FILL_DAMAGED: [u8; 4] = [165, 150, 145, 235];
 const SLASH_RED: [u8; 4] = [235, 58, 58, 255];
@@ -122,6 +123,7 @@ pub fn draw_campaign_icons(
                 &[".ooo.", "..o..", "..o..", ".ooo.", "ooooo"],
                 FILL_RESEARCH,
             ),
+            BuildingKind::AmmoCamp => (&["o.o.o", "o.o.o", "ooooo", "ooooo", "o...o"], FILL_AMMO),
         };
         let is_silo = building.kind == BuildingKind::ResearchCenter && building.level >= 3;
         blit_badge_icon_with_ring(

@@ -34,6 +34,17 @@ pub const NUKE_BOMBER_FUNDS_COST: u32 = 22;
 pub const NUKE_BOMBER_MANPOWER_COST: u32 = 15;
 pub const NUKE_MISSILE_FUNDS_COST: u32 = 34;
 pub const NUKE_MISSILE_MANPOWER_COST: u32 = 20;
+/// Generous ammo defaults and light usage costs (never soft-locks turns).
+pub const STARTING_AMMO: u32 = 12;
+pub const BASE_AMMO_PER_TURN: u32 = 6;
+pub const MAX_AMMO: u32 = 60;
+pub const STRIKE_AMMO_COST: u32 = 4;
+pub const NUKE_BOMBER_AMMO_COST: u32 = 8;
+pub const NUKE_MISSILE_AMMO_COST: u32 = 12;
+/// 3-branch tech tree funds costs (`Lv1`, `Lv2`, `Lv3`).
+pub const TECH_LV1_COST: u32 = 10;
+pub const TECH_LV2_COST: u32 = 14;
+pub const TECH_LV3_COST: u32 = 18;
 
 /// Settlement tier on a territory (`Town` -> `City` -> `Metropolis`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -68,6 +79,15 @@ impl SettlementTier {
             Self::Town => 10,
             Self::City => 12,
             Self::Metropolis => 13,
+        }
+    }
+
+    /// Passive civilian population bonus contributing to taxes and manpower ceiling.
+    pub fn population_bonus(self) -> u32 {
+        match self {
+            Self::Town => 8,
+            Self::City => 16,
+            Self::Metropolis => 26,
         }
     }
 
@@ -124,6 +144,7 @@ pub enum BuildingKind {
     CommandPost,
     RepairDepot,
     ResearchCenter,
+    AmmoCamp,
 }
 
 impl BuildingKind {
@@ -136,6 +157,7 @@ impl BuildingKind {
             Self::CommandPost => "Command Post",
             Self::RepairDepot => "Repair Depot",
             Self::ResearchCenter => "Research Center",
+            Self::AmmoCamp => "Ammo Camp",
         }
     }
 
@@ -160,6 +182,7 @@ impl BuildingKind {
             Self::CommandPost => 8,
             Self::RepairDepot => 10,
             Self::ResearchCenter => 14,
+            Self::AmmoCamp => 8,
         }
     }
 
@@ -172,6 +195,7 @@ impl BuildingKind {
             Self::CommandPost => 8,
             Self::RepairDepot => 8,
             Self::ResearchCenter => 12,
+            Self::AmmoCamp => 6,
         }
     }
 
@@ -214,8 +238,70 @@ fn default_level() -> u8 {
     1
 }
 
-/// Per-nation economy and temporary bombing status.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// 3-branch Campaign technology tree (`Lv0 -> Lv1 -> Lv2 -> Lv3`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TechBranch {
+    Military,
+    Industry,
+    Defense,
+}
+
+impl TechBranch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Military => "Military",
+            Self::Industry => "Industry",
+            Self::Defense => "Defense",
+        }
+    }
+
+    pub fn cost_for_level(level: u8) -> Option<u32> {
+        match level {
+            1 => Some(TECH_LV1_COST),
+            2 => Some(TECH_LV2_COST),
+            3 => Some(TECH_LV3_COST),
+            _ => None,
+        }
+    }
+}
+
+/// Unlocked tech levels per nation (`0..=3` per branch).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NationTech {
+    #[serde(default)]
+    pub military: u8,
+    #[serde(default)]
+    pub industry: u8,
+    #[serde(default)]
+    pub defense: u8,
+}
+
+impl NationTech {
+    pub fn level(self, branch: TechBranch) -> u8 {
+        match branch {
+            TechBranch::Military => self.military,
+            TechBranch::Industry => self.industry,
+            TechBranch::Defense => self.defense,
+        }
+    }
+
+    pub fn set_level(&mut self, branch: TechBranch, lv: u8) {
+        match branch {
+            TechBranch::Military => self.military = lv,
+            TechBranch::Industry => self.industry = lv,
+            TechBranch::Defense => self.defense = lv,
+        }
+    }
+}
+
+fn default_starting_ammo() -> u32 {
+    STARTING_AMMO
+}
+
+/// Per-nation economy, civilian population, ammo supply, tech levels, and bombing status.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NationEconomy {
     #[serde(default)]
@@ -223,7 +309,26 @@ pub struct NationEconomy {
     #[serde(default)]
     pub manpower: u32,
     #[serde(default)]
+    pub population: u32,
+    #[serde(default = "default_starting_ammo")]
+    pub ammo: u32,
+    #[serde(default)]
+    pub tech: NationTech,
+    #[serde(default)]
     pub bombing_penalty_turns: u8,
+}
+
+impl Default for NationEconomy {
+    fn default() -> Self {
+        Self {
+            funds: 0,
+            manpower: 0,
+            population: 0,
+            ammo: STARTING_AMMO,
+            tech: NationTech::default(),
+            bombing_penalty_turns: 0,
+        }
+    }
 }
 
 /// Persistent per-game state for `Feature::Campaign`, stored inside `LegacySave.extra["campaign"]`
@@ -273,7 +378,54 @@ impl CampaignState {
         }
     }
 
-    /// Computes a nation's expected funds income per turn from owned tiles, settlements, and factories.
+    /// Computes a nation's civilian population from base, territory count, and settlements.
+    pub fn calc_population(&self, nation_id: &str, claims: &[LegacyClaim]) -> u32 {
+        let mut owned = 0u32;
+        let mut pop = 10u32;
+        for c in claims {
+            if c.identifier.id != nation_id {
+                continue;
+            }
+            owned += 1;
+            let tid = c.territory.identity.raw_value.as_str();
+            if let Some(s) = self.settlements.get(tid) {
+                pop += s.tier.population_bonus();
+            }
+        }
+        pop + owned / 3
+    }
+
+    /// Computes a nation's ammo gained per turn (generous baseline + factories + ammo camps).
+    pub fn calc_ammo_income(&self, nation_id: &str, claims: &[LegacyClaim]) -> u32 {
+        let mut ammo = BASE_AMMO_PER_TURN;
+        for c in claims {
+            if c.identifier.id != nation_id {
+                continue;
+            }
+            let tid = c.territory.identity.raw_value.as_str();
+            if let Some(b) = self.buildings.get(tid) {
+                if !b.damaged {
+                    match b.kind {
+                        BuildingKind::Factory => ammo += 4,
+                        BuildingKind::AmmoCamp => ammo += 8,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ammo
+    }
+
+    /// Returns a nation's unlocked tech levels (defaults to Lv0 in all branches).
+    pub fn tech_of(&self, nation_id: &str) -> NationTech {
+        self.economy
+            .get(nation_id)
+            .map(|e| e.tech)
+            .unwrap_or_default()
+    }
+
+    /// Computes a nation's expected funds income per turn from owned tiles, settlements, factories,
+    /// passive civilian taxes (capped at +6), and Industry Lv1 (+2).
     pub fn calc_income(&self, nation_id: &str, claims: &[LegacyClaim]) -> u32 {
         let mut owned = 0u32;
         let mut bonus = 0u32;
@@ -292,10 +444,16 @@ impl CampaignState {
                 }
             }
         }
-        (owned / 2).max(2) + bonus
+        let pop_bonus = (self.calc_population(nation_id, claims) / 20).min(6);
+        let tech_bonus = if self.tech_of(nation_id).industry >= 1 {
+            2
+        } else {
+            0
+        };
+        (owned / 2).max(2) + bonus + pop_bonus + tech_bonus
     }
 
-    /// Computes a nation's manpower pool from base + settlements (no runaway scaling).
+    /// Computes a nation's manpower pool from base + settlements + civilian bonus.
     pub fn calc_manpower(&self, nation_id: &str, claims: &[LegacyClaim]) -> u32 {
         let mut pool = 10u32;
         for c in claims {
@@ -307,7 +465,8 @@ impl CampaignState {
                 pool += s.tier.manpower_bonus();
             }
         }
-        pool
+        let pop = self.calc_population(nation_id, claims);
+        pool + (pop / 20) * 2
     }
 }
 
@@ -460,7 +619,7 @@ pub struct CampaignTurnReport {
     pub event_note: Option<String>,
 }
 
-/// Advances supply-line collapse counters for `nation_id` (simple Phase 1 helper).
+/// Advances supply-line collapse counters for `nation_id` (Defense Lv3 increases collapse to 4).
 pub fn tick_nation_supply(
     nation_id: &str,
     claims: &mut Vec<LegacyClaim>,
@@ -468,6 +627,11 @@ pub fn tick_nation_supply(
     adjacency: &AdjacencyTable,
 ) -> Vec<String> {
     let status = compute_supply_status_with_campaign(nation_id, claims, adjacency, Some(state));
+    let collapse_limit = if state.tech_of(nation_id).defense >= 3 {
+        SUPPLY_COLLAPSE_TURNS + 1
+    } else {
+        SUPPLY_COLLAPSE_TURNS
+    };
 
     for tid in &status.supplied {
         state.disconnected_turns.remove(tid);
@@ -477,7 +641,7 @@ pub fn tick_nation_supply(
     for tid in &status.unsupplied {
         let turns = state.disconnected_turns.entry(tid.clone()).or_insert(0);
         *turns = turns.saturating_add(1);
-        if *turns >= SUPPLY_COLLAPSE_TURNS {
+        if *turns >= collapse_limit {
             collapsed.push(tid.clone());
         }
     }
@@ -513,9 +677,12 @@ pub fn tick_nation_campaign_turn(
 ) -> CampaignTurnReport {
     let collapsed = tick_nation_supply(nation_id, claims, state, adjacency);
 
-    // Economy payout + manpower refresh + silo upkeep.
+    // Economy payout + manpower + civilian population + ammo refill + silo upkeep.
     let income = state.calc_income(nation_id, claims);
     let manpower = state.calc_manpower(nation_id, claims);
+    let population = state.calc_population(nation_id, claims);
+    let ammo_income = state.calc_ammo_income(nation_id, claims);
+    let tech = state.tech_of(nation_id);
     let owned: BTreeSet<String> = claims
         .iter()
         .filter(|c| c.identifier.id == nation_id)
@@ -535,6 +702,8 @@ pub fn tick_nation_campaign_turn(
     let upkeep_paid = upkeep.min(econ.funds);
     econ.funds = econ.funds.saturating_sub(upkeep_paid);
     econ.manpower = manpower;
+    econ.population = population;
+    econ.ammo = econ.ammo.saturating_add(ammo_income).min(MAX_AMMO);
     econ.bombing_penalty_turns = econ.bombing_penalty_turns.saturating_sub(1);
 
     // Repair Depot auto-repair: each undamaged depot repairs 1 damaged building on self or neighbor.
@@ -570,12 +739,17 @@ pub fn tick_nation_campaign_turn(
     }
 
     // Advance settlement auto-upgrade timers on owned tiles.
+    let upgrade_turns = if tech.industry >= 3 {
+        SETTLEMENT_AUTO_UPGRADE_TURNS - 1
+    } else {
+        SETTLEMENT_AUTO_UPGRADE_TURNS
+    };
     let mut upgraded_settlements = Vec::new();
     for tid in &owned {
         if let Some(s) = state.settlements.get_mut(tid) {
             if let Some(next_tier) = s.tier.upgrade() {
                 s.turns_held = s.turns_held.saturating_add(1);
-                if s.turns_held >= SETTLEMENT_AUTO_UPGRADE_TURNS {
+                if s.turns_held >= upgrade_turns {
                     s.tier = next_tier;
                     s.turns_held = 0;
                     upgraded_settlements.push((tid.clone(), next_tier));
@@ -732,6 +906,102 @@ pub fn upgrade_building(
     Ok((cur.kind, next_level, cost))
 }
 
+/// Returns effective building construction funds cost after tech discounts.
+pub fn effective_building_cost(state: &CampaignState, nation_id: &str, kind: BuildingKind) -> u32 {
+    let tech = state.tech_of(nation_id);
+    let base = kind.funds_cost();
+    let discount = match kind {
+        BuildingKind::CommandPost | BuildingKind::AmmoCamp if tech.military >= 1 => 2,
+        BuildingKind::Factory | BuildingKind::RepairDepot if tech.industry >= 2 => 2,
+        BuildingKind::Fort | BuildingKind::AntiAir if tech.defense >= 1 => 2,
+        _ => 0,
+    };
+    base.saturating_sub(discount).max(2)
+}
+
+/// Returns effective rail funds cost after Industry Lv2 discount.
+pub fn effective_rail_cost(state: &CampaignState, nation_id: &str) -> u32 {
+    if state.tech_of(nation_id).industry >= 2 {
+        RAIL_FUNDS_COST.saturating_sub(2)
+    } else {
+        RAIL_FUNDS_COST
+    }
+}
+
+/// Returns effective `/strike` funds cost after Military Lv1 discount.
+pub fn effective_strike_cost(state: &CampaignState, nation_id: &str) -> u32 {
+    if state.tech_of(nation_id).military >= 1 {
+        BOMBER_FUNDS_COST.saturating_sub(2)
+    } else {
+        BOMBER_FUNDS_COST
+    }
+}
+
+/// Returns effective `/nuke` funds cost after Military Lv2 discount.
+pub fn effective_nuke_cost(state: &CampaignState, nation_id: &str, tier: NukeTier) -> u32 {
+    let base = tier.funds_cost();
+    if state.tech_of(nation_id).military >= 2 {
+        base.saturating_sub(4)
+    } else {
+        base
+    }
+}
+
+/// Unlocks the next level (`1..=3`) of `branch`, requiring an undamaged `ResearchCenter` of at
+/// least that level.
+pub fn research_tech(
+    state: &mut CampaignState,
+    nation_id: &str,
+    branch: TechBranch,
+    claims: &[LegacyClaim],
+) -> Result<(TechBranch, u8, u32), String> {
+    let owned: BTreeSet<&str> = claims
+        .iter()
+        .filter(|c| c.identifier.id == nation_id)
+        .map(|c| c.territory.identity.raw_value.as_str())
+        .collect();
+    let max_rc_level = state
+        .buildings
+        .iter()
+        .filter(|(tid, b)| {
+            !b.damaged && b.kind == BuildingKind::ResearchCenter && owned.contains(tid.as_str())
+        })
+        .map(|(_, b)| b.level.max(1))
+        .max()
+        .unwrap_or(0);
+    if max_rc_level == 0 {
+        return Err(
+            "Build an undamaged Research Center first to research technologies.".to_owned(),
+        );
+    }
+
+    let cur = state.tech_of(nation_id).level(branch);
+    let next = cur + 1;
+    let Some(cost) = TechBranch::cost_for_level(next) else {
+        return Err(format!(
+            "{} tech is already at max level (Lv3).",
+            branch.as_str()
+        ));
+    };
+    if max_rc_level < next {
+        return Err(format!(
+            "{} Lv{next} requires an undamaged Research Center Lv{next}+ (you have Lv{max_rc_level}).",
+            branch.as_str()
+        ));
+    }
+    let funds = state.economy_mut(nation_id).funds;
+    if funds < cost {
+        return Err(format!(
+            "Need {cost} funds to research {} Lv{next} (you have {funds}).",
+            branch.as_str()
+        ));
+    }
+    let econ = state.economy_mut(nation_id);
+    econ.funds -= cost;
+    econ.tech.set_level(branch, next);
+    Ok((branch, next, cost))
+}
+
 /// Nuclear weapon delivery tier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum NukeTier {
@@ -858,8 +1128,13 @@ pub fn execute_nuclear_strike(
         });
     }
 
-    let f_cost = tier.funds_cost();
+    let f_cost = effective_nuke_cost(state, attacker_nation_id, tier);
     let m_cost = tier.manpower_cost();
+    let a_cost = match tier {
+        NukeTier::Bomber => NUKE_BOMBER_AMMO_COST,
+        NukeTier::Missile => NUKE_MISSILE_AMMO_COST,
+    };
+    let def_tech = state.tech_of(defender_nation_id);
     let econ = state.economy_mut(attacker_nation_id);
     if econ.funds < f_cost {
         return Err(format!(
@@ -873,12 +1148,20 @@ pub fn execute_nuclear_strike(
             econ.manpower
         ));
     }
+    if econ.ammo < a_cost {
+        return Err(format!(
+            "Not enough ammo (need {a_cost}, have {}).",
+            econ.ammo
+        ));
+    }
     econ.funds -= f_cost;
     econ.manpower -= m_cost;
+    econ.ammo -= a_cost;
 
     let aa_shielded = has_air_defense(defender_nation_id, target_tid, claims, state, adjacency);
+    let bomber_aa_hit = if def_tech.defense >= 2 { 20u32 } else { 35u32 };
     let hit_chance = match (tier, aa_shielded) {
-        (NukeTier::Bomber, true) => 35u32,
+        (NukeTier::Bomber, true) => bomber_aa_hit,
         (NukeTier::Bomber, false) => 80u32,
         (NukeTier::Missile, true) => 85u32,
         (NukeTier::Missile, false) => 100u32,
@@ -987,10 +1270,12 @@ pub fn execute_bombing_strike(
         return Err("Target territory is not owned by an enemy.".to_owned());
     }
 
+    let f_cost = effective_strike_cost(state, attacker_nation_id);
+    let def_tech = state.tech_of(defender_nation_id);
     let econ = state.economy_mut(attacker_nation_id);
-    if econ.funds < BOMBER_FUNDS_COST {
+    if econ.funds < f_cost {
         return Err(format!(
-            "Not enough funds (need {BOMBER_FUNDS_COST}, have {}).",
+            "Not enough funds (need {f_cost}, have {}).",
             econ.funds
         ));
     }
@@ -1000,13 +1285,28 @@ pub fn execute_bombing_strike(
             econ.manpower
         ));
     }
-    econ.funds -= BOMBER_FUNDS_COST;
+    if econ.ammo < STRIKE_AMMO_COST {
+        return Err(format!(
+            "Not enough ammo (need {STRIKE_AMMO_COST}, have {}).",
+            econ.ammo
+        ));
+    }
+    econ.funds -= f_cost;
     econ.manpower -= BOMBER_MANPOWER_COST;
+    econ.ammo -= STRIKE_AMMO_COST;
 
     // Check AA or Lv3 Silo shield on target or any adjacent defender tile.
     let aa_shielded = has_air_defense(defender_nation_id, target_tid, claims, state, adjacency);
 
-    let hit_chance = if aa_shielded { 35u32 } else { 80u32 };
+    let hit_chance = if aa_shielded {
+        if def_tech.defense >= 2 {
+            20u32
+        } else {
+            35u32
+        }
+    } else {
+        80u32
+    };
     if rng.gen_range(0..100u32) >= hit_chance {
         return Ok(StrikeOutcome::Intercepted);
     }
@@ -1172,13 +1472,16 @@ impl AttackResolver for CampaignAttack<'_> {
             defense_sides = defense_sides.saturating_add(bonus).min(MAX_DEFENSE_SIDES);
         }
 
-        // Capped manpower advantage (+1 attack side only if >= 1.5x defender manpower).
-        let atk_mp = self
-            .state
-            .economy
-            .get(attacker_id)
-            .map(|e| e.manpower)
-            .unwrap_or(10);
+        // Capped manpower advantage (+1 attack side if >= 1.5x defender manpower), Command Post,
+        // and Military Lv3 raising the attack side cap from d9 -> d10.
+        let atk_econ = self.state.economy.get(attacker_id);
+        let atk_mp = atk_econ.map(|e| e.manpower).unwrap_or(10);
+        let atk_ammo = atk_econ.map(|e| e.ammo).unwrap_or(STARTING_AMMO);
+        let atk_cap = if self.state.tech_of(attacker_id).military >= 3 {
+            MAX_ATTACK_SIDES + 1
+        } else {
+            MAX_ATTACK_SIDES
+        };
         let def_mp = self
             .state
             .economy
@@ -1186,10 +1489,15 @@ impl AttackResolver for CampaignAttack<'_> {
             .map(|e| e.manpower)
             .unwrap_or(10);
         if atk_mp * 2 >= def_mp * 3 && atk_mp > def_mp {
-            attack_sides = attack_sides.saturating_add(1).min(MAX_ATTACK_SIDES);
+            attack_sides = attack_sides.saturating_add(1).min(atk_cap);
         }
         if has_command_post {
-            attack_sides = attack_sides.saturating_add(1).min(MAX_ATTACK_SIDES);
+            attack_sides = attack_sides.saturating_add(1).min(atk_cap);
+        }
+
+        // Low ammo never soft-locks turns: gentle -1 attack side penalty (floor d6).
+        if atk_ammo == 0 {
+            attack_sides = attack_sides.saturating_sub(1).max(6);
         }
 
         // Unsupplied combat penalties.
