@@ -1,6 +1,8 @@
 use poise::serenity_prelude as serenity;
 use risk_core::{EndReason, GamePhase};
-use risk_map::{decode_rkm, Alignment, HorizontalAlignment, RkmMetadata, VerticalAlignment};
+use risk_map::{
+    decode_any_map, Alignment, AnyMap, HorizontalAlignment, RkmMetadata, VerticalAlignment,
+};
 use risk_service::{
     build_turn_embed, parse_color, parse_hex_color, DEFAULT_BORDER_RGB, MAX_MAP_BYTES,
 };
@@ -417,7 +419,7 @@ pub async fn view(ctx: Context<'_>) -> Result<(), BotError> {
 #[poise::command(slash_command, default_member_permissions = "ADMINISTRATOR")]
 pub async fn addmap(
     ctx: Context<'_>,
-    #[description = ".rkm map file"] file: serenity::Attachment,
+    #[description = ".rkm or .rsm map file"] file: serenity::Attachment,
     #[description = "Vertical UI alignment"] vertical_align: VAlignChoice,
     #[description = "Horizontal UI alignment"] horizontal_align: HAlignChoice,
     #[description = "Overwrite existing map"] overwrite: Option<bool>,
@@ -434,7 +436,9 @@ pub async fn addmap(
     }
     let bytes =
         download_trusted_attachment(&ctx.data().http_client, &file.url, MAX_MAP_BYTES).await?;
-    let rkm = decode_rkm(&bytes)?;
+    let decoded = decode_any_map(&bytes)?;
+    let is_rsm = matches!(decoded, AnyMap::Rsm(_));
+    let rkm = decoded.to_rkm_map();
     if rkm.codename.contains('/') || rkm.codename.contains('\\') || rkm.codename.contains("..") {
         ctx.send(
             poise::CreateReply::default()
@@ -444,9 +448,20 @@ pub async fn addmap(
         .await?;
         return Ok(());
     }
-    let map_path = ctx.data().service.paths.map_file(&rkm.codename);
+    let map_path = if is_rsm {
+        ctx.data().service.paths.rsm_map_file(&rkm.codename)
+    } else {
+        ctx.data().service.paths.map_file(&rkm.codename)
+    };
     let meta_path = ctx.data().service.paths.map_metadata_file(&rkm.codename);
-    let replacing = map_path.exists() || meta_path.exists();
+    let replacing = map_path.exists()
+        || ctx
+            .data()
+            .service
+            .paths
+            .find_map_file(&rkm.codename)
+            .exists()
+        || meta_path.exists();
     if replacing && !overwrite.unwrap_or(false) {
         ctx.send(
             poise::CreateReply::default()

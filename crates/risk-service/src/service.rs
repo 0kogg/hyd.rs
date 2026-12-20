@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
 use risk_core::{Game, LegacySave};
-use risk_map::{decode_rkm, AdjacencyTable, RkmMap, RkmMetadata};
+use risk_map::{decode_any_map, read_any_display_name, AdjacencyTable, RkmMap, RkmMetadata};
 use risk_render::{render_game_png, CapitalMask, MapRenderTemplate, TypographyEngine};
 use risk_storage::{read_json, write_json_atomic, DataPaths, StorageError};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -113,13 +113,19 @@ impl GameService {
             .await
             .map_err(|_| "decode semaphore closed".to_owned())?;
 
-        let map_path = self.paths.map_file(codename);
+        let codename_owned = codename.to_owned();
+        let map_path = self.paths.find_map_file(codename);
         let meta_path = self.paths.map_metadata_file(codename);
         let bundle = tokio::task::spawn_blocking(move || -> Result<MapBundle, String> {
             let bytes = std::fs::read(&map_path).map_err(|e| e.to_string())?;
-            let rkm = decode_rkm(&bytes).map_err(|e| e.to_string())?;
+            let decoded = decode_any_map(&bytes).map_err(|e| e.to_string())?;
+            let embedded_meta = decoded.metadata();
+            let rkm = decoded.to_rkm_map();
             let adjacency = AdjacencyTable::from_map(&rkm);
-            let metadata: RkmMetadata = read_json(&meta_path).map_err(|e| e.to_string())?;
+            let metadata: RkmMetadata = read_json(&meta_path)
+                .ok()
+                .or(embedded_meta)
+                .ok_or_else(|| format!("missing metadata for map {codename_owned}"))?;
             let template = Arc::new(MapRenderTemplate::build(&rkm).map_err(|e| e.to_string())?);
             Ok(MapBundle {
                 rkm,
@@ -196,10 +202,10 @@ impl GameService {
             if meta.availability != "AVAILABLE" {
                 continue;
             }
-            let rkm_path = self.paths.map_file(codename);
+            let rkm_path = self.paths.find_map_file(codename);
             let display = std::fs::read(&rkm_path)
                 .ok()
-                .and_then(|b| risk_map::read_display_name(&b).ok().flatten())
+                .and_then(|b| read_any_display_name(&b).ok().flatten())
                 .unwrap_or_else(|| codename.to_owned());
             out.push((codename.to_owned(), display));
         }

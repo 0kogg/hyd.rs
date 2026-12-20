@@ -1,5 +1,5 @@
 use poise::serenity_prelude as serenity;
-use risk_core::{decode_rkp_bytes, palette_preset, LegacyPalette};
+use risk_core::{decode_any_palette_bytes, palette_preset, LegacyPalette};
 use risk_service::{is_trusted_attachment_url, TurnEmbedSpec};
 use risk_storage::{read_json, DataPaths, ServerConfig};
 
@@ -70,7 +70,7 @@ pub fn parse_rkp_or_preset(
     bytes: Option<&[u8]>,
 ) -> Result<LegacyPalette, String> {
     if let Some(raw) = bytes {
-        return decode_rkp_bytes(raw);
+        return decode_any_palette_bytes(raw);
     }
     Ok(palette_preset(preset))
 }

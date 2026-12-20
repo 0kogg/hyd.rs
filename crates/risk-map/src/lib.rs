@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use thiserror::Error;
 
+pub mod rsm;
+
+pub use rsm::{
+    decode_any_map, decode_rsm, encode_rsm, read_any_display_name, read_rsm_manifest, rsm_from_rkm,
+    validate_manifest, AnyMap, Biome, EdgeKind, RsmEdge, RsmError, RsmManifest, RsmMap, RsmNode,
+    RSM_FORMAT, RSM_VERSION, ZIP_SIGNATURE,
+};
+
 /// Magic 8-byte header shared by all `.rkm` files.
 pub const RKM_SIGNATURE: [u8; 8] = [0x83, b'R', b'K', b'M', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -573,5 +581,94 @@ mod tests {
             let redecoded = decode_rkm(&reencoded).expect("decode reencoded");
             assert_eq!(decoded, redecoded);
         }
+    }
+
+    #[test]
+    fn rsm_converts_round_trips_validates_and_unpacks_europe() {
+        let maps_dir = repo_maps_dir();
+        let rkm_bytes = std::fs::read(maps_dir.join("europe.rkm")).expect("read europe.rkm");
+        let rkm = decode_rkm(&rkm_bytes).expect("decode europe.rkm");
+        let meta: RkmMetadata =
+            serde_json::from_slice(&std::fs::read(maps_dir.join("metadata/europe.json")).unwrap())
+                .unwrap();
+
+        let mut rsm = rsm_from_rkm(&rkm, Some(&meta));
+        // Mutate a biome, edge kind, tag, and unknown future field to verify round-trip.
+        rsm.manifest.nodes[0].biome = Biome::Mountain;
+        rsm.manifest.nodes[0].tags.push("coastal".to_owned());
+        rsm.manifest.nodes[0]
+            .extra
+            .insert("futureFlag".to_owned(), serde_json::json!(true));
+        rsm.manifest.edges[0].kind = EdgeKind::Sea;
+
+        let encoded = encode_rsm(&rsm).expect("encode rsm");
+        assert!(encoded.starts_with(&ZIP_SIGNATURE));
+
+        // Metadata-only peek matches full decode.
+        let peeked = read_rsm_manifest(&encoded).expect("peek manifest");
+        assert_eq!(peeked.codename, "europe");
+        assert_eq!(peeked.nodes.len(), 303);
+        assert_eq!(peeked.edges.len(), 742);
+
+        let decoded = decode_rsm(&encoded).expect("decode rsm");
+        assert_eq!(decoded, rsm);
+        assert_eq!(decoded.biome_of(&rsm.manifest.nodes[0].id), Biome::Mountain);
+        assert_eq!(decoded.manifest.edges[0].kind, EdgeKind::Sea);
+        assert_eq!(
+            decoded.manifest.nodes[0].extra.get("futureFlag"),
+            Some(&serde_json::json!(true))
+        );
+
+        // Converts back to RkmMap with exact vertex/edge counts and valid adjacency.
+        let back = decoded.to_rkm_map();
+        assert_eq!(back.vertices.len(), 303);
+        assert_eq!(back.edges.len(), 742);
+        assert_eq!(AdjacencyTable::from_map(&back).len(), 303);
+
+        // Format sniffer handles both .rkm and .rsm.
+        assert!(matches!(
+            decode_any_map(&rkm_bytes).unwrap(),
+            AnyMap::Rkm(_)
+        ));
+        assert!(matches!(decode_any_map(&encoded).unwrap(), AnyMap::Rsm(_)));
+
+        // Unpack / pack directory round-trip.
+        let tmp = std::env::temp_dir().join(format!(
+            "rusky-rsm-test-{}-{}",
+            std::process::id(),
+            encoded.len()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        rsm.write_unpacked(&tmp).expect("unpack");
+        let repacked = RsmMap::read_unpacked(&tmp).expect("read unpacked");
+        assert_eq!(repacked, rsm);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Validation catches bad manifest rules.
+        let mut bad_ver = rsm.manifest.clone();
+        bad_ver.version = 99;
+        assert!(matches!(
+            validate_manifest(&bad_ver),
+            Err(RsmError::UnsupportedVersion(99))
+        ));
+
+        let mut dup = rsm.manifest.clone();
+        dup.nodes.push(dup.nodes[0].clone());
+        assert!(matches!(
+            validate_manifest(&dup),
+            Err(RsmError::Validation(_))
+        ));
+
+        let mut self_loop = rsm.manifest.clone();
+        self_loop.edges.push(RsmEdge {
+            a: self_loop.nodes[0].id.clone(),
+            b: self_loop.nodes[0].id.clone(),
+            kind: EdgeKind::Land,
+            extra: BTreeMap::new(),
+        });
+        assert!(matches!(
+            validate_manifest(&self_loop),
+            Err(RsmError::Validation(_))
+        ));
     }
 }

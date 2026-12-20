@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use poise::serenity_prelude as serenity;
-use risk_map::decode_rkm;
+use risk_map::{decode_any_map, encode_rsm, rsm_from_rkm, AnyMap, RkmMetadata, RsmMap};
 use risk_render::TypographyEngine;
 use risk_service::GameService;
 use risk_storage::{
@@ -46,6 +46,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         Some("--migrate") => {
             return run_migrate(&args[1..], &paths);
+        }
+        Some("--convert-map") => {
+            return run_convert_map(&args[1..]);
+        }
+        Some("--unpack-map") => {
+            return run_unpack_map(&args[1..]);
+        }
+        Some("--pack-map") => {
+            return run_pack_map(&args[1..]);
         }
         _ => {}
     }
@@ -161,6 +170,9 @@ fn print_help() {
            risk-bot --init                       Create required data directories and template config files\n\
            risk-bot --check                      Verify credentials, maps (SHA-512), fonts, and assets without connecting\n\
            risk-bot --migrate <from> [OPTIONS]   Copy and validate saves, configs, maps, and assets from Java heydan.risk\n\
+           risk-bot --convert-map <in.rkm> [--out <out.rsm>]   Convert classic .rkm (+ metadata JSON) to .rsm\n\
+           risk-bot --unpack-map <in> [--out <dir>]            Unpack .rkm or .rsm into editable map.json + PNGs\n\
+           risk-bot --pack-map <dir> [--out <out.rsm>]         Pack edited folder back into validated .rsm\n\
            risk-bot --help                       Show this help message\n\n\
          MIGRATE OPTIONS:\n\
            --to <dir>        Destination root directory (defaults to RISKRIEG_HOME / current root)\n\
@@ -360,20 +372,26 @@ fn run_check(paths: &DataPaths) -> Result<(), Box<dyn std::error::Error + Send +
         }
     }
 
-    // 2. Maps
+    // 2. Maps (.rkm and .rsm)
     let mut map_count = 0usize;
+    let mut rsm_count = 0usize;
     let mut map_errs = 0usize;
     if let Ok(entries) = std::fs::read_dir(paths.maps_dir()) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("rkm") {
+            let ext = p.extension().and_then(|s| s.to_str());
+            if ext != Some("rkm") && ext != Some("rsm") {
                 continue;
             }
             match std::fs::read(&p)
                 .map_err(|e| e.to_string())
-                .and_then(|b| decode_rkm(&b).map_err(|e| e.to_string()))
+                .and_then(|b| decode_any_map(&b).map_err(|e| e.to_string()))
             {
-                Ok(_) => map_count += 1,
+                Ok(AnyMap::Rsm(_)) => {
+                    map_count += 1;
+                    rsm_count += 1;
+                }
+                Ok(AnyMap::Rkm(_)) => map_count += 1,
                 Err(e) => {
                     println!("[FAIL] Invalid map {}: {e}", p.display());
                     map_errs += 1;
@@ -383,7 +401,10 @@ fn run_check(paths: &DataPaths) -> Result<(), Box<dyn std::error::Error + Send +
         }
     }
     if map_count > 0 && map_errs == 0 {
-        println!("[OK]   Maps verified (SHA-512): {map_count}");
+        println!(
+            "[OK]   Maps verified: {map_count} ({rsm_count} .rsm, {} .rkm)",
+            map_count - rsm_count
+        );
     } else if map_count == 0 {
         println!(
             "[WARN] No .rkm maps found in {}",
@@ -429,4 +450,124 @@ fn run_check(paths: &DataPaths) -> Result<(), Box<dyn std::error::Error + Send +
     } else {
         Err("Preflight completed with warnings/errors.".into())
     }
+}
+
+fn parse_in_out(
+    args: &[String],
+    usage: &str,
+) -> Result<
+    (std::path::PathBuf, Option<std::path::PathBuf>),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let mut input: Option<std::path::PathBuf> = None;
+    let mut output: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(format!("Missing path after --out. Usage: {usage}").into());
+                };
+                output = Some(std::path::PathBuf::from(val));
+            }
+            "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option '{other}'. Usage: {usage}").into());
+            }
+            other => {
+                if input.is_some() {
+                    return Err(format!("Unexpected argument '{other}'. Usage: {usage}").into());
+                }
+                input = Some(std::path::PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+    let Some(inp) = input else {
+        return Err(format!("Missing input path. Usage: {usage}").into());
+    };
+    Ok((inp, output))
+}
+
+fn load_as_rsm(input: &Path) -> Result<RsmMap, Box<dyn std::error::Error + Send + Sync>> {
+    let bytes = std::fs::read(input)?;
+    match decode_any_map(&bytes)? {
+        AnyMap::Rsm(m) => Ok(m),
+        AnyMap::Rkm(rkm) => {
+            let meta_path = input
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("metadata")
+                .join(format!("{}.json", rkm.codename));
+            let meta: Option<RkmMetadata> = read_json(&meta_path).ok();
+            if meta.is_some() {
+                println!("Loaded sidecar metadata from {}", meta_path.display());
+            }
+            Ok(rsm_from_rkm(&rkm, meta.as_ref()))
+        }
+    }
+}
+
+fn run_convert_map(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (input, out_opt) = parse_in_out(args, "risk-bot --convert-map <in.rkm> [--out <out.rsm>]")?;
+    let rsm = load_as_rsm(&input)?;
+    let out_path = out_opt.unwrap_or_else(|| input.with_extension("rsm"));
+    let encoded = encode_rsm(&rsm)?;
+    risk_storage::write_bytes_atomic(&out_path, &encoded)?;
+    println!(
+        "Converted {} -> {} ({} nodes, {} edges, {} bytes)",
+        input.display(),
+        out_path.display(),
+        rsm.manifest.nodes.len(),
+        rsm.manifest.edges.len(),
+        encoded.len()
+    );
+    Ok(())
+}
+
+fn run_unpack_map(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (input, out_opt) =
+        parse_in_out(args, "risk-bot --unpack-map <in.rkm|in.rsm> [--out <dir>]")?;
+    let rsm = load_as_rsm(&input)?;
+    let out_dir = out_opt.unwrap_or_else(|| {
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unpacked-map");
+        Path::new(stem).to_path_buf()
+    });
+    rsm.write_unpacked(&out_dir)?;
+    println!(
+        "Unpacked {} -> {} (map.json, base.png{})",
+        input.display(),
+        out_dir.display(),
+        if rsm.text_layer_png.is_some() {
+            ", text.png"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+fn run_pack_map(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (input_dir, out_opt) = parse_in_out(args, "risk-bot --pack-map <dir> [--out <out.rsm>]")?;
+    let rsm = RsmMap::read_unpacked(&input_dir)?;
+    let out_path = out_opt
+        .unwrap_or_else(|| std::path::PathBuf::from(format!("{}.rsm", rsm.manifest.codename)));
+    let encoded = encode_rsm(&rsm)?;
+    risk_storage::write_bytes_atomic(&out_path, &encoded)?;
+    println!(
+        "Packed {} -> {} ({} nodes, {} edges, {} bytes)",
+        input_dir.display(),
+        out_path.display(),
+        rsm.manifest.nodes.len(),
+        rsm.manifest.edges.len(),
+        encoded.len()
+    );
+    Ok(())
 }

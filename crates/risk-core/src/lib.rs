@@ -13,9 +13,11 @@ pub use legacy::{
     MODE_TYPE_BRAWL, MODE_TYPE_CONQUEST, MODE_TYPE_REGICIDE,
 };
 pub use palettes::{
-    decode_rkp_bytes, default_border_color, default_connection_color, default_land_color,
-    default_territory_color, default_text_color, default_water_color, desatur8, gothic6,
-    original16, palette_preset, pollen8, standard16,
+    decode_any_palette_bytes, decode_rkp_bytes, decode_rsp_bytes, default_border_color,
+    default_connection_color, default_land_color, default_territory_color, default_text_color,
+    default_water_color, desatur8, encode_rsp_bytes, gothic6, original16, palette_preset,
+    parse_hex_rgb, pollen8, rgb_to_hex, rsp_from_palette, standard16, RspColor, RspPalette,
+    RSP_FORMAT, RSP_VERSION,
 };
 
 #[cfg(test)]
@@ -266,6 +268,31 @@ mod tests {
         let modern = serde_json::to_vec(&gothic6()).unwrap();
         let reparsed = decode_rkp_bytes(&modern).expect("decode modern rkp");
         assert_eq!(reparsed, gothic6());
+    }
+
+    #[test]
+    fn rsp_round_trips_and_validates() {
+        let base = standard16();
+        let bytes = encode_rsp_bytes(&base).expect("encode rsp");
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("\"format\": \"rsp\""));
+        assert!(text.contains("#FF8C96"));
+
+        let decoded = decode_rsp_bytes(&bytes).expect("decode rsp");
+        assert_eq!(decoded, base);
+
+        // Auto-detector accepts .rsp and .rkp cleanly.
+        assert_eq!(decode_any_palette_bytes(&bytes).unwrap(), base);
+        let rkp = serde_json::to_vec(&gothic6()).unwrap();
+        assert_eq!(decode_any_palette_bytes(&rkp).unwrap(), gothic6());
+
+        // Shorthand #RGB works and bad version/hex are rejected.
+        assert_eq!(parse_hex_rgb("#f8a").unwrap(), (0xFF, 0x88, 0xAA));
+        assert!(parse_hex_rgb("#ZZZZZZ").is_err());
+
+        let mut bad = rsp_from_palette(&gothic6());
+        bad.version = 2;
+        assert!(bad.to_legacy_palette().is_err());
     }
 
     #[test]

@@ -1,6 +1,217 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::legacy::{LegacyColor, LegacyPalette};
+
+/// Format identifier written into `.rsp` (Rusky Palette) JSON files.
+pub const RSP_FORMAT: &str = "rsp";
+/// Current `.rsp` schema version.
+pub const RSP_VERSION: u32 = 1;
+
+/// Human-readable color entry inside a `.rsp` (Rusky Palette) file.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RspColor {
+    pub order: i32,
+    pub name: String,
+    pub hex: String,
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Human-readable JSON palette format (`.rsp`) for `rusky` / `hyd.rs`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RspPalette {
+    pub format: String,
+    pub version: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    #[serde(default = "default_border_hex")]
+    pub border_color: String,
+    #[serde(default = "default_text_hex")]
+    pub text_color: String,
+    #[serde(default = "default_territory_hex")]
+    pub territory_color: String,
+    #[serde(default = "default_land_hex")]
+    pub land_color: String,
+    #[serde(default = "default_water_hex")]
+    pub water_color: String,
+    #[serde(default = "default_connection_hex")]
+    pub connection_color: String,
+    pub colors: Vec<RspColor>,
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_border_hex() -> String {
+    rgb_to_hex(116, 79, 40)
+}
+fn default_text_hex() -> String {
+    rgb_to_hex(116, 79, 40)
+}
+fn default_territory_hex() -> String {
+    rgb_to_hex(224, 219, 227)
+}
+fn default_land_hex() -> String {
+    rgb_to_hex(200, 183, 173)
+}
+fn default_water_hex() -> String {
+    rgb_to_hex(192, 163, 146)
+}
+fn default_connection_hex() -> String {
+    rgb_to_hex(148, 125, 111)
+}
+
+pub fn rgb_to_hex(r: u8, g: u8, b: u8) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Parses `#RRGGBB` or `RRGGBB` (optionally `#RGB`).
+pub fn parse_hex_rgb(input: &str) -> Result<(u8, u8, u8), String> {
+    let s = input.trim().trim_start_matches('#');
+    if s.len() == 3 && s.is_ascii() {
+        let mut chars = s.chars();
+        let expand = |c: char| -> Result<u8, String> {
+            let d = c
+                .to_digit(16)
+                .ok_or_else(|| format!("Invalid hex color '{input}'."))? as u8;
+            Ok(d * 17)
+        };
+        return Ok((
+            expand(chars.next().unwrap())?,
+            expand(chars.next().unwrap())?,
+            expand(chars.next().unwrap())?,
+        ));
+    }
+    if s.len() == 6 && s.is_ascii() {
+        let r = u8::from_str_radix(&s[0..2], 16)
+            .map_err(|_| format!("Invalid hex color '{input}'."))?;
+        let g = u8::from_str_radix(&s[2..4], 16)
+            .map_err(|_| format!("Invalid hex color '{input}'."))?;
+        let b = u8::from_str_radix(&s[4..6], 16)
+            .map_err(|_| format!("Invalid hex color '{input}'."))?;
+        return Ok((r, g, b));
+    }
+    Err(format!(
+        "Invalid hex color '{input}' (expected #RRGGBB or #RGB)."
+    ))
+}
+
+/// Converts a `LegacyPalette` into a human-readable `.rsp` palette.
+pub fn rsp_from_palette(pal: &LegacyPalette) -> RspPalette {
+    let colors = pal
+        .sorted_color_set
+        .iter()
+        .map(|c| RspColor {
+            order: c.order,
+            name: c.name.clone(),
+            hex: rgb_to_hex(c.r, c.g, c.b),
+            extra: BTreeMap::new(),
+        })
+        .collect();
+    RspPalette {
+        format: RSP_FORMAT.to_owned(),
+        version: RSP_VERSION,
+        name: pal.name.clone(),
+        author: String::new(),
+        border_color: rgb_to_hex(pal.border_color.r, pal.border_color.g, pal.border_color.b),
+        text_color: rgb_to_hex(pal.text_color.r, pal.text_color.g, pal.text_color.b),
+        territory_color: rgb_to_hex(
+            pal.territory_color.r,
+            pal.territory_color.g,
+            pal.territory_color.b,
+        ),
+        land_color: rgb_to_hex(pal.land_color.r, pal.land_color.g, pal.land_color.b),
+        water_color: rgb_to_hex(pal.water_color.r, pal.water_color.g, pal.water_color.b),
+        connection_color: rgb_to_hex(
+            pal.connection_color.r,
+            pal.connection_color.g,
+            pal.connection_color.b,
+        ),
+        colors,
+        extra: BTreeMap::new(),
+    }
+}
+
+impl RspPalette {
+    /// Converts and validates this `.rsp` palette into the runtime `LegacyPalette`.
+    pub fn to_legacy_palette(&self) -> Result<LegacyPalette, String> {
+        if self.format != RSP_FORMAT {
+            return Err(format!(
+                "Invalid palette format: expected \"{RSP_FORMAT}\", got \"{}\".",
+                self.format
+            ));
+        }
+        if self.version != RSP_VERSION {
+            return Err(format!(
+                "Unsupported .rsp version: expected {RSP_VERSION}, got {}.",
+                self.version
+            ));
+        }
+        let mk = |name: &str, hex: &str| -> Result<LegacyColor, String> {
+            let (r, g, b) = parse_hex_rgb(hex)?;
+            Ok(LegacyColor {
+                order: i32::MIN,
+                name: name.to_owned(),
+                r,
+                g,
+                b,
+            })
+        };
+        let mut sorted_color_set = Vec::with_capacity(self.colors.len());
+        for c in &self.colors {
+            if c.name.trim().is_empty() {
+                return Err("Palette color name cannot be blank.".to_owned());
+            }
+            let (r, g, b) = parse_hex_rgb(&c.hex)?;
+            sorted_color_set.push(LegacyColor {
+                order: c.order,
+                name: c.name.trim().to_owned(),
+                r,
+                g,
+                b,
+            });
+        }
+        let mut pal = LegacyPalette {
+            name: self.name.trim().to_owned(),
+            text_color: mk("Text", &self.text_color)?,
+            border_color: mk("Border", &self.border_color)?,
+            territory_color: mk("Territory", &self.territory_color)?,
+            land_color: mk("Land", &self.land_color)?,
+            water_color: mk("Water", &self.water_color)?,
+            connection_color: mk("Connection", &self.connection_color)?,
+            sorted_color_set,
+        };
+        validate_palette(&mut pal)?;
+        Ok(pal)
+    }
+}
+
+/// Decodes a `.rsp` JSON palette into a validated `LegacyPalette`.
+pub fn decode_rsp_bytes(bytes: &[u8]) -> Result<LegacyPalette, String> {
+    let rsp: RspPalette =
+        serde_json::from_slice(bytes).map_err(|e| format!("Invalid .rsp JSON: {e}"))?;
+    rsp.to_legacy_palette()
+}
+
+/// Encodes a `LegacyPalette` into pretty-printed `.rsp` JSON bytes.
+pub fn encode_rsp_bytes(pal: &LegacyPalette) -> Result<Vec<u8>, String> {
+    let rsp = rsp_from_palette(pal);
+    serde_json::to_vec_pretty(&rsp).map_err(|e| format!("Failed to encode .rsp JSON: {e}"))
+}
+
+/// Decodes either a `.rsp` (Rusky Palette) or a modern/legacy `.rkp` JSON palette.
+pub fn decode_any_palette_bytes(bytes: &[u8]) -> Result<LegacyPalette, String> {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        if val.get("format").and_then(|v| v.as_str()) == Some(RSP_FORMAT) {
+            return decode_rsp_bytes(bytes);
+        }
+    }
+    decode_rkp_bytes(bytes)
+}
 
 /// Exact upstream `RkpPalette.DEFAULT_*` colors from `com.riskrieg:palette:1.1.0-4.2206`.
 pub fn default_text_color() -> LegacyColor {

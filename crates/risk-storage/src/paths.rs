@@ -84,6 +84,20 @@ impl DataPaths {
         self.maps_dir().join(format!("{codename}.rkm"))
     }
 
+    pub fn rsm_map_file(&self, codename: &str) -> PathBuf {
+        self.maps_dir().join(format!("{codename}.rsm"))
+    }
+
+    /// Prefers `<codename>.rsm` (Rusky Map) when present, falling back to `<codename>.rkm`.
+    pub fn find_map_file(&self, codename: &str) -> PathBuf {
+        let rsm = self.rsm_map_file(codename);
+        if rsm.is_file() {
+            rsm
+        } else {
+            self.map_file(codename)
+        }
+    }
+
     pub fn map_metadata_dir(&self) -> PathBuf {
         self.root.join("res/maps/metadata")
     }

@@ -1,5 +1,5 @@
 use poise::serenity_prelude as serenity;
-use risk_map::{read_display_name, RkmMetadata};
+use risk_map::RkmMetadata;
 use risk_service::{DEFAULT_BORDER_RGB, GENERIC_CMD_RGB, SUCCESS_EMBED_RGB};
 use risk_storage::read_json;
 
@@ -185,10 +185,10 @@ pub async fn maps(
                 continue;
             }
         }
-        let rkm_bytes = std::fs::read(paths.map_file(codename)).ok();
-        let display = rkm_bytes
+        let map_bytes = std::fs::read(paths.find_map_file(codename)).ok();
+        let display = map_bytes
             .as_deref()
-            .and_then(|b| read_display_name(b).ok().flatten())
+            .and_then(|b| risk_map::read_any_display_name(b).ok().flatten())
             .unwrap_or_else(|| codename.to_owned());
         available.push((display, codename.to_owned()));
     }
