@@ -1,0 +1,466 @@
+use std::collections::HashMap;
+use std::io::Cursor;
+
+use image::RgbaImage;
+use risk_map::RkmMap;
+use thiserror::Error;
+
+const COORD_BITS: u64 = 21;
+const MAX_COORD: u32 = (1 << COORD_BITS) - 1;
+const COORD_MASK: u64 = (1 << COORD_BITS) - 1;
+
+const CAPITAL_DARKEN_FACTOR: f32 = 0.75;
+const CAPITAL_BRIGHTEN_FACTOR: f32 = 1.5;
+const DARK_BRIGHTNESS_THRESHOLD: i32 = 130;
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("image decode/encode error: {0}")]
+    Image(#[from] image::ImageError),
+    #[error("PNG encode error: {0}")]
+    Png(#[from] png::EncodingError),
+    #[error("missing map metadata for '{0}'")]
+    MissingMetadata(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("image dimensions {0}x{1} exceed safe limits")]
+    DimensionsTooLarge(u32, u32),
+}
+
+#[derive(Clone, Debug)]
+struct ComponentSpans {
+    base_rgba: [u8; 4],
+    spans: Vec<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct TextPixel {
+    index: usize,
+    rgba: [u8; 4],
+}
+
+/// Pre-unpacked capital mask matching `MapRenderTemplate.CapitalMask`.
+#[derive(Clone, Debug)]
+pub struct CapitalMask {
+    pub width: u32,
+    pub height: u32,
+    opaque: Vec<bool>,
+}
+
+impl CapitalMask {
+    pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, RenderError> {
+        let img = image::load_from_memory(bytes)?.into_rgba8();
+        Ok(Self::from_rgba(&img))
+    }
+
+    pub fn from_rgba(img: &RgbaImage) -> Self {
+        let width = img.width();
+        let height = img.height();
+        let raw = img.as_raw();
+        let pixel_count = (width as usize) * (height as usize);
+        let mut opaque = Vec::with_capacity(pixel_count);
+        for chunk in raw.as_chunks::<4>().0 {
+            opaque.push(chunk[3] != 0 || chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0);
+        }
+        Self {
+            width,
+            height,
+            opaque,
+        }
+    }
+
+    pub fn covers(&self, map_width: u32, map_height: u32) -> bool {
+        self.width >= map_width && self.height >= map_height
+    }
+}
+
+/// Matches `MapRenderTemplate.adjustCapitalBrightnessArgb`.
+pub fn adjust_capital_brightness_rgba(rgba: [u8; 4]) -> [u8; 4] {
+    let r = rgba[0] as f64;
+    let g = rgba[1] as f64;
+    let b = rgba[2] as f64;
+    let brightness = (r * r * 0.241 + g * g * 0.691 + b * b * 0.068).sqrt() as i32;
+    let factor = if brightness <= DARK_BRIGHTNESS_THRESHOLD {
+        CAPITAL_BRIGHTEN_FACTOR
+    } else {
+        CAPITAL_DARKEN_FACTOR
+    };
+    let ar = (rgba[0] as f32 * factor).round().min(255.0) as u8;
+    let ag = (rgba[1] as f32 * factor).round().min(255.0) as u8;
+    let ab = (rgba[2] as f32 * factor).round().min(255.0) as u8;
+    [ar, ag, ab, rgba[3]]
+}
+
+/// Immutable precomputed render template for a single `.rkm` map.
+///
+/// Stores the base RGBA buffer, sparse precomputed text-layer overlay pixels, and
+/// scanline-packed horizontal spans for every territory component.
+#[derive(Clone, Debug)]
+pub struct MapRenderTemplate {
+    pub codename: String,
+    pub width: u32,
+    pub height: u32,
+    base_rgba: Vec<u8>,
+    text_pixels: Vec<TextPixel>,
+    text_has_translucent: bool,
+    territories: HashMap<String, Vec<ComponentSpans>>,
+    pub estimated_bytes: usize,
+}
+
+impl MapRenderTemplate {
+    pub fn build(map: &RkmMap) -> Result<Self, RenderError> {
+        let base_img = image::load_from_memory(&map.base_layer_png)?.into_rgba8();
+        let width = base_img.width();
+        let height = base_img.height();
+        if width == 0 || height == 0 || width > MAX_COORD || height > MAX_COORD {
+            return Err(RenderError::DimensionsTooLarge(width, height));
+        }
+
+        let base_rgba = base_img.into_raw();
+        let (text_pixels, text_has_translucent) = match &map.text_layer_png {
+            Some(png_bytes) => {
+                let text_img = image::load_from_memory(png_bytes)?.into_rgba8();
+                extract_text_overlay(&text_img, width, height)
+            }
+            None => (Vec::new(), false),
+        };
+
+        let mut builder = SpanBuilder::new(width, height, &base_rgba);
+        let mut territories = HashMap::with_capacity(map.vertices.len());
+        let mut span_bytes = 0usize;
+        let mut mark: u32 = 0;
+
+        for (t_idx, territory) in map.vertices.iter().enumerate() {
+            mark += 1;
+            let mut components = Vec::with_capacity(territory.nuclei.len());
+            for nucleus in &territory.nuclei {
+                if nucleus.x >= width || nucleus.y >= height {
+                    continue;
+                }
+                if let Some(comp) = builder.collect_component(nucleus.x, nucleus.y, t_idx, mark) {
+                    span_bytes += comp.spans.len() * std::mem::size_of::<u64>();
+                    components.push(comp);
+                }
+            }
+            territories.insert(territory.id.clone(), components);
+        }
+
+        let estimated_bytes =
+            base_rgba.len() + text_pixels.len() * std::mem::size_of::<TextPixel>() + span_bytes;
+
+        Ok(Self {
+            codename: map.codename.clone(),
+            width,
+            height,
+            base_rgba,
+            text_pixels,
+            text_has_translucent,
+            territories,
+            estimated_bytes,
+        })
+    }
+
+    pub fn new_base_buffer(&self) -> Vec<u8> {
+        self.base_rgba.clone()
+    }
+
+    pub fn copy_base_into(&self, dst: &mut Vec<u8>) {
+        dst.clear();
+        dst.extend_from_slice(&self.base_rgba);
+    }
+
+    pub fn has_territory(&self, id: &str) -> bool {
+        self.territories.contains_key(id)
+    }
+
+    /// Paints a regular territory onto an RGBA pixel slice using precomputed horizontal spans.
+    pub fn fill_territory(&self, rgba: &mut [u8], id: &str, fill: [u8; 4]) {
+        let Some(components) = self.territories.get(id) else {
+            return;
+        };
+        let w = self.width as usize;
+        for comp in components {
+            if comp.base_rgba == fill {
+                continue;
+            }
+            for &span in &comp.spans {
+                let y = unpack_y(span) as usize;
+                let x_start = unpack_x_start(span) as usize;
+                let len = unpack_len(span) as usize;
+                let start = (y * w + x_start) * 4;
+                let end = start + len * 4;
+                for px in rgba[start..end].as_chunks_mut::<4>().0 {
+                    px.copy_from_slice(&fill);
+                }
+            }
+        }
+    }
+
+    /// Paints a capital territory onto an RGBA pixel slice using precomputed spans and mask.
+    pub fn fill_capital_territory(
+        &self,
+        rgba: &mut [u8],
+        id: &str,
+        fill: [u8; 4],
+        mask_fill: [u8; 4],
+        mask: &CapitalMask,
+    ) {
+        if !mask.covers(self.width, self.height) {
+            return;
+        }
+        let Some(components) = self.territories.get(id) else {
+            return;
+        };
+        let w = self.width as usize;
+        let mw = mask.width as usize;
+        for comp in components {
+            if comp.base_rgba == fill {
+                continue;
+            }
+            for &span in &comp.spans {
+                let y = unpack_y(span) as usize;
+                let x_start = unpack_x_start(span) as usize;
+                let len = unpack_len(span) as usize;
+                let row_px = y * w + x_start;
+                let mask_row = y * mw + x_start;
+                for i in 0..len {
+                    let off = (row_px + i) * 4;
+                    let color = if mask_fill != fill && mask.opaque[mask_row + i] {
+                        mask_fill
+                    } else {
+                        fill
+                    };
+                    rgba[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+
+    /// Composites the precomputed sparse text layer onto `rgba`, matching Java2D `SrcOver`.
+    pub fn draw_text_layer(&self, rgba: &mut [u8]) {
+        if self.text_pixels.is_empty() {
+            return;
+        }
+        if !self.text_has_translucent {
+            for tp in &self.text_pixels {
+                let off = tp.index * 4;
+                rgba[off..off + 4].copy_from_slice(&tp.rgba);
+            }
+        } else {
+            for tp in &self.text_pixels {
+                let off = tp.index * 4;
+                let dst = [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
+                let blended = if tp.rgba[3] == 255 {
+                    tp.rgba
+                } else {
+                    blend_src_over(tp.rgba, dst)
+                };
+                rgba[off..off + 4].copy_from_slice(&blended);
+            }
+        }
+    }
+}
+
+/// Straight-alpha SrcOver blend matching `MapRenderTemplate.blendSrcOver`.
+#[inline]
+pub fn blend_src_over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let sa = src[3] as u32;
+    if sa == 0 {
+        return dst;
+    }
+    if sa == 255 {
+        return src;
+    }
+    let psr = mul8(src[0] as u32, sa);
+    let psg = mul8(src[1] as u32, sa);
+    let psb = mul8(src[2] as u32, sa);
+    let da = dst[3] as u32;
+    if da == 0 {
+        return [
+            ((psr * 255) / sa) as u8,
+            ((psg * 255) / sa) as u8,
+            ((psb * 255) / sa) as u8,
+            sa as u8,
+        ];
+    }
+    let inv = 255 - sa;
+    let rr = (psr + mul8(dst[0] as u32, inv)).min(255) as u8;
+    let rg = (psg + mul8(dst[1] as u32, inv)).min(255) as u8;
+    let rb = (psb + mul8(dst[2] as u32, inv)).min(255) as u8;
+    [rr, rg, rb, 255]
+}
+
+#[inline]
+fn mul8(a: u32, b: u32) -> u32 {
+    let t = a * b + 0x80;
+    ((t >> 8) + t) >> 8
+}
+
+#[inline]
+fn pack_span(y: u32, x_start: u32, len: u32) -> u64 {
+    ((y as u64) << (COORD_BITS * 2)) | ((x_start as u64) << COORD_BITS) | (len as u64)
+}
+
+#[inline]
+fn unpack_y(span: u64) -> u32 {
+    (span >> (COORD_BITS * 2)) as u32
+}
+
+#[inline]
+fn unpack_x_start(span: u64) -> u32 {
+    ((span >> COORD_BITS) & COORD_MASK) as u32
+}
+
+#[inline]
+fn unpack_len(span: u64) -> u32 {
+    (span & COORD_MASK) as u32
+}
+
+fn extract_text_overlay(text_img: &RgbaImage, width: u32, height: u32) -> (Vec<TextPixel>, bool) {
+    let scan_w = width.min(text_img.width()) as usize;
+    let scan_h = height.min(text_img.height()) as usize;
+    let w = width as usize;
+    let mut pixels = Vec::new();
+    let mut has_translucent = false;
+
+    for y in 0..scan_h {
+        let row_off = y * w;
+        for x in 0..scan_w {
+            let p = text_img.get_pixel(x as u32, y as u32).0;
+            if p[3] != 0 {
+                if p[3] != 255 {
+                    has_translucent = true;
+                }
+                pixels.push(TextPixel {
+                    index: row_off + x,
+                    rgba: p,
+                });
+            }
+        }
+    }
+    (pixels, has_translucent)
+}
+
+struct SpanBuilder<'a> {
+    width: usize,
+    height: usize,
+    base_rgba: &'a [u8],
+    component_mark: Vec<u32>,
+    queue: Vec<usize>,
+}
+
+impl<'a> SpanBuilder<'a> {
+    fn new(width: u32, height: u32, base_rgba: &'a [u8]) -> Self {
+        let w = width as usize;
+        let h = height as usize;
+        Self {
+            width: w,
+            height: h,
+            base_rgba,
+            component_mark: vec![0; w * h],
+            queue: Vec::with_capacity(4096),
+        }
+    }
+
+    #[inline]
+    fn pixel_at(&self, idx: usize) -> [u8; 4] {
+        let off = idx * 4;
+        [
+            self.base_rgba[off],
+            self.base_rgba[off + 1],
+            self.base_rgba[off + 2],
+            self.base_rgba[off + 3],
+        ]
+    }
+
+    fn collect_component(
+        &mut self,
+        start_x: u32,
+        start_y: u32,
+        _territory_index: usize,
+        mark: u32,
+    ) -> Option<ComponentSpans> {
+        let start_idx = (start_y as usize) * self.width + (start_x as usize);
+        if self.component_mark[start_idx] == mark {
+            return None;
+        }
+        let base_rgba = self.pixel_at(start_idx);
+        self.queue.clear();
+        self.queue.push(start_idx);
+        let mut head = 0usize;
+        let mut spans = Vec::with_capacity(128);
+
+        while head < self.queue.len() {
+            let seed = self.queue[head];
+            head += 1;
+            if self.component_mark[seed] == mark || self.pixel_at(seed) != base_rgba {
+                continue;
+            }
+            let y = seed / self.width;
+            let row_start = y * self.width;
+            let x = seed - row_start;
+
+            let mut x_left = x;
+            while x_left > 0
+                && self.component_mark[row_start + x_left - 1] != mark
+                && self.pixel_at(row_start + x_left - 1) == base_rgba
+            {
+                x_left -= 1;
+            }
+            let mut x_right = x + 1;
+            while x_right < self.width
+                && self.component_mark[row_start + x_right] != mark
+                && self.pixel_at(row_start + x_right) == base_rgba
+            {
+                x_right += 1;
+            }
+
+            for m in &mut self.component_mark[row_start + x_left..row_start + x_right] {
+                *m = mark;
+            }
+
+            spans.push(pack_span(
+                y as u32,
+                x_left as u32,
+                (x_right - x_left) as u32,
+            ));
+
+            if y > 0 {
+                self.enqueue_row(row_start - self.width, x_left, x_right, mark, base_rgba);
+            }
+            if y + 1 < self.height {
+                self.enqueue_row(row_start + self.width, x_left, x_right, mark, base_rgba);
+            }
+        }
+
+        spans.sort_unstable();
+        Some(ComponentSpans { base_rgba, spans })
+    }
+
+    fn enqueue_row(
+        &mut self,
+        neighbor_row_start: usize,
+        x_left: usize,
+        x_right: usize,
+        mark: u32,
+        base_rgba: [u8; 4],
+    ) {
+        let mut in_run = false;
+        for col in x_left..x_right {
+            let idx = neighbor_row_start + col;
+            let matches = self.component_mark[idx] != mark && self.pixel_at(idx) == base_rgba;
+            if matches {
+                if !in_run {
+                    self.queue.push(idx);
+                    in_run = true;
+                }
+            } else {
+                in_run = false;
+            }
+        }
+    }
+}
+
+/// Ensures `Cursor` isn't flagged unused if we extend with streaming helpers.
+#[allow(dead_code)]
+fn _dummy_cursor(_: Cursor<&[u8]>) {}

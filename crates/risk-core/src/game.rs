@@ -1,0 +1,1370 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use rand::seq::SliceRandom;
+use rand::Rng;
+use risk_map::AdjacencyTable;
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::legacy::{
+    Feature, GameConstants, GameMode, GamePhase, LegacyAlliance, LegacyClaim,
+    LegacyClaimedTerritory, LegacyColor, LegacyFeatureFlag, LegacyInstant, LegacyNation,
+    LegacyPalette, LegacyPlayer, LegacySave, LegacyTerritoryIdentity, StringId, TerritoryType,
+};
+
+#[derive(Debug, Error)]
+pub enum GameError {
+    #[error("{0}")]
+    InvalidState(String),
+    #[error("unsupported game mode: {0}")]
+    UnsupportedMode(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClaimOverride {
+    None,
+    Auto,
+    Exact,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AllianceStatus {
+    None,
+    Outgoing,
+    Incoming,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EndReason {
+    None,
+    NoPlayers,
+    Defeat,
+    AlliedVictory,
+    Stalemate,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TurnOrder {
+    Standard,
+    Random,
+    ReverseStandard,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimEvent {
+    pub attacker: LegacyNation,
+    pub leader: LegacyPlayer,
+    pub free_claims: Vec<LegacyClaim>,
+    pub won_claims: Vec<LegacyClaim>,
+    pub defended_claims: Vec<LegacyClaim>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdateEvent {
+    pub current: Option<LegacyPlayer>,
+    pub previous: Option<LegacyPlayer>,
+    pub defeated: Vec<LegacyPlayer>,
+    pub end_reason: EndReason,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AllianceEvent {
+    pub ally_nation: LegacyNation,
+    pub ally_leader: LegacyPlayer,
+    pub coally_nation: LegacyNation,
+    pub coally_leader: LegacyPlayer,
+    pub status: AllianceStatus,
+    pub end_reason: EndReason,
+}
+
+/// Dice matching `com.riskrieg.bot.game.Dice`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Dice {
+    pub sides: u32,
+    pub amount: u32,
+}
+
+impl Dice {
+    pub fn roll_max(self, rng: &mut impl Rng) -> u32 {
+        let mut max = 0;
+        for _ in 0..self.amount {
+            let roll = rng.gen_range(1..=self.sides);
+            if roll > max {
+                max = roll;
+            }
+        }
+        max
+    }
+}
+
+/// Combat resolver trait (mirrors `com.riskrieg.core.api.game.Attack`).
+pub trait AttackResolver {
+    #[allow(clippy::too_many_arguments)]
+    fn success(
+        &self,
+        attacker_id: &str,
+        defender_id: &str,
+        territory_id: &str,
+        adjacency: &AdjacencyTable,
+        claims: &[LegacyClaim],
+        constants: GameConstants,
+        rng: &mut impl Rng,
+    ) -> bool;
+}
+
+/// Standard attack rules matching `com.riskrieg.bot.game.StandardAttack`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StandardAttack;
+
+impl AttackResolver for StandardAttack {
+    fn success(
+        &self,
+        attacker_id: &str,
+        defender_id: &str,
+        territory_id: &str,
+        adjacency: &AdjacencyTable,
+        claims: &[LegacyClaim],
+        constants: GameConstants,
+        rng: &mut impl Rng,
+    ) -> bool {
+        if attacker_id == defender_id {
+            return false;
+        }
+        let target_claim = claims
+            .iter()
+            .find(|c| c.territory.identity.raw_value == territory_id);
+        let Some(target) = target_claim else {
+            return false;
+        };
+        if target.identifier.id != defender_id {
+            return false;
+        }
+
+        let defending_capital = target.territory.territory_type == TerritoryType::Capital;
+        let Some(neighbors) = adjacency.neighbors(territory_id) else {
+            return false;
+        };
+
+        let mut claim_by_territory: HashMap<&str, (&str, TerritoryType)> =
+            HashMap::with_capacity(claims.len());
+        for c in claims {
+            claim_by_territory.insert(
+                c.territory.identity.raw_value.as_str(),
+                (c.identifier.id.as_str(), c.territory.territory_type),
+            );
+        }
+
+        let mut attack_rolls: u32 = 1;
+        let mut defense_rolls: u32 = 1;
+        let attack_sides: u32 = 8;
+        let mut defense_sides: u32 = 6;
+
+        for neighbor in neighbors {
+            if let Some(&(owner, ttype)) = claim_by_territory.get(neighbor.as_str()) {
+                if owner == attacker_id {
+                    if ttype == TerritoryType::Capital {
+                        attack_rolls += 1 + constants.capital_attack_bonus;
+                    } else {
+                        attack_rolls += 1;
+                    }
+                } else if owner == defender_id {
+                    defense_rolls += 1;
+                    if defending_capital {
+                        defense_sides += 1 + constants.capital_defense_bonus;
+                    }
+                }
+            }
+        }
+
+        let attacker_max = Dice {
+            sides: attack_sides,
+            amount: attack_rolls,
+        }
+        .roll_max(rng);
+        let defender_max = Dice {
+            sides: defense_sides,
+            amount: defense_rolls,
+        }
+        .roll_max(rng);
+        attacker_max > defender_max
+    }
+}
+
+/// Core Discord-independent Riskrieg game state machine supporting Conquest, Regicide, and Brawl.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Game {
+    pub identifier: StringId,
+    pub mode: GameMode,
+    pub constants: GameConstants,
+    pub palette: LegacyPalette,
+    pub creation_time: LegacyInstant,
+    pub updated_time: LegacyInstant,
+    pub phase: GamePhase,
+    pub map_codename: String,
+    pub players: VecDeque<LegacyPlayer>,
+    pub nations: Vec<LegacyNation>,
+    pub claims: Vec<LegacyClaim>,
+    pub alliances: Vec<LegacyAlliance>,
+    pub feature_flags: Vec<LegacyFeatureFlag>,
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Game {
+    pub fn new(
+        identifier: impl Into<String>,
+        mode: GameMode,
+        constants: GameConstants,
+        palette: LegacyPalette,
+        feature_flags: Vec<LegacyFeatureFlag>,
+    ) -> Result<Self, GameError> {
+        if palette.sorted_color_set.len() != constants.maximum_players as usize {
+            return Err(GameError::InvalidState(
+                "The maximum number of players must equal the amount of colors provided".to_owned(),
+            ));
+        }
+        let now = LegacyInstant::now();
+        Ok(Self {
+            identifier: StringId::new(identifier),
+            mode,
+            constants,
+            palette,
+            creation_time: now,
+            updated_time: now,
+            phase: GamePhase::Setup,
+            map_codename: String::new(),
+            players: VecDeque::new(),
+            nations: Vec::new(),
+            claims: Vec::new(),
+            alliances: Vec::new(),
+            feature_flags,
+            extra: BTreeMap::new(),
+        })
+    }
+
+    pub fn from_legacy_save(save: LegacySave) -> Result<Self, GameError> {
+        let mode = GameMode::from_type_name(&save.mode_type)
+            .ok_or_else(|| GameError::UnsupportedMode(save.mode_type.clone()))?;
+        if save.palette.sorted_color_set.len() != save.constants.maximum_players as usize {
+            return Err(GameError::InvalidState(
+                "The maximum number of players must equal the amount of colors provided".to_owned(),
+            ));
+        }
+        Ok(Self {
+            identifier: save.identifier,
+            mode,
+            constants: save.constants,
+            palette: save.palette,
+            creation_time: save.creation_time,
+            updated_time: save.updated_time,
+            phase: save.phase,
+            map_codename: save.map_codename,
+            players: VecDeque::from(save.players),
+            nations: save.nations,
+            claims: save.claims,
+            alliances: save.alliances,
+            feature_flags: save.feature_flags,
+            extra: save.extra,
+        })
+    }
+
+    pub fn to_legacy_save(&self) -> LegacySave {
+        LegacySave {
+            identifier: self.identifier.clone(),
+            constants: self.constants,
+            palette: self.palette.clone(),
+            creation_time: self.creation_time,
+            updated_time: self.updated_time,
+            phase: self.phase,
+            map_codename: self.map_codename.clone(),
+            players: self.players.iter().cloned().collect(),
+            nations: self.nations.clone(),
+            claims: self.claims.clone(),
+            alliances: self.alliances.clone(),
+            feature_flags: self.feature_flags.clone(),
+            mode_type: self.mode.type_name().to_owned(),
+            extra: self.extra.clone(),
+        }
+    }
+
+    pub fn is_feature_enabled(&self, feature: Feature) -> bool {
+        self.feature_flags
+            .iter()
+            .find(|f| f.feature == feature)
+            .is_some_and(|f| f.enabled)
+    }
+
+    /// Returns an expiry message if this `SETUP` round has sat idle for 2 hours or longer.
+    pub fn setup_expiry_message(&self, now_seconds: i64) -> Option<&'static str> {
+        const TWO_HOURS: i64 = 2 * 60 * 60;
+        if self.phase != GamePhase::Setup {
+            return None;
+        }
+        if self.players.is_empty() {
+            if now_seconds.saturating_sub(self.creation_time.seconds) >= TWO_HOURS {
+                return Some("Round ended because no one joined it in 2 hours.");
+            }
+        } else if now_seconds.saturating_sub(self.updated_time.seconds) >= TWO_HOURS {
+            return Some("Round ended because it was not started after 2 hours.");
+        }
+        None
+    }
+
+    pub fn current_player(&self) -> Option<&LegacyPlayer> {
+        match self.phase {
+            GamePhase::Active => self.players.front(),
+            _ => None,
+        }
+    }
+
+    pub fn current_nation(&self) -> Option<&LegacyNation> {
+        let leader = self.current_player()?;
+        self.nation_by_leader(&leader.identifier.id)
+    }
+
+    pub fn player(&self, id: &str) -> Option<&LegacyPlayer> {
+        self.players.iter().find(|p| p.identifier.id == id)
+    }
+
+    pub fn nation(&self, id: &str) -> Option<&LegacyNation> {
+        self.nations.iter().find(|n| n.identifier.id == id)
+    }
+
+    pub fn nation_by_leader(&self, player_id: &str) -> Option<&LegacyNation> {
+        self.nations
+            .iter()
+            .find(|n| n.leader_identifier.id == player_id)
+    }
+
+    pub fn nation_by_territory(&self, territory_id: &str) -> Option<&LegacyNation> {
+        let claim = self
+            .claims
+            .iter()
+            .find(|c| c.territory.identity.raw_value == territory_id)?;
+        self.nation(&claim.identifier.id)
+    }
+
+    pub fn claim_by_territory(&self, territory_id: &str) -> Option<&LegacyClaim> {
+        self.claims
+            .iter()
+            .find(|c| c.territory.identity.raw_value == territory_id)
+    }
+
+    pub fn state_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.map_codename.hash(&mut hasher);
+        let mut players: Vec<_> = self
+            .players
+            .iter()
+            .map(|p| (p.identifier.id.as_str(), p.name.as_str()))
+            .collect();
+        players.sort_unstable();
+        players.hash(&mut hasher);
+
+        let mut nations: Vec<_> = self
+            .nations
+            .iter()
+            .map(|n| {
+                (
+                    n.identifier.id.as_str(),
+                    n.color_id,
+                    n.leader_identifier.id.as_str(),
+                )
+            })
+            .collect();
+        nations.sort_unstable();
+        nations.hash(&mut hasher);
+
+        let mut claims: Vec<_> = self
+            .claims
+            .iter()
+            .map(|c| {
+                (
+                    c.territory.identity.raw_value.as_str(),
+                    c.territory.territory_type as u8,
+                    c.identifier.id.as_str(),
+                )
+            })
+            .collect();
+        claims.sort_unstable();
+        claims.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub fn set_palette(&mut self, palette: LegacyPalette) -> Result<(), GameError> {
+        if self.phase == GamePhase::Ended {
+            return Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            ));
+        }
+        if palette == self.palette {
+            return Err(GameError::InvalidState(
+                "The provided palette is identical to the current palette, so no changes were made."
+                    .to_owned(),
+            ));
+        }
+        if palette.sorted_color_set.len() != self.constants.maximum_players as usize {
+            return Err(GameError::InvalidState(format!(
+                "The provided palette must have {} colors.",
+                self.constants.maximum_players
+            )));
+        }
+        self.palette = palette;
+        Ok(())
+    }
+
+    pub fn select_map(&mut self, codename: impl Into<String>) -> Result<(), GameError> {
+        self.updated_time = LegacyInstant::now();
+        match self.phase {
+            GamePhase::Ended => Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            )),
+            GamePhase::Active => Err(GameError::InvalidState(
+                "The map can only be set during the setup phase".to_owned(),
+            )),
+            GamePhase::Setup => {
+                self.map_codename = codename.into();
+                self.claims.clear();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn add_player(
+        &mut self,
+        id: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Result<LegacyPlayer, GameError> {
+        self.updated_time = LegacyInstant::now();
+        let id = id.into();
+        let name = name.into();
+        match self.phase {
+            GamePhase::Ended => Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            )),
+            GamePhase::Active => Err(GameError::InvalidState(
+                "Players can only be added during the setup phase".to_owned(),
+            )),
+            GamePhase::Setup => {
+                if self.players.iter().any(|p| p.identifier.id == id) {
+                    return Err(GameError::InvalidState(
+                        "A player with that identifier is already in the game".to_owned(),
+                    ));
+                }
+                if self.players.len() >= self.constants.maximum_players as usize {
+                    return Err(GameError::InvalidState(
+                        "The player could not be added because the game is full".to_owned(),
+                    ));
+                }
+                let player = LegacyPlayer {
+                    identifier: StringId::new(id),
+                    name,
+                };
+                self.players.push_back(player.clone());
+                Ok(player)
+            }
+        }
+    }
+
+    pub fn remove_player(&mut self, player_id: &str) -> Result<(), GameError> {
+        self.updated_time = LegacyInstant::now();
+        if self.phase == GamePhase::Ended {
+            return Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            ));
+        }
+        if !self.players.iter().any(|p| p.identifier.id == player_id) {
+            return Err(GameError::InvalidState(
+                "That player cannot be removed because they are not in the game".to_owned(),
+            ));
+        }
+        let removed_nations: HashSet<String> = self
+            .nations
+            .iter()
+            .filter(|n| n.leader_identifier.id == player_id)
+            .map(|n| n.identifier.id.clone())
+            .collect();
+        self.claims
+            .retain(|c| !removed_nations.contains(&c.identifier.id));
+        self.alliances.retain(|a| {
+            !removed_nations.contains(&a.ally.id) && !removed_nations.contains(&a.coally.id)
+        });
+        self.nations.retain(|n| n.leader_identifier.id != player_id);
+        self.players.retain(|p| p.identifier.id != player_id);
+        Ok(())
+    }
+
+    pub fn create_nation(
+        &mut self,
+        color: &LegacyColor,
+        leader_id: &str,
+    ) -> Result<LegacyNation, GameError> {
+        self.updated_time = LegacyInstant::now();
+        match self.phase {
+            GamePhase::Ended => Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            )),
+            GamePhase::Active => Err(GameError::InvalidState(
+                "Nations can only be created in the setup phase".to_owned(),
+            )),
+            GamePhase::Setup => {
+                if !self.players.iter().any(|p| p.identifier.id == leader_id) {
+                    return Err(GameError::InvalidState(
+                        "A player must join the game before creating a nation".to_owned(),
+                    ));
+                }
+                if self.nations.len() >= self.palette.sorted_color_set.len() {
+                    return Err(GameError::InvalidState(
+                        "The nation could not be formed because the maximum number of nations has already been reached"
+                            .to_owned(),
+                    ));
+                }
+                if self
+                    .nations
+                    .iter()
+                    .any(|n| n.leader_identifier.id == leader_id)
+                {
+                    return Err(GameError::InvalidState(
+                        "That player is already in another nation".to_owned(),
+                    ));
+                }
+                if self.nations.iter().any(|n| n.color_id == color.order) {
+                    return Err(GameError::InvalidState(
+                        "A nation with that color is already in the game".to_owned(),
+                    ));
+                }
+                let nation = LegacyNation {
+                    identifier: StringId::new(Uuid::new_v4().to_string()),
+                    color_id: color.order,
+                    leader_identifier: StringId::new(leader_id),
+                };
+                self.nations.push(nation.clone());
+                Ok(nation)
+            }
+        }
+    }
+
+    /// Read-only alliance status check (does NOT mutate `updated_time`).
+    pub fn alliance_status(&self, ally: &str, coally: &str) -> AllianceStatus {
+        if !self.is_feature_enabled(Feature::Alliances) || self.phase != GamePhase::Active {
+            return AllianceStatus::None;
+        }
+        if ally == coally {
+            return AllianceStatus::None;
+        }
+        let has_ab = self
+            .alliances
+            .iter()
+            .any(|a| a.ally.id == ally && a.coally.id == coally);
+        let has_ba = self
+            .alliances
+            .iter()
+            .any(|a| a.ally.id == coally && a.coally.id == ally);
+        match (has_ab, has_ba) {
+            (true, true) => AllianceStatus::Complete,
+            (true, false) => AllianceStatus::Outgoing,
+            (false, true) => AllianceStatus::Incoming,
+            (false, false) => AllianceStatus::None,
+        }
+    }
+
+    pub fn allied_nation_ids(&self, nation_id: &str) -> HashSet<String> {
+        if !self.is_feature_enabled(Feature::Alliances)
+            || self.phase != GamePhase::Active
+            || self.alliances.is_empty()
+            || self.nation(nation_id).is_none()
+        {
+            return HashSet::new();
+        }
+        self.nations
+            .iter()
+            .filter(|n| {
+                n.identifier.id != nation_id
+                    && self.alliance_status(nation_id, &n.identifier.id) == AllianceStatus::Complete
+            })
+            .map(|n| n.identifier.id.clone())
+            .collect()
+    }
+
+    pub fn claimable_territories(
+        &self,
+        nation_id: &str,
+        adjacency: &AdjacencyTable,
+    ) -> BTreeSet<String> {
+        let allies = self.allied_nation_ids(nation_id);
+        let mut owned = HashSet::new();
+        let mut blocked = HashSet::new();
+        for c in &self.claims {
+            if c.identifier.id == nation_id {
+                owned.insert(c.territory.identity.raw_value.as_str());
+                blocked.insert(c.territory.identity.raw_value.as_str());
+            } else if allies.contains(&c.identifier.id) {
+                blocked.insert(c.territory.identity.raw_value.as_str());
+            }
+        }
+        let mut out = BTreeSet::new();
+        for id in owned {
+            if let Some(neighbors) = adjacency.neighbors(id) {
+                for n in neighbors {
+                    if !blocked.contains(n.as_str()) {
+                        out.insert(n.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn allowed_claim_amount(&self, nation_id: &str, adjacency: &AdjacencyTable) -> u32 {
+        if self.mode == GameMode::Brawl && self.claims.len() != adjacency.len() {
+            return 1;
+        }
+        let owned_count = self
+            .claims
+            .iter()
+            .filter(|c| c.identifier.id == nation_id)
+            .count();
+        if owned_count == 0 {
+            return 0;
+        }
+        let threshold = self.constants.claim_increase_threshold.max(1) as usize;
+        let max_allowance = self.constants.initial_claim_amount + (owned_count / threshold) as u32;
+        let claimable = self.claimable_territories(nation_id, adjacency).len() as u32;
+        claimable.min(max_allowance)
+    }
+
+    pub fn start(
+        &mut self,
+        order: TurnOrder,
+        reverse: bool,
+        randomize_start: bool,
+        rng: &mut impl Rng,
+    ) -> Result<LegacyPlayer, GameError> {
+        self.updated_time = LegacyInstant::now();
+        match self.phase {
+            GamePhase::Ended => Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            )),
+            GamePhase::Active => Err(GameError::InvalidState(
+                "A game can only be started in the setup phase".to_owned(),
+            )),
+            GamePhase::Setup => {
+                if self.players.len() < self.constants.minimum_players as usize {
+                    return Err(GameError::InvalidState(format!(
+                        "A minimum of {} players is required to play",
+                        self.constants.minimum_players
+                    )));
+                }
+                if self.map_codename.is_empty() {
+                    return Err(GameError::InvalidState(
+                        "A valid map must be selected before starting the game".to_owned(),
+                    ));
+                }
+                if self.nations.len() < self.players.len() {
+                    return Err(GameError::InvalidState(
+                        "All players must form a nation".to_owned(),
+                    ));
+                }
+                if self.nations.len() > self.players.len() {
+                    return Err(GameError::InvalidState(
+                        "Critical error: Too many nations for the amount of players.".to_owned(),
+                    ));
+                }
+                for n in &self.nations {
+                    let count = self
+                        .claims
+                        .iter()
+                        .filter(|c| c.identifier.id == n.identifier.id)
+                        .count();
+                    if count != 1 {
+                        return Err(GameError::InvalidState(
+                            "All nations must claim exactly one territory.".to_owned(),
+                        ));
+                    }
+                }
+
+                let mut ordered: Vec<LegacyPlayer> = self.players.drain(..).collect();
+                match order {
+                    TurnOrder::Standard => {
+                        ordered.sort_by_key(|p| {
+                            self.nation_by_leader(&p.identifier.id)
+                                .map(|n| n.color_id)
+                                .unwrap_or(i32::MAX)
+                        });
+                    }
+                    TurnOrder::ReverseStandard => {
+                        ordered.sort_by_key(|p| {
+                            std::cmp::Reverse(
+                                self.nation_by_leader(&p.identifier.id)
+                                    .map(|n| n.color_id)
+                                    .unwrap_or(i32::MIN),
+                            )
+                        });
+                    }
+                    TurnOrder::Random => {
+                        ordered.shuffle(rng);
+                    }
+                }
+                if reverse {
+                    ordered.reverse();
+                }
+                if randomize_start && !ordered.is_empty() {
+                    let shift = rng.gen_range(0..ordered.len());
+                    ordered.rotate_left(shift);
+                }
+                self.players = VecDeque::from(ordered);
+                self.phase = GamePhase::Active;
+                Ok(self.players.front().cloned().expect("non-empty players"))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim(
+        &mut self,
+        nation_id: &str,
+        territories: &[String],
+        override_mode: ClaimOverride,
+        adjacency: &AdjacencyTable,
+        attack: &impl AttackResolver,
+        rng: &mut impl Rng,
+    ) -> Result<ClaimEvent, GameError> {
+        self.updated_time = LegacyInstant::now();
+        match self.phase {
+            GamePhase::Ended => Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            )),
+            GamePhase::Setup => {
+                if self.map_codename.is_empty() {
+                    return Err(GameError::InvalidState(
+                        "A valid map must be selected before claiming territories".to_owned(),
+                    ));
+                }
+                if territories.len() != 1 {
+                    return Err(GameError::InvalidState(
+                        "Exactly one territory must be claimed during the setup phase.".to_owned(),
+                    ));
+                }
+                let territory = &territories[0];
+                let attacker = self
+                    .nation(nation_id)
+                    .cloned()
+                    .ok_or_else(|| GameError::InvalidState("That nation does not exist".into()))?;
+                let leader = self
+                    .player(&attacker.leader_identifier.id)
+                    .cloned()
+                    .ok_or_else(|| GameError::InvalidState("That player does not exist".into()))?;
+                if !adjacency.contains(territory) {
+                    return Err(GameError::InvalidState(
+                        "That territory does not exist on the current map".to_owned(),
+                    ));
+                }
+                if self
+                    .claims
+                    .iter()
+                    .any(|c| c.territory.identity.raw_value == *territory)
+                {
+                    return Err(GameError::InvalidState(
+                        "That territory is already claimed by someone else".to_owned(),
+                    ));
+                }
+                self.claims.retain(|c| {
+                    !(c.identifier.id == nation_id
+                        && c.territory.territory_type == TerritoryType::Capital)
+                });
+                let free_claim = LegacyClaim {
+                    identifier: StringId::new(nation_id),
+                    territory: LegacyClaimedTerritory {
+                        identity: LegacyTerritoryIdentity {
+                            raw_value: territory.clone(),
+                        },
+                        territory_type: TerritoryType::Capital,
+                    },
+                };
+                self.claims.push(free_claim.clone());
+                Ok(ClaimEvent {
+                    attacker,
+                    leader,
+                    free_claims: vec![free_claim],
+                    won_claims: Vec::new(),
+                    defended_claims: Vec::new(),
+                })
+            }
+            GamePhase::Active => {
+                if self.map_codename.is_empty() {
+                    return Err(GameError::InvalidState(
+                        "A valid map must be selected before claiming territories".to_owned(),
+                    ));
+                }
+                let attacker = self
+                    .nation(nation_id)
+                    .cloned()
+                    .ok_or_else(|| GameError::InvalidState("That nation does not exist".into()))?;
+                let leader = self
+                    .player(&attacker.leader_identifier.id)
+                    .cloned()
+                    .ok_or_else(|| GameError::InvalidState("That player does not exist".into()))?;
+                if self.players.front().map(|p| p.identifier.id.as_str())
+                    != Some(attacker.leader_identifier.id.as_str())
+                {
+                    return Err(GameError::InvalidState(
+                        "It is not that player's turn".to_owned(),
+                    ));
+                }
+
+                // Deduplicate preserving deterministic order.
+                let mut seen = HashSet::new();
+                let mut targets: Vec<String> = Vec::with_capacity(territories.len());
+                for t in territories {
+                    if seen.insert(t.clone()) {
+                        targets.push(t.clone());
+                    }
+                }
+
+                let invalid: Vec<&str> = targets
+                    .iter()
+                    .filter(|t| !adjacency.contains(t))
+                    .map(String::as_str)
+                    .collect();
+                if !invalid.is_empty() {
+                    return Err(GameError::InvalidState(format!(
+                        "The following territories do not exist or are otherwise invalid: {}",
+                        invalid.join(", ")
+                    )));
+                }
+
+                let already_owned: Vec<&str> = targets
+                    .iter()
+                    .filter(|t| {
+                        self.claims.iter().any(|c| {
+                            c.identifier.id == nation_id && c.territory.identity.raw_value == **t
+                        })
+                    })
+                    .map(String::as_str)
+                    .collect();
+                if !already_owned.is_empty() {
+                    return Err(GameError::InvalidState(format!(
+                        "The following territories are already claimed by you: {}",
+                        already_owned.join(", ")
+                    )));
+                }
+
+                let owned_ids: HashSet<&str> = self
+                    .claims
+                    .iter()
+                    .filter(|c| c.identifier.id == nation_id)
+                    .map(|c| c.territory.identity.raw_value.as_str())
+                    .collect();
+                let not_neighboring: Vec<&str> = targets
+                    .iter()
+                    .filter(|t| {
+                        !adjacency
+                            .neighbors(t)
+                            .is_some_and(|ns| ns.iter().any(|n| owned_ids.contains(n.as_str())))
+                    })
+                    .map(String::as_str)
+                    .collect();
+                if !not_neighboring.is_empty() {
+                    return Err(GameError::InvalidState(format!(
+                        "The following territories are not neighboring your nation: {}",
+                        not_neighboring.join(", ")
+                    )));
+                }
+
+                let allies = self.allied_nation_ids(nation_id);
+                if !allies.is_empty() {
+                    let ally_territories: Vec<&str> = targets
+                        .iter()
+                        .filter(|t| {
+                            self.claims.iter().any(|c| {
+                                allies.contains(&c.identifier.id)
+                                    && c.territory.identity.raw_value == **t
+                            })
+                        })
+                        .map(String::as_str)
+                        .collect();
+                    if !ally_territories.is_empty() {
+                        return Err(GameError::InvalidState(format!(
+                            "The following territories belong to allies: {}",
+                            ally_territories.join(", ")
+                        )));
+                    }
+                }
+
+                let allowed = self.allowed_claim_amount(nation_id, adjacency) as usize;
+                if allowed == 0 {
+                    return Err(GameError::InvalidState(format!(
+                        "Trying to claim {} {} but unable to claim any territories.",
+                        targets.len(),
+                        if targets.len() == 1 {
+                            "territory"
+                        } else {
+                            "territories"
+                        }
+                    )));
+                }
+
+                match override_mode {
+                    ClaimOverride::None => {
+                        if targets.len() != allowed {
+                            return Err(GameError::InvalidState(format!(
+                                "Trying to claim {} {} but must claim {} {}",
+                                targets.len(),
+                                if targets.len() == 1 {
+                                    "territory"
+                                } else {
+                                    "territories"
+                                },
+                                allowed,
+                                if allowed == 1 {
+                                    "territory"
+                                } else {
+                                    "territories"
+                                }
+                            )));
+                        }
+                    }
+                    ClaimOverride::Auto => {
+                        if targets.len() > allowed {
+                            return Err(GameError::InvalidState(format!(
+                                "Trying to claim {} {} but cannot claim more than {} {}",
+                                targets.len(),
+                                if targets.len() == 1 {
+                                    "territory"
+                                } else {
+                                    "territories"
+                                },
+                                allowed,
+                                if allowed == 1 {
+                                    "territory"
+                                } else {
+                                    "territories"
+                                }
+                            )));
+                        }
+                        if targets.len() < allowed {
+                            let mut claimable: Vec<String> = self
+                                .claimable_territories(nation_id, adjacency)
+                                .into_iter()
+                                .filter(|t| !seen.contains(t))
+                                .collect();
+                            claimable.shuffle(rng);
+                            for t in claimable.into_iter().take(allowed - targets.len()) {
+                                seen.insert(t.clone());
+                                targets.push(t);
+                            }
+                            if targets.len() != allowed {
+                                return Err(GameError::InvalidState(format!(
+                                    "Auto: Trying to claim {} {} but must claim {} {}",
+                                    targets.len(),
+                                    if targets.len() == 1 {
+                                        "territory"
+                                    } else {
+                                        "territories"
+                                    },
+                                    allowed,
+                                    if allowed == 1 {
+                                        "territory"
+                                    } else {
+                                        "territories"
+                                    }
+                                )));
+                            }
+                        }
+                    }
+                    ClaimOverride::Exact => {
+                        if targets.is_empty() {
+                            return Err(GameError::InvalidState(
+                                "Trying to claim 0 territories but must claim at least one territory"
+                                    .to_owned(),
+                            ));
+                        }
+                        if targets.len() > allowed {
+                            return Err(GameError::InvalidState(format!(
+                                "Trying to claim {} {} but cannot claim more than {} {}",
+                                targets.len(),
+                                if targets.len() == 1 {
+                                    "territory"
+                                } else {
+                                    "territories"
+                                },
+                                allowed,
+                                if allowed == 1 {
+                                    "territory"
+                                } else {
+                                    "territories"
+                                }
+                            )));
+                        }
+                    }
+                }
+
+                let mut free_claims = Vec::new();
+                let mut won_claims = Vec::new();
+                let mut defended_claims = Vec::new();
+
+                for territory_id in targets {
+                    let defender_id = self
+                        .claim_by_territory(&territory_id)
+                        .map(|c| c.identifier.id.clone());
+                    if let Some(defender_id) = defender_id {
+                        if attack.success(
+                            nation_id,
+                            &defender_id,
+                            &territory_id,
+                            adjacency,
+                            &self.claims,
+                            self.constants,
+                            rng,
+                        ) {
+                            let mut was_capital = false;
+                            self.claims.retain(|c| {
+                                if c.identifier.id == defender_id
+                                    && c.territory.identity.raw_value == territory_id
+                                {
+                                    was_capital =
+                                        c.territory.territory_type == TerritoryType::Capital;
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            if was_capital && self.mode != GameMode::Regicide {
+                                let defender_indices: Vec<usize> = self
+                                    .claims
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, c)| c.identifier.id == defender_id)
+                                    .map(|(idx, _)| idx)
+                                    .collect();
+                                if !defender_indices.is_empty() {
+                                    let chosen =
+                                        defender_indices[rng.gen_range(0..defender_indices.len())];
+                                    self.claims[chosen].territory.territory_type =
+                                        TerritoryType::Capital;
+                                }
+                            }
+                            let won = LegacyClaim {
+                                identifier: StringId::new(nation_id),
+                                territory: LegacyClaimedTerritory {
+                                    identity: LegacyTerritoryIdentity {
+                                        raw_value: territory_id,
+                                    },
+                                    territory_type: TerritoryType::Plain,
+                                },
+                            };
+                            self.claims.push(won.clone());
+                            won_claims.push(won);
+                        } else if let Some(defended) = self.claim_by_territory(&territory_id) {
+                            defended_claims.push(defended.clone());
+                        }
+                    } else {
+                        let free = LegacyClaim {
+                            identifier: StringId::new(nation_id),
+                            territory: LegacyClaimedTerritory {
+                                identity: LegacyTerritoryIdentity {
+                                    raw_value: territory_id,
+                                },
+                                territory_type: TerritoryType::Plain,
+                            },
+                        };
+                        self.claims.push(free.clone());
+                        free_claims.push(free);
+                    }
+                }
+
+                Ok(ClaimEvent {
+                    attacker,
+                    leader,
+                    free_claims,
+                    won_claims,
+                    defended_claims,
+                })
+            }
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        advance_turn: bool,
+        adjacency: &AdjacencyTable,
+    ) -> Result<UpdateEvent, GameError> {
+        self.updated_time = LegacyInstant::now();
+        match self.phase {
+            GamePhase::Ended => Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            )),
+            GamePhase::Setup => Ok(UpdateEvent {
+                current: None,
+                previous: None,
+                defeated: Vec::new(),
+                end_reason: EndReason::None,
+            }),
+            GamePhase::Active => {
+                let previous = self.players.front().cloned();
+                let require_capital = self.mode == GameMode::Regicide;
+
+                let surviving: HashSet<&str> = self
+                    .claims
+                    .iter()
+                    .filter(|c| {
+                        !require_capital || c.territory.territory_type == TerritoryType::Capital
+                    })
+                    .map(|c| c.identifier.id.as_str())
+                    .collect();
+                let defeated_ids: Vec<String> = self
+                    .nations
+                    .iter()
+                    .filter(|n| !surviving.contains(n.identifier.id.as_str()))
+                    .map(|n| n.leader_identifier.id.clone())
+                    .collect();
+                let mut defeated = Vec::new();
+                for leader_id in defeated_ids {
+                    if let Some(player) = self.player(&leader_id).cloned() {
+                        defeated.push(player);
+                        let _ = self.remove_player(&leader_id);
+                    }
+                }
+
+                let mut end_reason = EndReason::None;
+                if self.players.is_empty() {
+                    end_reason = EndReason::NoPlayers;
+                    self.phase = GamePhase::Ended;
+                } else if self.players.len() == 1 {
+                    end_reason = EndReason::Defeat;
+                    self.phase = GamePhase::Ended;
+                } else if self.is_allied_victory() {
+                    end_reason = EndReason::AlliedVictory;
+                    self.phase = GamePhase::Ended;
+                } else if self.is_stalemate(adjacency) {
+                    end_reason = EndReason::Stalemate;
+                    self.phase = GamePhase::Ended;
+                }
+
+                if advance_turn && !self.players.is_empty() {
+                    if let Some(front) = self.players.pop_front() {
+                        self.players.push_back(front);
+                    }
+                }
+
+                Ok(UpdateEvent {
+                    current: self.players.front().cloned(),
+                    previous,
+                    defeated,
+                    end_reason,
+                })
+            }
+        }
+    }
+
+    pub fn ally(&mut self, ally_id: &str, coally_id: &str) -> Result<AllianceEvent, GameError> {
+        self.updated_time = LegacyInstant::now();
+        if !self.is_feature_enabled(Feature::Alliances) {
+            return Err(GameError::InvalidState(
+                "Alliances are not enabled in this game".to_owned(),
+            ));
+        }
+        match self.phase {
+            GamePhase::Ended => Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            )),
+            GamePhase::Setup => Err(GameError::InvalidState(
+                "Alliances can only be made after the game has started".to_owned(),
+            )),
+            GamePhase::Active => {
+                let ally_nation = self.nation(ally_id).cloned().ok_or_else(|| {
+                    GameError::InvalidState(
+                        "One of the players provided is not in the game.".into(),
+                    )
+                })?;
+                let coally_nation = self.nation(coally_id).cloned().ok_or_else(|| {
+                    GameError::InvalidState(
+                        "One of the players provided is not in the game.".into(),
+                    )
+                })?;
+                let ally_leader = self
+                    .player(&ally_nation.leader_identifier.id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        GameError::InvalidState(
+                            "One of the players provided is not in the game.".into(),
+                        )
+                    })?;
+                let coally_leader = self
+                    .player(&coally_nation.leader_identifier.id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        GameError::InvalidState(
+                            "One of the players provided is not in the game.".into(),
+                        )
+                    })?;
+                if ally_id == coally_id {
+                    return Err(GameError::InvalidState(
+                        "You cannot enter an alliance with yourself.".to_owned(),
+                    ));
+                }
+                if self
+                    .alliances
+                    .iter()
+                    .any(|a| a.ally.id == ally_id && a.coally.id == coally_id)
+                {
+                    return Err(GameError::InvalidState(
+                        "You have already sent an alliance request to that person.".to_owned(),
+                    ));
+                }
+                self.alliances.push(LegacyAlliance {
+                    ally: StringId::new(ally_id),
+                    coally: StringId::new(coally_id),
+                });
+                let status = self.alliance_status(ally_id, coally_id);
+                let end_reason = if self.is_allied_victory() {
+                    self.phase = GamePhase::Ended;
+                    EndReason::AlliedVictory
+                } else {
+                    EndReason::None
+                };
+                Ok(AllianceEvent {
+                    ally_nation,
+                    ally_leader,
+                    coally_nation,
+                    coally_leader,
+                    status,
+                    end_reason,
+                })
+            }
+        }
+    }
+
+    pub fn unally(&mut self, ally_id: &str, coally_id: &str) -> Result<AllianceEvent, GameError> {
+        self.updated_time = LegacyInstant::now();
+        if !self.is_feature_enabled(Feature::Alliances) {
+            return Err(GameError::InvalidState(
+                "Alliances are not enabled in this game".to_owned(),
+            ));
+        }
+        match self.phase {
+            GamePhase::Ended => Err(GameError::InvalidState(
+                "A new game must be created in order to do that".to_owned(),
+            )),
+            GamePhase::Setup => Err(GameError::InvalidState(
+                "Alliances can only be broken after the game has started".to_owned(),
+            )),
+            GamePhase::Active => {
+                let ally_nation = self.nation(ally_id).cloned().ok_or_else(|| {
+                    GameError::InvalidState(
+                        "One of the players provided is not in the game.".into(),
+                    )
+                })?;
+                let coally_nation = self.nation(coally_id).cloned().ok_or_else(|| {
+                    GameError::InvalidState(
+                        "One of the players provided is not in the game.".into(),
+                    )
+                })?;
+                let ally_leader = self
+                    .player(&ally_nation.leader_identifier.id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        GameError::InvalidState(
+                            "One of the players provided is not in the game.".into(),
+                        )
+                    })?;
+                let coally_leader = self
+                    .player(&coally_nation.leader_identifier.id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        GameError::InvalidState(
+                            "One of the players provided is not in the game.".into(),
+                        )
+                    })?;
+                if ally_id == coally_id {
+                    return Err(GameError::InvalidState(
+                        "You cannot break an alliance with yourself.".to_owned(),
+                    ));
+                }
+                self.alliances.retain(|a| {
+                    !((a.ally.id == ally_id && a.coally.id == coally_id)
+                        || (a.ally.id == coally_id && a.coally.id == ally_id))
+                });
+                let status = self.alliance_status(ally_id, coally_id);
+                Ok(AllianceEvent {
+                    ally_nation,
+                    ally_leader,
+                    coally_nation,
+                    coally_leader,
+                    status,
+                    end_reason: EndReason::None,
+                })
+            }
+        }
+    }
+
+    fn is_allied_victory(&self) -> bool {
+        if !self.is_feature_enabled(Feature::Alliances) {
+            return false;
+        }
+        for i in 0..self.nations.len() {
+            for j in (i + 1)..self.nations.len() {
+                let a = &self.nations[i].identifier.id;
+                let b = &self.nations[j].identifier.id;
+                if self.alliance_status(a, b) != AllianceStatus::Complete {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn is_stalemate(&self, adjacency: &AdjacencyTable) -> bool {
+        if self.nations.is_empty() {
+            return true;
+        }
+        let mut owner_by_territory: HashMap<&str, &str> = HashMap::with_capacity(self.claims.len());
+        let mut territories_by_nation: HashMap<&str, Vec<&str>> =
+            HashMap::with_capacity(self.nations.len());
+        for c in &self.claims {
+            let tid = c.territory.identity.raw_value.as_str();
+            let owner = c.identifier.id.as_str();
+            owner_by_territory.insert(tid, owner);
+            territories_by_nation.entry(owner).or_default().push(tid);
+        }
+        let alliances_enabled =
+            self.is_feature_enabled(Feature::Alliances) && !self.alliances.is_empty();
+        let active_nations: HashSet<&str> = self
+            .nations
+            .iter()
+            .map(|n| n.identifier.id.as_str())
+            .collect();
+
+        for nation in &self.nations {
+            let nid = nation.identifier.id.as_str();
+            let Some(owned) = territories_by_nation.get(nid) else {
+                continue;
+            };
+            let threshold = self.constants.claim_increase_threshold.max(1) as usize;
+            let allowed = self.constants.initial_claim_amount + (owned.len() / threshold) as u32;
+            if allowed == 0 {
+                continue;
+            }
+            for tid in owned {
+                if let Some(neighbors) = adjacency.neighbors(tid) {
+                    for neighbor in neighbors {
+                        match owner_by_territory.get(neighbor.as_str()) {
+                            None => return false,
+                            Some(&other) if other != nid => {
+                                if !alliances_enabled
+                                    || !active_nations.contains(other)
+                                    || self.alliance_status(nid, other) != AllianceStatus::Complete
+                                {
+                                    return false;
+                                }
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}

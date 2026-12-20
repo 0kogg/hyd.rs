@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/risk-map",
+    "crates/risk-core",
+    "crates/risk-render",
+    "crates/risk-storage",
+    "crates/risk-service",
+    "crates/risk-bot",
+    "tools/soak",
+]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+cosmic-text = "0.12"
+image = { version = "0.25", default-features = false, features = ["png"] }
+lru = "0.12"
+png = "0.17"
+rand = "0.8"
+risk-core = { path = "crates/risk-core" }
+risk-map = { path = "crates/risk-map" }
+risk-render = { path = "crates/risk-render" }
+risk-service = { path = "crates/risk-service" }
+risk-storage = { path = "crates/risk-storage" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "fs"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

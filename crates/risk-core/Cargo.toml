@@ -1,0 +1,13 @@
+[package]
+name = "risk-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+rand = "0.8"
+risk-map = { path = "../risk-map" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,17 @@
+[package]
+name = "risk-service"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+lru.workspace = true
+rand.workspace = true
+risk-core.workspace = true
+risk-map.workspace = true
+risk-render.workspace = true
+risk-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

@@ -1,0 +1,10 @@
+services:
+  heydan-rs:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      RISKRIEG_HOME: /var/lib/heydan-rs
+    volumes:
+      - ./data/res:/var/lib/heydan-rs/res

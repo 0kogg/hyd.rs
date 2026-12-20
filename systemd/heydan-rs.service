@@ -1,0 +1,23 @@
+[Unit]
+Description=heydan.rs - Riskrieg Discord Bot (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=riskrieg
+Group=riskrieg
+WorkingDirectory=/var/lib/heydan-rs
+Environment=RISKRIEG_HOME=/var/lib/heydan-rs
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/risk-bot
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/heydan-rs/res/saves /var/lib/heydan-rs/res/backups /var/lib/heydan-rs/res/config /var/lib/heydan-rs/res/maps
+
+[Install]
+WantedBy=multi-user.target

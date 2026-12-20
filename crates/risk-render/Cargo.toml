@@ -1,0 +1,18 @@
+[package]
+name = "risk-render"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+cosmic-text.workspace = true
+image.workspace = true
+lru.workspace = true
+png.workspace = true
+risk-core.workspace = true
+risk-map.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

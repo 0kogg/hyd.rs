@@ -1,0 +1,10 @@
+/target/
+/spike-out/
+.env
+.env.*
+!.env.example
+/res/auth/auth.json
+/res/saves/
+/res/backups/
+/res/config/
+/data/

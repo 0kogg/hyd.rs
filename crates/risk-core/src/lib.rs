@@ -1,0 +1,421 @@
+pub mod game;
+pub mod legacy;
+pub mod palettes;
+
+pub use game::{
+    AllianceEvent, AllianceStatus, AttackResolver, ClaimEvent, ClaimOverride, Dice, EndReason,
+    Game, GameError, StandardAttack, TurnOrder, UpdateEvent,
+};
+pub use legacy::{
+    Feature, GameConstants, GameMode, GamePhase, LegacyAlliance, LegacyClaim,
+    LegacyClaimedTerritory, LegacyColor, LegacyFeatureFlag, LegacyInstant, LegacyNation,
+    LegacyPalette, LegacyPlayer, LegacySave, LegacyTerritoryIdentity, StringId, TerritoryType,
+    MODE_TYPE_BRAWL, MODE_TYPE_CONQUEST, MODE_TYPE_REGICIDE,
+};
+pub use palettes::{
+    decode_rkp_bytes, default_border_color, default_connection_color, default_land_color,
+    default_territory_color, default_text_color, default_water_color, desatur8, gothic6,
+    original16, palette_preset, pollen8, standard16,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+    use risk_map::{decode_rkm, AdjacencyTable};
+    use std::path::PathBuf;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+    }
+
+    fn load_europe_adj() -> AdjacencyTable {
+        let bytes = std::fs::read(repo_root().join("res/maps/europe.rkm")).expect("europe.rkm");
+        let map = decode_rkm(&bytes).expect("decode europe.rkm");
+        AdjacencyTable::from_map(&map)
+    }
+
+    fn two_player_palette() -> LegacyPalette {
+        let c = |order: i32, name: &str, r: u8, g: u8, b: u8| LegacyColor {
+            order,
+            name: name.to_owned(),
+            r,
+            g,
+            b,
+        };
+        LegacyPalette {
+            name: "Test".to_owned(),
+            text_color: c(i32::MIN, "Text", 116, 79, 40),
+            border_color: c(i32::MIN, "Border", 116, 79, 40),
+            territory_color: c(i32::MIN, "Territory", 224, 219, 227),
+            land_color: c(i32::MIN, "Land", 200, 183, 173),
+            water_color: c(i32::MIN, "Water", 192, 163, 146),
+            connection_color: c(i32::MIN, "Connection", 148, 125, 111),
+            sorted_color_set: vec![
+                c(0, "Salmon", 255, 140, 150),
+                c(1, "Lavender", 155, 120, 190),
+            ],
+        }
+    }
+
+    struct AlwaysWin;
+    impl AttackResolver for AlwaysWin {
+        fn success(
+            &self,
+            _a: &str,
+            _d: &str,
+            _t: &str,
+            _adj: &AdjacencyTable,
+            _c: &[LegacyClaim],
+            _k: GameConstants,
+            _rng: &mut impl rand::Rng,
+        ) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn round_trips_conquest_fixture_and_preserves_state() {
+        let path = repo_root().join("src/test/resources/fixtures/conquest.json");
+        let raw = std::fs::read_to_string(&path).expect("read conquest.json");
+        let save: LegacySave = serde_json::from_str(&raw).expect("deserialize conquest.json");
+
+        let game = Game::from_legacy_save(save.clone()).expect("build game");
+        assert_eq!(game.identifier.id, "100");
+        assert_eq!(game.mode, GameMode::Conquest);
+        assert_eq!(game.phase, GamePhase::Active);
+        assert_eq!(game.map_codename, "europe");
+        assert_eq!(game.players.len(), 2);
+        assert_eq!(game.nations.len(), 2);
+        assert_eq!(game.claims.len(), 4);
+
+        let reencoded = serde_json::to_string(&game.to_legacy_save()).expect("serialize");
+        let reparsed: LegacySave = serde_json::from_str(&reencoded).expect("reparse");
+        assert_eq!(save, reparsed);
+    }
+
+    #[test]
+    fn alliance_status_is_read_only() {
+        let palette = two_player_palette();
+        let constants = GameConstants {
+            maximum_players: 2,
+            ..Default::default()
+        };
+        let mut game = Game::new(
+            "g1",
+            GameMode::Conquest,
+            constants,
+            palette.clone(),
+            vec![LegacyFeatureFlag {
+                feature: Feature::Alliances,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let adj = load_europe_adj();
+        game.select_map("europe").unwrap();
+        game.add_player("1", "A").unwrap();
+        game.add_player("2", "B").unwrap();
+        let n1 = game
+            .create_nation(&palette.sorted_color_set[0], "1")
+            .unwrap();
+        let n2 = game
+            .create_nation(&palette.sorted_color_set[1], "2")
+            .unwrap();
+        let mut rng = StdRng::seed_from_u64(42);
+        game.claim(
+            &n1.identifier.id,
+            &["10A".into()],
+            ClaimOverride::None,
+            &adj,
+            &AlwaysWin,
+            &mut rng,
+        )
+        .unwrap();
+        game.claim(
+            &n2.identifier.id,
+            &["10B".into()],
+            ClaimOverride::None,
+            &adj,
+            &AlwaysWin,
+            &mut rng,
+        )
+        .unwrap();
+        game.start(TurnOrder::Standard, false, false, &mut rng)
+            .unwrap();
+
+        let before = game.updated_time;
+        assert_eq!(
+            game.alliance_status(&n1.identifier.id, &n2.identifier.id),
+            AllianceStatus::None
+        );
+        assert_eq!(game.updated_time, before);
+    }
+
+    #[test]
+    fn regicide_defeats_on_capital_loss_while_conquest_relocates() {
+        let bytes = std::fs::read(repo_root().join("res/maps/checkerboard.rkm")).unwrap();
+        let map = decode_rkm(&bytes).unwrap();
+        let adj = AdjacencyTable::from_map(&map);
+        let t1 = map.vertices[0].id.clone();
+        let t2 = adj.neighbors(&t1).unwrap().iter().next().unwrap().clone();
+        let t3 = adj
+            .neighbors(&t2)
+            .unwrap()
+            .iter()
+            .find(|x| *x != &t1)
+            .unwrap()
+            .clone();
+
+        for mode in [GameMode::Conquest, GameMode::Regicide] {
+            let palette = two_player_palette();
+            let constants = GameConstants {
+                maximum_players: 2,
+                ..Default::default()
+            };
+            let mut game = Game::new("g", mode, constants, palette.clone(), vec![]).unwrap();
+            let mut rng = StdRng::seed_from_u64(7);
+            game.select_map("checkerboard").unwrap();
+            game.add_player("1", "A").unwrap();
+            game.add_player("2", "B").unwrap();
+            let n1 = game
+                .create_nation(&palette.sorted_color_set[0], "1")
+                .unwrap();
+            let n2 = game
+                .create_nation(&palette.sorted_color_set[1], "2")
+                .unwrap();
+            game.claim(
+                &n1.identifier.id,
+                std::slice::from_ref(&t1),
+                ClaimOverride::None,
+                &adj,
+                &AlwaysWin,
+                &mut rng,
+            )
+            .unwrap();
+            game.claim(
+                &n2.identifier.id,
+                std::slice::from_ref(&t2),
+                ClaimOverride::None,
+                &adj,
+                &AlwaysWin,
+                &mut rng,
+            )
+            .unwrap();
+            game.start(TurnOrder::Standard, false, false, &mut rng)
+                .unwrap();
+
+            // Give defender a second plain territory t3.
+            game.claims.push(LegacyClaim {
+                identifier: n2.identifier.clone(),
+                territory: LegacyClaimedTerritory {
+                    identity: LegacyTerritoryIdentity {
+                        raw_value: t3.clone(),
+                    },
+                    territory_type: TerritoryType::Plain,
+                },
+            });
+
+            // Attacker captures defender's capital t2.
+            game.claim(
+                &n1.identifier.id,
+                std::slice::from_ref(&t2),
+                ClaimOverride::None,
+                &adj,
+                &AlwaysWin,
+                &mut rng,
+            )
+            .unwrap();
+            let ev = game.update(true, &adj).unwrap();
+            if mode == GameMode::Regicide {
+                assert_eq!(ev.end_reason, EndReason::Defeat);
+                assert_eq!(game.phase, GamePhase::Ended);
+            } else {
+                assert_eq!(ev.end_reason, EndReason::None);
+                assert_eq!(game.phase, GamePhase::Active);
+                let relocated = game.claim_by_territory(&t3).unwrap();
+                assert_eq!(relocated.territory.territory_type, TerritoryType::Capital);
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_palette_presets_and_rkp_decoder() {
+        assert_eq!(standard16().sorted_color_set.len(), 16);
+        assert_eq!(original16().sorted_color_set.len(), 16);
+        assert_eq!(desatur8().sorted_color_set.len(), 8);
+        assert_eq!(pollen8().sorted_color_set.len(), 8);
+        assert_eq!(gothic6().sorted_color_set.len(), 6);
+        assert_eq!(palette_preset(Some("original")).name, "Original-16");
+        assert_eq!(palette_preset(Some("desatur")).name, "Desatur-8");
+        assert_eq!(palette_preset(Some("pollen")).name, "Pollen-8");
+        assert_eq!(palette_preset(Some("gothic")).name, "Gothic-6");
+        assert_eq!(original16().sorted_color_set[13].name, "Tenné");
+
+        // Legacy players.json format
+        let raw = std::fs::read(repo_root().join("res/colors/players.json")).unwrap();
+        let decoded = decode_rkp_bytes(&raw).expect("decode legacy rkp");
+        assert_eq!(decoded.sorted_color_set.len(), 16);
+        assert_eq!(decoded.sorted_color_set[0].name, "Salmon");
+
+        // Modern RkpPalette JSON format
+        let modern = serde_json::to_vec(&gothic6()).unwrap();
+        let reparsed = decode_rkp_bytes(&modern).expect("decode modern rkp");
+        assert_eq!(reparsed, gothic6());
+    }
+
+    #[test]
+    fn brawl_caps_claims_at_one_until_map_is_full() {
+        let bytes = std::fs::read(repo_root().join("res/maps/checkerboard.rkm")).unwrap();
+        let map = decode_rkm(&bytes).unwrap();
+        let adj = AdjacencyTable::from_map(&map);
+        let palette = two_player_palette();
+        let constants = GameConstants {
+            maximum_players: 2,
+            initial_claim_amount: 3,
+            ..Default::default()
+        };
+        let mut game = Game::new("b", GameMode::Brawl, constants, palette.clone(), vec![]).unwrap();
+        let mut rng = StdRng::seed_from_u64(1);
+        game.select_map("checkerboard").unwrap();
+        game.add_player("1", "A").unwrap();
+        game.add_player("2", "B").unwrap();
+        let n1 = game
+            .create_nation(&palette.sorted_color_set[0], "1")
+            .unwrap();
+        let n2 = game
+            .create_nation(&palette.sorted_color_set[1], "2")
+            .unwrap();
+        let t1 = map.vertices[0].id.clone();
+        let t2 = map.vertices[1].id.clone();
+        game.claim(
+            &n1.identifier.id,
+            &[t1],
+            ClaimOverride::None,
+            &adj,
+            &AlwaysWin,
+            &mut rng,
+        )
+        .unwrap();
+        game.claim(
+            &n2.identifier.id,
+            &[t2],
+            ClaimOverride::None,
+            &adj,
+            &AlwaysWin,
+            &mut rng,
+        )
+        .unwrap();
+        game.start(TurnOrder::Standard, false, false, &mut rng)
+            .unwrap();
+
+        assert_eq!(game.allowed_claim_amount(&n1.identifier.id, &adj), 1);
+    }
+
+    #[test]
+    fn allied_victory_triggers_when_all_nations_mutually_ally() {
+        let adj = load_europe_adj();
+        let palette = two_player_palette();
+        let constants = GameConstants {
+            maximum_players: 2,
+            ..Default::default()
+        };
+        let mut game = Game::new(
+            "a",
+            GameMode::Conquest,
+            constants,
+            palette.clone(),
+            vec![LegacyFeatureFlag {
+                feature: Feature::Alliances,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let mut rng = StdRng::seed_from_u64(2);
+        game.select_map("europe").unwrap();
+        game.add_player("1", "A").unwrap();
+        game.add_player("2", "B").unwrap();
+        let n1 = game
+            .create_nation(&palette.sorted_color_set[0], "1")
+            .unwrap();
+        let n2 = game
+            .create_nation(&palette.sorted_color_set[1], "2")
+            .unwrap();
+        game.claim(
+            &n1.identifier.id,
+            &["10A".into()],
+            ClaimOverride::None,
+            &adj,
+            &AlwaysWin,
+            &mut rng,
+        )
+        .unwrap();
+        game.claim(
+            &n2.identifier.id,
+            &["10B".into()],
+            ClaimOverride::None,
+            &adj,
+            &AlwaysWin,
+            &mut rng,
+        )
+        .unwrap();
+        game.start(TurnOrder::Standard, false, false, &mut rng)
+            .unwrap();
+
+        let e1 = game.ally(&n1.identifier.id, &n2.identifier.id).unwrap();
+        assert_eq!(e1.status, AllianceStatus::Outgoing);
+        assert_eq!(e1.end_reason, EndReason::None);
+
+        let e2 = game.ally(&n2.identifier.id, &n1.identifier.id).unwrap();
+        assert_eq!(e2.status, AllianceStatus::Complete);
+        assert_eq!(e2.end_reason, EndReason::AlliedVictory);
+        assert_eq!(game.phase, GamePhase::Ended);
+    }
+
+    #[test]
+    fn setup_expiry_messages_fire_after_two_hours() {
+        let mut game = Game::new(
+            "exp",
+            GameMode::Conquest,
+            GameConstants {
+                maximum_players: 6,
+                ..Default::default()
+            },
+            gothic6(),
+            vec![],
+        )
+        .unwrap();
+        game.creation_time = LegacyInstant {
+            seconds: 1_000,
+            nanos: 0,
+        };
+        game.updated_time = LegacyInstant {
+            seconds: 1_000,
+            nanos: 0,
+        };
+
+        assert_eq!(game.setup_expiry_message(1_000 + 7_199), None);
+        assert_eq!(
+            game.setup_expiry_message(1_000 + 7_200),
+            Some("Round ended because no one joined it in 2 hours.")
+        );
+
+        game.add_player("1", "Alice").unwrap();
+        game.updated_time = LegacyInstant {
+            seconds: 2_000,
+            nanos: 0,
+        };
+        assert_eq!(game.setup_expiry_message(2_000 + 7_199), None);
+        assert_eq!(
+            game.setup_expiry_message(2_000 + 7_200),
+            Some("Round ended because it was not started after 2 hours.")
+        );
+
+        game.phase = GamePhase::Active;
+        assert_eq!(game.setup_expiry_message(999_999), None);
+    }
+}
