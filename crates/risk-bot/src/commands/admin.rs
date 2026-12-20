@@ -13,8 +13,8 @@ use risk_storage::{
 
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
-    annotate_turn_spec_handles, delete_ephemeral_ack, download_trusted_attachment,
-    format_player_bold, turn_spec_to_embed,
+    annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
+    send_public_followup, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -172,13 +172,14 @@ pub async fn kick(
         bundle.as_ref().map(|b| &b.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
-    ctx.channel_id()
-        .send_message(
-            ctx.http(),
-            serenity::CreateMessage::new().embed(turn_spec_to_embed(&spec)),
-        )
-        .await?;
-    delete_ephemeral_ack(ctx).await;
+    send_public_followup(
+        ctx,
+        Some("Kick successfully processed."),
+        None,
+        turn_spec_to_embed(&spec),
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -195,23 +196,17 @@ pub async fn end(ctx: Context<'_>) -> Result<(), BotError> {
     let _guard = lock.lock().await;
     if ctx.data().service.delete_game(&gid, &cid)? {
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
-        ctx.send(
-            poise::CreateReply::default()
-                .embed(make_success_embed("end", "You have ended the game."))
-                .ephemeral(true),
+        send_public_followup(
+            ctx,
+            Some("You have ended the game."),
+            None,
+            serenity::CreateEmbed::new()
+                .color(DEFAULT_BORDER_RGB)
+                .title("Game Ended")
+                .description("The game has been ended."),
+            None,
         )
         .await?;
-        ctx.channel_id()
-            .send_message(
-                ctx.http(),
-                serenity::CreateMessage::new().embed(
-                    serenity::CreateEmbed::new()
-                        .color(DEFAULT_BORDER_RGB)
-                        .title("Game Ended")
-                        .description("The game has been ended."),
-                ),
-            )
-            .await?;
     } else {
         ctx.send(
             poise::CreateReply::default()

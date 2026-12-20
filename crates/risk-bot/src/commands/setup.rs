@@ -7,10 +7,10 @@ use risk_service::{
 };
 
 use crate::commands::general::ModeChoice;
-use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
+use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
 use crate::util::{
-    annotate_turn_spec_handles, delete_ephemeral_ack, download_trusted_attachment,
-    format_player_bold_direct, parse_rkp_or_preset, should_mention_on_turn, turn_spec_to_embed,
+    annotate_turn_spec_handles, download_trusted_attachment, format_player_bold_direct,
+    parse_rkp_or_preset, send_public_followup, should_mention_on_turn, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -180,13 +180,6 @@ pub async fn create(
     })
     .await??;
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed("create", "A new game was created."))
-            .ephemeral(true),
-    )
-    .await?;
-
     let feature_desc = if game.feature_flags.is_empty() {
         "None".to_owned()
     } else {
@@ -212,14 +205,17 @@ pub async fn create(
             "Use /join <color> to join and /map <title> to pick a map.",
         ));
 
-    ctx.channel_id()
-        .send_message(
-            ctx.http(),
-            serenity::CreateMessage::new().embed(embed).add_file(
-                serenity::CreateAttachment::bytes(png, "palette-display.png"),
-            ),
-        )
-        .await?;
+    send_public_followup(
+        ctx,
+        Some("A new game was created."),
+        None,
+        embed,
+        Some(serenity::CreateAttachment::bytes(
+            png,
+            "palette-display.png",
+        )),
+    )
+    .await?;
     Ok(())
 }
 
@@ -282,16 +278,6 @@ pub async fn join(
     }
     ctx.data().service.save_game(&gid, &game)?;
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed(
-                "join",
-                "You have been added to the game.",
-            ))
-            .ephemeral(true),
-    )
-    .await?;
-
     let embed = serenity::CreateEmbed::new()
         .color(chosen.argb() & 0x00FF_FFFF)
         .title("Join")
@@ -301,9 +287,14 @@ pub async fn join(
             chosen.name
         ))
         .footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
-    ctx.channel_id()
-        .send_message(ctx.http(), serenity::CreateMessage::new().embed(embed))
-        .await?;
+    send_public_followup(
+        ctx,
+        Some("You have been added to the game."),
+        None,
+        embed,
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -375,13 +366,6 @@ pub async fn map_select(
     ctx.data().service.save_game(&gid, &game)?;
     let png = ctx.data().service.render_game(game).await?;
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed("map", "You have selected a map."))
-            .ephemeral(true),
-    )
-    .await?;
-
     let filename = format!("{codename}.png");
     let embed = serenity::CreateEmbed::new()
         .color(DEFAULT_BORDER_RGB)
@@ -395,14 +379,14 @@ pub async fn map_select(
         .footer(serenity::CreateEmbedFooter::new(
             "If you have not selected a territory, you may select one.",
         ));
-    ctx.channel_id()
-        .send_message(
-            ctx.http(),
-            serenity::CreateMessage::new()
-                .embed(embed)
-                .add_file(serenity::CreateAttachment::bytes((*png).clone(), filename)),
-        )
-        .await?;
+    send_public_followup(
+        ctx,
+        Some("You have selected a map."),
+        None,
+        embed,
+        Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
+    )
+    .await?;
     Ok(())
 }
 
@@ -474,20 +458,25 @@ pub async fn start(
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
-    let mut msg = serenity::CreateMessage::new()
-        .embed(turn_spec_to_embed(&spec))
-        .add_file(serenity::CreateAttachment::bytes(
-            (*png).clone(),
-            spec.image_filename.unwrap_or_else(|| "map.png".to_owned()),
-        ));
-    if let Some(active_id) = spec.active_player_id {
+    let mut mention = None;
+    if let Some(ref active_id) = spec.active_player_id {
         if let Ok(gid_num) = gid.parse::<u64>() {
             if should_mention_on_turn(ctx.data(), gid_num) {
-                msg = msg.content(format!("<@{active_id}> it is your turn."));
+                mention = Some(format!("<@{active_id}> it is your turn."));
             }
         }
     }
-    ctx.channel_id().send_message(ctx.http(), msg).await?;
-    delete_ephemeral_ack(ctx).await;
+    let filename = spec
+        .image_filename
+        .clone()
+        .unwrap_or_else(|| "map.png".to_owned());
+    send_public_followup(
+        ctx,
+        Some("Start successfully processed."),
+        mention,
+        turn_spec_to_embed(&spec),
+        Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
+    )
+    .await?;
     Ok(())
 }

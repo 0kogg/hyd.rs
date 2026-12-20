@@ -2,8 +2,8 @@ use poise::serenity_prelude as serenity;
 use risk_core::{AllianceStatus, EndReason, Feature};
 use risk_service::{sanitize_error_message, DEFAULT_BORDER_RGB};
 
-use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
-use crate::util::{format_player_bold, format_player_name};
+use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
+use crate::util::{format_player_bold, format_player_name, send_public_followup};
 
 /// Form or request an alliance with another player.
 #[poise::command(slash_command, guild_only, aliases("accept"))]
@@ -59,16 +59,6 @@ pub async fn ally(
         }
     };
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed(
-                "ally",
-                "Command successfully processed.",
-            ))
-            .ephemeral(true),
-    )
-    .await?;
-
     if ev.end_reason == EndReason::AlliedVictory {
         let a_lbl = format_player_bold(
             &game,
@@ -93,14 +83,14 @@ pub async fn ally(
             ))
             .image("attachment://map.png")
             .footer(serenity::CreateEmbedFooter::new("Thank you for playing!"));
-        ctx.channel_id()
-            .send_message(
-                ctx.http(),
-                serenity::CreateMessage::new()
-                    .embed(embed)
-                    .add_file(serenity::CreateAttachment::bytes((*png).clone(), "map.png")),
-            )
-            .await?;
+        send_public_followup(
+            ctx,
+            Some("Command successfully processed."),
+            None,
+            embed,
+            Some(serenity::CreateAttachment::bytes((*png).clone(), "map.png")),
+        )
+        .await?;
     } else {
         ctx.data().service.save_game(&gid, &game)?;
         let a_lbl = format_player_bold(
@@ -135,9 +125,14 @@ pub async fn ally(
             .title(title)
             .description(desc)
             .footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
-        ctx.channel_id()
-            .send_message(ctx.http(), serenity::CreateMessage::new().embed(embed))
-            .await?;
+        send_public_followup(
+            ctx,
+            Some("Command successfully processed."),
+            None,
+            embed,
+            None,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -205,15 +200,6 @@ pub async fn unally(
         AllianceStatus::Outgoing => "Alliance Request Cancelled",
         AllianceStatus::None => "Alliance Updated",
     };
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed(
-                "unally",
-                "Command successfully processed.",
-            ))
-            .ephemeral(true),
-    )
-    .await?;
     let a_lbl = format_player_bold(
         &game,
         ctx.cache(),
@@ -236,18 +222,18 @@ pub async fn unally(
         }
         AllianceStatus::None => format!("{a_lbl} and {b_lbl}"),
     };
-    ctx.channel_id()
-        .send_message(
-            ctx.http(),
-            serenity::CreateMessage::new().embed(
-                serenity::CreateEmbed::new()
-                    .color(DEFAULT_BORDER_RGB)
-                    .title(title)
-                    .description(desc)
-                    .footer(serenity::CreateEmbedFooter::new(&ctx.data().version)),
-            ),
-        )
-        .await?;
+    send_public_followup(
+        ctx,
+        Some("Command successfully processed."),
+        None,
+        serenity::CreateEmbed::new()
+            .color(DEFAULT_BORDER_RGB)
+            .title(title)
+            .description(desc)
+            .footer(serenity::CreateEmbedFooter::new(&ctx.data().version)),
+        None,
+    )
+    .await?;
     Ok(())
 }
 

@@ -224,3 +224,67 @@ pub async fn delete_ephemeral_ack(ctx: crate::state::Context<'_>) {
         let _ = app_ctx.interaction.delete_response(ctx.http()).await;
     }
 }
+
+/// Sends a public interaction followup linked to the deferred ephemeral command response,
+/// then deletes the ephemeral `@original` ack so no lingering confirmation box remains.
+///
+/// Because Discord treats the first webhook POST after a defer as the initial response edit
+/// (inheriting the ephemeral flag), callers that have not yet sent an ephemeral ack pass
+/// `ack_text: Some(...)` so `@original` is resolved first. Deleting `@original` afterward
+/// makes Discord render `Original message was deleted` right above the public embed,
+/// matching the Java bot's `hook.setEphemeral(false).sendMessage(...)` behavior.
+/// Falls back to a standalone channel message if the followup fails or for prefix commands.
+pub async fn send_public_followup(
+    ctx: crate::state::Context<'_>,
+    ack_text: Option<&str>,
+    content: Option<String>,
+    embed: serenity::CreateEmbed,
+    file: Option<serenity::CreateAttachment>,
+) -> Result<(), crate::state::BotError> {
+    if let poise::Context::Application(app_ctx) = ctx {
+        if let Some(ack) = ack_text {
+            let _ = app_ctx
+                .interaction
+                .edit_response(
+                    ctx.http(),
+                    serenity::EditInteractionResponse::new().content(ack),
+                )
+                .await;
+        }
+        let mut followup = serenity::CreateInteractionResponseFollowup::new()
+            .ephemeral(false)
+            .embed(embed.clone());
+        if let Some(ref text) = content {
+            followup = followup.content(text);
+        }
+        if let Some(ref att) = file {
+            followup = followup.add_file(att.clone());
+        }
+        match app_ctx
+            .interaction
+            .create_followup(ctx.http(), followup)
+            .await
+        {
+            Ok(_) => {
+                let _ = app_ctx.interaction.delete_response(ctx.http()).await;
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Public interaction followup failed; falling back to channel message: {err}"
+                );
+            }
+        }
+    }
+
+    let mut msg = serenity::CreateMessage::new().embed(embed);
+    if let Some(text) = content {
+        msg = msg.content(text);
+    }
+    if let Some(att) = file {
+        msg = msg.add_file(att);
+    }
+    ctx.channel_id().send_message(ctx.http(), msg).await?;
+    delete_ephemeral_ack(ctx).await;
+    Ok(())
+}

@@ -12,8 +12,8 @@ use risk_service::{
 use crate::commands::setup::PaletteChoice;
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
-    annotate_turn_spec_handles, delete_ephemeral_ack, download_trusted_attachment,
-    format_player_bold, format_player_name, parse_rkp_or_preset, should_mention_on_turn,
+    annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
+    format_player_name, parse_rkp_or_preset, send_public_followup, should_mention_on_turn,
     turn_spec_to_embed,
 };
 
@@ -160,23 +160,28 @@ pub async fn claim(
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
-    let mut msg = serenity::CreateMessage::new()
-        .embed(turn_spec_to_embed(&spec))
-        .add_file(serenity::CreateAttachment::bytes(
-            (*png).clone(),
-            spec.image_filename.unwrap_or_else(|| "map.png".to_owned()),
-        ));
+    let mut mention = None;
     if !ended {
-        if let Some(active_id) = spec.active_player_id {
+        if let Some(ref active_id) = spec.active_player_id {
             if let Ok(gid_num) = gid.parse::<u64>() {
                 if should_mention_on_turn(ctx.data(), gid_num) {
-                    msg = msg.content(format!("<@{active_id}> it is your turn."));
+                    mention = Some(format!("<@{active_id}> it is your turn."));
                 }
             }
         }
     }
-    ctx.channel_id().send_message(ctx.http(), msg).await?;
-    delete_ephemeral_ack(ctx).await;
+    let filename = spec
+        .image_filename
+        .clone()
+        .unwrap_or_else(|| "map.png".to_owned());
+    send_public_followup(
+        ctx,
+        Some("Claim successfully processed."),
+        mention,
+        turn_spec_to_embed(&spec),
+        Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
+    )
+    .await?;
     Ok(())
 }
 
@@ -246,23 +251,31 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
-    let mut msg = serenity::CreateMessage::new().embed(turn_spec_to_embed(&spec));
+    let mut mention = None;
+    let mut attachment = None;
     if !ended {
         let png = ctx.data().service.render_game(game).await?;
-        msg = msg.add_file(serenity::CreateAttachment::bytes(
-            (*png).clone(),
-            spec.image_filename.unwrap_or_else(|| "map.png".to_owned()),
-        ));
-        if let Some(active_id) = spec.active_player_id {
+        let filename = spec
+            .image_filename
+            .clone()
+            .unwrap_or_else(|| "map.png".to_owned());
+        attachment = Some(serenity::CreateAttachment::bytes((*png).clone(), filename));
+        if let Some(ref active_id) = spec.active_player_id {
             if let Ok(gid_num) = gid.parse::<u64>() {
                 if should_mention_on_turn(ctx.data(), gid_num) {
-                    msg = msg.content(format!("<@{active_id}> it is your turn."));
+                    mention = Some(format!("<@{active_id}> it is your turn."));
                 }
             }
         }
     }
-    ctx.channel_id().send_message(ctx.http(), msg).await?;
-    delete_ephemeral_ack(ctx).await;
+    send_public_followup(
+        ctx,
+        Some("Skip successfully processed."),
+        mention,
+        turn_spec_to_embed(&spec),
+        attachment,
+    )
+    .await?;
     Ok(())
 }
 
@@ -326,24 +339,18 @@ pub async fn turn(ctx: Context<'_>) -> Result<(), BotError> {
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed("turn", "The current turn is below."))
-            .ephemeral(true),
+    let filename = spec
+        .image_filename
+        .clone()
+        .unwrap_or_else(|| "map.png".to_owned());
+    send_public_followup(
+        ctx,
+        Some("The current turn is below."),
+        None,
+        turn_spec_to_embed(&spec),
+        Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
     )
     .await?;
-
-    ctx.channel_id()
-        .send_message(
-            ctx.http(),
-            serenity::CreateMessage::new()
-                .embed(turn_spec_to_embed(&spec))
-                .add_file(serenity::CreateAttachment::bytes(
-                    (*png).clone(),
-                    spec.image_filename.unwrap_or_else(|| "map.png".to_owned()),
-                )),
-        )
-        .await?;
     Ok(())
 }
 
@@ -447,32 +454,24 @@ pub async fn palette(
     })
     .await??;
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(make_success_embed("palette", "Received command request."))
-            .ephemeral(true),
+    send_public_followup(
+        ctx,
+        Some("Received command request."),
+        None,
+        make_success_embed(
+            "palette",
+            &format!(
+                "The palette was successfully updated to **{}**.",
+                next_pal.name
+            ),
+        )
+        .image("attachment://palette-display.png"),
+        Some(serenity::CreateAttachment::bytes(
+            png,
+            "palette-display.png",
+        )),
     )
     .await?;
-    ctx.channel_id()
-        .send_message(
-            ctx.http(),
-            serenity::CreateMessage::new()
-                .embed(
-                    make_success_embed(
-                        "palette",
-                        &format!(
-                            "The palette was successfully updated to **{}**.",
-                            next_pal.name
-                        ),
-                    )
-                    .image("attachment://palette-display.png"),
-                )
-                .add_file(serenity::CreateAttachment::bytes(
-                    png,
-                    "palette-display.png",
-                )),
-        )
-        .await?;
     Ok(())
 }
 
@@ -877,15 +876,22 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
         bundle.as_ref().map(|b| &b.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
-    let mut msg = serenity::CreateMessage::new().embed(turn_spec_to_embed(&spec));
+    let mut attachment = None;
     if !ended && !game.map_codename.is_empty() {
         let png = ctx.data().service.render_game(game).await?;
-        msg = msg.add_file(serenity::CreateAttachment::bytes(
-            (*png).clone(),
-            spec.image_filename.unwrap_or_else(|| "map.png".to_owned()),
-        ));
+        let filename = spec
+            .image_filename
+            .clone()
+            .unwrap_or_else(|| "map.png".to_owned());
+        attachment = Some(serenity::CreateAttachment::bytes((*png).clone(), filename));
     }
-    ctx.channel_id().send_message(ctx.http(), msg).await?;
-    delete_ephemeral_ack(ctx).await;
+    send_public_followup(
+        ctx,
+        Some("Leave successfully processed."),
+        None,
+        turn_spec_to_embed(&spec),
+        attachment,
+    )
+    .await?;
     Ok(())
 }

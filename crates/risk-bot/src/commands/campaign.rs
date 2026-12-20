@@ -10,7 +10,7 @@ use risk_service::{build_turn_embed, DEFAULT_BORDER_RGB};
 
 use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
 use crate::util::{
-    annotate_turn_spec_handles, delete_ephemeral_ack, format_player_bold, turn_spec_to_embed,
+    annotate_turn_spec_handles, format_player_bold, send_public_followup, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -474,18 +474,18 @@ pub async fn build(
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
     let png = ctx.data().service.render_game(game).await?;
-    ctx.channel_id()
-        .send_message(
-            ctx.http(),
-            serenity::CreateMessage::new()
-                .embed(turn_spec_to_embed(&spec))
-                .add_file(serenity::CreateAttachment::bytes(
-                    (*png).clone(),
-                    spec.image_filename.unwrap_or_else(|| "map.png".to_owned()),
-                )),
-        )
-        .await?;
-    delete_ephemeral_ack(ctx).await;
+    let filename = spec
+        .image_filename
+        .clone()
+        .unwrap_or_else(|| "map.png".to_owned());
+    send_public_followup(
+        ctx,
+        Some("Build successfully processed."),
+        None,
+        turn_spec_to_embed(&spec),
+        Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
+    )
+    .await?;
     Ok(())
 }
 
@@ -616,17 +616,17 @@ pub async fn strike(
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
     let png = ctx.data().service.render_game(game).await?;
-    ctx.channel_id()
-        .send_message(
-            ctx.http(),
-            serenity::CreateMessage::new()
-                .embed(turn_spec_to_embed(&spec))
-                .add_file(serenity::CreateAttachment::bytes(
-                    (*png).clone(),
-                    spec.image_filename.unwrap_or_else(|| "map.png".to_owned()),
-                )),
-        )
-        .await?;
-    delete_ephemeral_ack(ctx).await;
+    let filename = spec
+        .image_filename
+        .clone()
+        .unwrap_or_else(|| "map.png".to_owned());
+    send_public_followup(
+        ctx,
+        Some("Strike successfully processed."),
+        None,
+        turn_spec_to_embed(&spec),
+        Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
+    )
+    .await?;
     Ok(())
 }
