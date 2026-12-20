@@ -401,6 +401,199 @@ impl MapRenderTemplate {
         }
     }
 
+    /// Paints Campaign-mode occupied territories in an Unciv / WorldBox style:
+    /// tinted interiors over the underlying biome terrain, diagonal hatch on unsupplied
+    /// tiles, capital mask blending, and thick nation-colored borders strictly along
+    /// outer frontiers (enemy, unclaimed, or sea), leaving same-nation seams clean.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_campaign_territories(
+        &self,
+        rgba: &mut [u8],
+        claims: &[(&str, usize, bool, bool)], // (territory_id, nation_idx, is_capital, is_unsupplied)
+        nation_colors: &[([u8; 4], [u8; 4])], // (fill, capital_mask_fill)
+        capital_mask: Option<&CapitalMask>,
+    ) {
+        if claims.is_empty() || nation_colors.is_empty() {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut owner_grid = vec![0u16; w * h];
+        const UNCLAIMED: u16 = u16::MAX;
+
+        // First mark every unclaimed territory so border rays can distinguish land vs sea.
+        for components in self.territories.values() {
+            for comp in components {
+                for &span in &comp.spans {
+                    let y = unpack_y(span) as usize;
+                    let x0 = unpack_x_start(span) as usize;
+                    let len = unpack_len(span) as usize;
+                    let row = y * w + x0;
+                    for cell in &mut owner_grid[row..row + len] {
+                        *cell = UNCLAIMED;
+                    }
+                }
+            }
+        }
+
+        // Now stamp claimed territories with 1-based nation index.
+        for &(tid, n_idx, _, _) in claims {
+            let Some(components) = self.territories.get(tid) else {
+                continue;
+            };
+            let code = (n_idx + 1) as u16;
+            for comp in components {
+                for &span in &comp.spans {
+                    let y = unpack_y(span) as usize;
+                    let x0 = unpack_x_start(span) as usize;
+                    let len = unpack_len(span) as usize;
+                    let row = y * w + x0;
+                    for cell in &mut owner_grid[row..row + len] {
+                        *cell = code;
+                    }
+                }
+            }
+        }
+
+        // Scale border thickness proportionally to map width (5-6px at 2360px -> ~3.7px at 1600px).
+        let border_px = ((self.width as f32 / 2360.0) * 5.5).round().clamp(3.0, 7.0) as i32;
+        let diag_px = ((border_px as f32) * 0.75).round().max(2.0) as i32;
+        let bridge_px: i32 = ((self.width as f32 / 2360.0) * 9.0)
+            .round()
+            .clamp(5.0, 11.0) as i32;
+
+        let dirs: [(i32, i32, i32); 8] = [
+            (1, 0, border_px),
+            (-1, 0, border_px),
+            (0, 1, border_px),
+            (0, -1, border_px),
+            (1, 1, diag_px),
+            (1, -1, diag_px),
+            (-1, 1, diag_px),
+            (-1, -1, diag_px),
+        ];
+
+        let border_color_for = |fill: [u8; 4]| -> [u8; 4] {
+            let lum = 0.299 * fill[0] as f32 + 0.587 * fill[1] as f32 + 0.114 * fill[2] as f32;
+            if lum > 195.0 {
+                [
+                    (fill[0] as f32 * 0.76).round() as u8,
+                    (fill[1] as f32 * 0.76).round() as u8,
+                    (fill[2] as f32 * 0.76).round() as u8,
+                    255,
+                ]
+            } else {
+                [fill[0], fill[1], fill[2], 255]
+            }
+        };
+
+        let blend = |dst: [u8; 4], src: [u8; 4], alpha: f32| -> [u8; 4] {
+            let inv = 1.0 - alpha;
+            [
+                (dst[0] as f32 * inv + src[0] as f32 * alpha).round() as u8,
+                (dst[1] as f32 * inv + src[1] as f32 * alpha).round() as u8,
+                (dst[2] as f32 * inv + src[2] as f32 * alpha).round() as u8,
+                255,
+            ]
+        };
+
+        let has_mask = capital_mask.is_some_and(|m| m.covers(self.width, self.height));
+
+        for &(tid, n_idx, is_capital, is_unsupplied) in claims {
+            let Some(components) = self.territories.get(tid) else {
+                continue;
+            };
+            let code = (n_idx + 1) as u16;
+            let (fill, mask_fill) = nation_colors[n_idx];
+            let border_col = border_color_for(fill);
+            let tint_alpha = if is_capital { 0.44 } else { 0.34 };
+
+            for comp in components {
+                for &span in &comp.spans {
+                    let y = unpack_y(span) as usize;
+                    let x0 = unpack_x_start(span) as usize;
+                    let len = unpack_len(span) as usize;
+                    let yi = y as i32;
+
+                    for dx in 0..len {
+                        let x = x0 + dx;
+                        let xi = x as i32;
+                        let off = (y * w + x) * 4;
+                        let base = [rgba[off], rgba[off + 1], rgba[off + 2], 255];
+
+                        let mut is_frontier = false;
+                        'ray: for &(ux, uy, max_d) in &dirs {
+                            let mut left_own = false;
+                            let mut hit_same = false;
+                            let mut steps = 0;
+                            while steps < max_d + bridge_px {
+                                steps += 1;
+                                let nx = xi + ux * steps;
+                                let ny = yi + uy * steps;
+                                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                                    if left_own {
+                                        break;
+                                    }
+                                    // Hit map edge within border_px.
+                                    is_frontier = true;
+                                    break 'ray;
+                                }
+                                let g = owner_grid[ny as usize * w + nx as usize];
+                                if !left_own {
+                                    if steps > max_d {
+                                        break;
+                                    }
+                                    if g != code {
+                                        left_own = true;
+                                        if g != 0 {
+                                            // Directly hit another nation or unclaimed tile.
+                                            is_frontier = true;
+                                            break 'ray;
+                                        }
+                                    }
+                                } else if g != 0 {
+                                    if g == code {
+                                        hit_same = true;
+                                    } else {
+                                        is_frontier = true;
+                                        break 'ray;
+                                    }
+                                    break;
+                                }
+                            }
+                            if left_own && !hit_same {
+                                is_frontier = true;
+                                break 'ray;
+                            }
+                        }
+
+                        if is_frontier {
+                            rgba[off..off + 4].copy_from_slice(&border_col);
+                        } else {
+                            let mut col = blend(base, fill, tint_alpha);
+                            if is_capital && has_mask {
+                                if let Some(mask) = capital_mask {
+                                    let mw = mask.width as usize;
+                                    if mask.opaque[y * mw + x] {
+                                        col = blend(col, mask_fill, 0.85);
+                                    }
+                                }
+                            } else if is_unsupplied && (x + y) % 14 < 5 {
+                                col = [
+                                    (col[0] as f32 * 0.56).round() as u8,
+                                    (col[1] as f32 * 0.56).round() as u8,
+                                    (col[2] as f32 * 0.56).round() as u8,
+                                    255,
+                                ];
+                            }
+                            rgba[off..off + 4].copy_from_slice(&col);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Paints a regular territory onto an RGBA pixel slice using precomputed horizontal spans.
     pub fn fill_territory(&self, rgba: &mut [u8], id: &str, fill: [u8; 4]) {
         let Some(components) = self.territories.get(id) else {

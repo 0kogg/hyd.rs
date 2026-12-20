@@ -94,15 +94,12 @@ pub fn render_game_png_with_campaign(
 ) -> Result<Vec<u8>, RenderError> {
     let mut rgba = template.new_base_buffer();
 
-    if game.is_feature_enabled(Feature::Campaign) {
+    let is_campaign = game.is_feature_enabled(Feature::Campaign);
+
+    if is_campaign {
         if let Some(map_biomes) = biomes {
-            let claimed: std::collections::HashSet<&str> = game
-                .claims
-                .iter()
-                .map(|c| c.territory.identity.raw_value.as_str())
-                .collect();
             for (tid, &biome) in map_biomes {
-                if claimed.contains(tid.as_str()) || !template.has_territory(tid) {
+                if !template.has_territory(tid) {
                     continue;
                 }
                 if let Some(tint) = biome_tint_rgba(biome) {
@@ -110,37 +107,70 @@ pub fn render_game_png_with_campaign(
                 }
             }
         }
-    }
 
-    let mut nation_colors: HashMap<&str, ([u8; 4], [u8; 4])> =
-        HashMap::with_capacity(game.nations.len());
-    for nation in &game.nations {
-        let Some(color) = game.palette.color_by_id(nation.color_id) else {
-            continue;
-        };
-        let fill = color.rgba();
-        let mask_fill = adjust_capital_brightness_rgba(fill);
-        nation_colors.insert(nation.identifier.id.as_str(), (fill, mask_fill));
-    }
-
-    for claim in &game.claims {
-        let tid = claim.territory.identity.raw_value.as_str();
-        let Some(&(fill, mask_fill)) = nation_colors.get(claim.identifier.id.as_str()) else {
-            continue;
-        };
-        if !template.has_territory(tid) {
-            continue;
+        let mut nation_idx_map: HashMap<&str, usize> = HashMap::with_capacity(game.nations.len());
+        let mut nation_palette: Vec<([u8; 4], [u8; 4])> = Vec::with_capacity(game.nations.len());
+        for nation in &game.nations {
+            let Some(color) = game.palette.color_by_id(nation.color_id) else {
+                continue;
+            };
+            let fill = color.rgba();
+            let mask_fill = adjust_capital_brightness_rgba(fill);
+            let idx = nation_palette.len();
+            nation_palette.push((fill, mask_fill));
+            nation_idx_map.insert(nation.identifier.id.as_str(), idx);
         }
-        if claim.territory.territory_type == TerritoryType::Capital {
-            if let Some(mask) = capital_mask {
-                template.fill_capital_territory(&mut rgba, tid, fill, mask_fill, mask);
+
+        let mut claim_entries: Vec<(&str, usize, bool, bool)> =
+            Vec::with_capacity(game.claims.len());
+        for claim in &game.claims {
+            let tid = claim.territory.identity.raw_value.as_str();
+            let Some(&n_idx) = nation_idx_map.get(claim.identifier.id.as_str()) else {
+                continue;
+            };
+            if !template.has_territory(tid) {
+                continue;
+            }
+            let is_capital = claim.territory.territory_type == TerritoryType::Capital;
+            let is_unsupplied = unsupplied.is_some_and(|set| set.contains(tid));
+            claim_entries.push((tid, n_idx, is_capital, is_unsupplied));
+        }
+
+        template.fill_campaign_territories(
+            &mut rgba,
+            &claim_entries,
+            &nation_palette,
+            capital_mask,
+        );
+    } else {
+        let mut nation_colors: HashMap<&str, ([u8; 4], [u8; 4])> =
+            HashMap::with_capacity(game.nations.len());
+        for nation in &game.nations {
+            let Some(color) = game.palette.color_by_id(nation.color_id) else {
+                continue;
+            };
+            let fill = color.rgba();
+            let mask_fill = adjust_capital_brightness_rgba(fill);
+            nation_colors.insert(nation.identifier.id.as_str(), (fill, mask_fill));
+        }
+
+        for claim in &game.claims {
+            let tid = claim.territory.identity.raw_value.as_str();
+            let Some(&(fill, mask_fill)) = nation_colors.get(claim.identifier.id.as_str()) else {
+                continue;
+            };
+            if !template.has_territory(tid) {
+                continue;
+            }
+            if claim.territory.territory_type == TerritoryType::Capital {
+                if let Some(mask) = capital_mask {
+                    template.fill_capital_territory(&mut rgba, tid, fill, mask_fill, mask);
+                } else {
+                    template.fill_territory(&mut rgba, tid, fill);
+                }
             } else {
                 template.fill_territory(&mut rgba, tid, fill);
             }
-        } else if unsupplied.is_some_and(|set| set.contains(tid)) {
-            template.fill_territory_hatched(&mut rgba, tid, fill);
-        } else {
-            template.fill_territory(&mut rgba, tid, fill);
         }
     }
 
@@ -414,6 +444,108 @@ mod tests {
         let out_dir = root.join("heydan-rs/spike-out");
         let _ = std::fs::create_dir_all(&out_dir);
         let _ = std::fs::write(out_dir.join("campaign-europe.png"), &png);
+
+        // Render a richer 4-nation Europe Campaign preview to visually verify Unciv/WorldBox borders + tints.
+        let mut multi = Game::new(
+            "campaign-borders",
+            risk_core::GameMode::Conquest,
+            risk_core::GameConstants::default(),
+            risk_core::palette_preset(None),
+            vec![risk_core::LegacyFeatureFlag {
+                feature: Feature::Campaign,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let pal = multi.palette.clone();
+        let colors = ["COBALT", "SALMON", "GOLD", "FOREST"];
+        let clusters: [(&[&str], &str); 4] = [
+            // France/Spain border (Cobalt)
+            (
+                &["12D", "11D", "10D", "1G", "1E", "5B", "7E", "11B", "12B"],
+                "11D",
+            ),
+            // Alps/Germany/Italy (Salmon)
+            (
+                &[
+                    "1F", "2F", "3F", "12F", "11F", "9D", "7D", "8D", "6D", "5F", "10F",
+                ],
+                "12F",
+            ),
+            // Balkans/Austria/Hungary (Gold - tests bright color border contrast!)
+            (
+                &["4F", "5I", "1N", "2N", "3N", "12N", "11N", "7N", "8N", "4N"],
+                "1N",
+            ),
+            // Poland/Scandinavia/Baltic (Forest - tests green over forest/plains!)
+            (
+                &[
+                    "10G", "11G", "9G", "8G", "10H", "1H", "9H", "1U", "5S", "6S",
+                ],
+                "9G",
+            ),
+        ];
+        for (i, (tiles, cap)) in clusters.iter().enumerate() {
+            let pid = format!("p{i}");
+            let _ = multi.add_player(&pid, colors[i]);
+            let col = pal
+                .sorted_color_set
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(colors[i]))
+                .unwrap();
+            let _ = multi.create_nation(col, &pid);
+            let nid = multi.nations[i].identifier.id.clone();
+            for &t in *tiles {
+                multi.claims.push(risk_core::LegacyClaim {
+                    identifier: risk_core::StringId::new(nid.clone()),
+                    territory: risk_core::LegacyClaimedTerritory {
+                        identity: risk_core::LegacyTerritoryIdentity {
+                            raw_value: t.to_owned(),
+                        },
+                        territory_type: if t == *cap {
+                            TerritoryType::Capital
+                        } else {
+                            TerritoryType::Plain
+                        },
+                    },
+                });
+            }
+        }
+        multi.campaign.settlements.insert(
+            "12F".to_owned(),
+            risk_core::SettlementState {
+                tier: risk_core::SettlementTier::City,
+                turns_held: 0,
+            },
+        );
+        multi.campaign.buildings.insert(
+            "1F".to_owned(),
+            risk_core::BuildingState {
+                kind: risk_core::BuildingKind::Fort,
+                level: 1,
+                damaged: false,
+            },
+        );
+        multi
+            .campaign
+            .rails
+            .insert(risk_core::CampaignState::normalize_rail("11D", "10D"));
+        let mut unsup2 = std::collections::BTreeSet::new();
+        unsup2.insert("11F".to_owned());
+        let mask_bytes = std::fs::read(root.join("res/images/capital-mask.png")).unwrap();
+        let mask = CapitalMask::from_png_bytes(&mask_bytes).unwrap();
+        let multi_png = render_game_png_with_campaign(
+            &multi,
+            &rkm.display_name,
+            &template,
+            &meta,
+            Some(&mask),
+            &mut typo,
+            Some(&unsup2),
+            Some(&biomes),
+        )
+        .expect("render multi campaign");
+        let _ = std::fs::write(out_dir.join("campaign-borders-europe.png"), &multi_png);
     }
 
     #[test]

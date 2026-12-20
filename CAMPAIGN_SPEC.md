@@ -40,10 +40,12 @@ All extra state lives in `LegacySave.extra["campaign"]` (omitted when empty) so 
 - **Rails (`/build <tile> Rail <to_territory>`):** `8` funds, `5` manpower. Connects two adjacent owned tiles as an artificial supply line.
 - **Random events:** Rare (`10%` per turn) small positive events (`+4` funds trade boom or `+1` settlement growth) so RNG never ruins multi-week games.
 
-### 4. Map Visuals (Procedural Flat Icons + Hatches + Rails)
-- **Unsupplied tiles:** subtle diagonal dark hatch overlay.
+### 4. Map Visuals (Unciv / WorldBox-style Borders + Biome Tints + Icons)
+- **Terrain tint (Campaign-only):** subtle cartographic biome colors (`forest`, `hills`, `mountain`, `desert`, `urban`, `plains`) remain visible on both unclaimed and occupied territories.
+- **Occupied territories (Campaign-only):** tinted nation fill over the underlying biome terrain (`34%` tint, `44%` for capitals) framed by a thick solid nation-colored outer frontier border (same-nation internal seams stay clean and thin). Classic non-Campaign games keep solid fills.
+- **Unsupplied tiles:** subtle diagonal dark hatch overlay over the tinted terrain fill.
 - **Rails:** dashed amber/gold line with dark casing between connected centroids.
-- **Settlements & Buildings:** crisp high-contrast procedural bitmap silhouettes drawn above/below territory centroids (`Town`, `City`, `Metropolis`, `Factory`, `Fort`, `Airport`, `Anti-Air`). Damaged buildings render dimmed with a red diagonal slash.
+- **Settlements & Buildings:** crisp high-contrast procedural bitmap silhouettes drawn inside territory boundaries (`Town`, `City`, `Metropolis`, `Factory`, `Fort`, `Airport`, `Anti-Air`). Damaged buildings render dimmed with a red diagonal slash.
 
 ---
 

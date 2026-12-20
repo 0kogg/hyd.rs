@@ -15,7 +15,7 @@ Tracks planned features and polish items after the core port, `.rsm`/`.rsp` form
 - Java-to-Rust migration CLI (`risk-bot --migrate`).
 - `.rsm` (Rusky Map) and `.rsp` (Rusky Palette) v1 codecs, auto-detection, and `--convert-map` / `--unpack-map` / `--pack-map`.
 - `Campaign` feature (supply BFS, 3-turn collapse, biome defense cap, funds, manpower, settlements, factories, forts, airports, anti-air, bombing strikes, rails, procedural badged map icons).
-- Real geographic biome tags across all 17 bundled `.rsm` maps (`plains`, `forest`, `hills`, `mountain`, `desert`, `urban`), subtle cartographic unclaimed-land biome color tints in `Campaign` games, and Campaign info in `/help`.
+- Real geographic biome tags across all 17 bundled `.rsm` maps (`plains`, `forest`, `hills`, `mountain`, `desert`, `urban`), Campaign-only biome color tints, Unciv/WorldBox-style tinted occupied territories with thick outer nation borders, and Campaign info in `/help`.
 - Option A crisp `Arial` color list font, `1600px` `Lanczos3` map rendering, exact Java `/help`, `/stats`, and `TurnEmbedUtil` wording.
 - `Nickname (@username)` player formatting across embeds, stored per game on `/join` with cache fallback.
 - Java-style ephemeral ACK embed followed by public interaction followup reply (runner sees map replying to ACK; others see `Original message was deleted`) across all 15 public commands.
