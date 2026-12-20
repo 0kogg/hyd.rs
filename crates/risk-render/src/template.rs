@@ -196,6 +196,41 @@ impl MapRenderTemplate {
         }
     }
 
+    /// Paints a subtle diagonal hatch overlay over a filled territory to mark unsupplied pockets.
+    pub fn fill_territory_hatched(&self, rgba: &mut [u8], id: &str, fill: [u8; 4]) {
+        let Some(components) = self.territories.get(id) else {
+            return;
+        };
+        let stripe = [
+            (fill[0] as f32 * 0.58) as u8,
+            (fill[1] as f32 * 0.58) as u8,
+            (fill[2] as f32 * 0.58) as u8,
+            fill[3],
+        ];
+        let w = self.width as usize;
+        for comp in components {
+            for &span in &comp.spans {
+                let y = unpack_y(span) as usize;
+                let x_start = unpack_x_start(span) as usize;
+                let len = unpack_len(span) as usize;
+                let start = (y * w + x_start) * 4;
+                let end = start + len * 4;
+                for (dx, px) in rgba[start..end]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    if (x_start + dx + y) % 10 < 3 {
+                        px.copy_from_slice(&stripe);
+                    } else {
+                        px.copy_from_slice(&fill);
+                    }
+                }
+            }
+        }
+    }
+
     /// Paints a capital territory onto an RGBA pixel slice using precomputed spans and mask.
     pub fn fill_capital_territory(
         &self,

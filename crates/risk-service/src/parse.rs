@@ -34,24 +34,33 @@ pub fn parse_game_mode(input: &str) -> Option<GameMode> {
 }
 
 pub fn parse_features(input: &str) -> Vec<LegacyFeatureFlag> {
-    let mut found = false;
+    let mut alliances = false;
+    let mut campaign = false;
     for token in input.split(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '/' | '\\')) {
         if token.is_empty() {
             continue;
         }
-        let d = levenshtein(&token.to_ascii_lowercase(), "alliances");
-        if d < 3 {
-            found = true;
+        let lower = token.to_ascii_lowercase();
+        if levenshtein(&lower, "alliances") < 3 {
+            alliances = true;
+        } else if levenshtein(&lower, "campaign") < 3 {
+            campaign = true;
         }
     }
-    if found {
-        vec![LegacyFeatureFlag {
+    let mut out = Vec::new();
+    if alliances {
+        out.push(LegacyFeatureFlag {
             feature: Feature::Alliances,
             enabled: true,
-        }]
-    } else {
-        Vec::new()
+        });
     }
+    if campaign {
+        out.push(LegacyFeatureFlag {
+            feature: Feature::Campaign,
+            enabled: true,
+        });
+    }
+    out
 }
 
 pub fn parse_color<'a>(input: &str, palette: &'a LegacyPalette) -> Option<&'a LegacyColor> {

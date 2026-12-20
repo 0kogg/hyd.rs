@@ -51,7 +51,11 @@ async fn autocomplete_features<'a>(
     partial: &'a str,
 ) -> Vec<serenity::AutocompleteChoice> {
     let p = partial.to_ascii_lowercase();
-    let choices = [("Alliances", "alliances")];
+    let choices = [
+        ("Alliances", "alliances"),
+        ("Campaign (supply lines + terrain)", "campaign"),
+        ("Alliances + Campaign", "alliances,campaign"),
+    ];
     choices
         .into_iter()
         .filter(|(label, val)| {
@@ -87,7 +91,7 @@ pub async fn create(
     #[description = "Game mode"] mode: ModeChoice,
     #[description = "Color palette preset"] palette: Option<PaletteChoice>,
     #[description = "Custom palette JSON file"] file: Option<serenity::Attachment>,
-    #[description = "Optional features (e.g. alliances)"]
+    #[description = "Optional features (alliances, campaign)"]
     #[autocomplete = "autocomplete_features"]
     features: Option<String>,
 ) -> Result<(), BotError> {

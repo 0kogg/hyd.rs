@@ -3,9 +3,11 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
-use risk_core::{Game, LegacySave};
-use risk_map::{decode_any_map, read_any_display_name, AdjacencyTable, RkmMap, RkmMetadata};
-use risk_render::{render_game_png, CapitalMask, MapRenderTemplate, TypographyEngine};
+use risk_core::{compute_all_unsupplied, Feature, Game, LegacySave};
+use risk_map::{
+    decode_any_map, read_any_display_name, AdjacencyTable, AnyMap, Biome, RkmMap, RkmMetadata,
+};
+use risk_render::{render_game_png_with_supply, CapitalMask, MapRenderTemplate, TypographyEngine};
 use risk_storage::{read_json, write_json_atomic, DataPaths, StorageError};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
@@ -19,6 +21,7 @@ pub struct MapBundle {
     pub rkm: RkmMap,
     pub adjacency: AdjacencyTable,
     pub metadata: RkmMetadata,
+    pub biomes: HashMap<String, Biome>,
     pub template: Arc<MapRenderTemplate>,
 }
 
@@ -120,6 +123,15 @@ impl GameService {
             let bytes = std::fs::read(&map_path).map_err(|e| e.to_string())?;
             let decoded = decode_any_map(&bytes).map_err(|e| e.to_string())?;
             let embedded_meta = decoded.metadata();
+            let biomes: HashMap<String, Biome> = match &decoded {
+                AnyMap::Rsm(m) => m
+                    .manifest
+                    .nodes
+                    .iter()
+                    .map(|n| (n.id.clone(), n.biome))
+                    .collect(),
+                AnyMap::Rkm(_) => HashMap::new(),
+            };
             let rkm = decoded.to_rkm_map();
             let adjacency = AdjacencyTable::from_map(&rkm);
             let metadata: RkmMetadata = read_json(&meta_path)
@@ -131,6 +143,7 @@ impl GameService {
                 rkm,
                 adjacency,
                 metadata,
+                biomes,
                 template,
             })
         })
@@ -170,13 +183,19 @@ impl GameService {
                 let mut typo_guard = typo
                     .lock()
                     .map_err(|_| "typography mutex poisoned".to_owned())?;
-                render_game_png(
+                let unsupplied = if game.is_feature_enabled(Feature::Campaign) {
+                    Some(compute_all_unsupplied(&game.claims, &bundle.adjacency))
+                } else {
+                    None
+                };
+                render_game_png_with_supply(
                     &game,
                     &bundle.rkm.display_name,
                     &bundle.template,
                     &bundle.metadata,
                     mask.as_deref(),
                     &mut typo_guard,
+                    unsupplied.as_ref(),
                 )
                 .map_err(|e| e.to_string())
             })

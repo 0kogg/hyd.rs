@@ -1,6 +1,9 @@
 use poise::serenity_prelude as serenity;
 use rand::rngs::OsRng;
-use risk_core::{ClaimOverride, EndReason, Feature, GamePhase, StandardAttack, TerritoryType};
+use risk_core::{
+    compute_all_unsupplied, CampaignAttack, ClaimOverride, EndReason, Feature, GamePhase,
+    StandardAttack, TerritoryType,
+};
 use risk_service::{
     build_turn_embed, parse_color, parse_territories, sanitize_error_message, to_title_case,
     DEFAULT_BORDER_RGB, MAX_PALETTE_BYTES,
@@ -87,14 +90,31 @@ pub async fn claim(
     };
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let mut rng = OsRng;
-    let claim_ev = match game.claim(
-        &nation_id,
-        &parsed,
-        ov,
-        &bundle.adjacency,
-        &StandardAttack,
-        &mut rng,
-    ) {
+    let claim_res = if game.is_feature_enabled(Feature::Campaign) {
+        let unsupplied = compute_all_unsupplied(&game.claims, &bundle.adjacency);
+        let resolver = CampaignAttack {
+            biomes: &bundle.biomes,
+            unsupplied: &unsupplied,
+        };
+        game.claim(
+            &nation_id,
+            &parsed,
+            ov,
+            &bundle.adjacency,
+            &resolver,
+            &mut rng,
+        )
+    } else {
+        game.claim(
+            &nation_id,
+            &parsed,
+            ov,
+            &bundle.adjacency,
+            &StandardAttack,
+            &mut rng,
+        )
+    };
+    let claim_ev = match claim_res {
         Ok(ev) => ev,
         Err(e) => {
             ctx.send(
@@ -110,6 +130,7 @@ pub async fn claim(
         }
     };
 
+    let collapsed = game.tick_nation_supply(&nation_id, &bundle.adjacency);
     let update_ev = game.update(true, &bundle.adjacency)?;
     let ended = game.phase == GamePhase::Ended;
     if ended {
@@ -119,7 +140,13 @@ pub async fn claim(
         ctx.data().service.save_game(&gid, &game)?;
     }
 
-    let summary = risk_service::format_claim_summary(&claim_ev, &update_ev, &game);
+    let mut summary = risk_service::format_claim_summary(&claim_ev, &update_ev, &game);
+    if !collapsed.is_empty() {
+        summary.push_str(&format!(
+            "\nUnsupplied collapse: **{}** reverted to unclaimed.",
+            collapsed.join(", ")
+        ));
+    }
     let png = ctx.data().service.render_game(game.clone()).await?;
     let spec = build_turn_embed(
         &game,
@@ -195,6 +222,12 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     }
 
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
+    let collapsed = game
+        .current_player()
+        .and_then(|p| game.nation_by_leader(&p.identifier.id))
+        .map(|n| n.identifier.id.clone())
+        .map(|nid| game.tick_nation_supply(&nid, &bundle.adjacency))
+        .unwrap_or_default();
     let update_ev = game.update(true, &bundle.adjacency)?;
     let ended = game.phase == GamePhase::Ended;
     if ended {
@@ -203,7 +236,13 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
         ctx.data().service.save_game(&gid, &game)?;
     }
 
-    let summary = risk_service::format_skip_summary(&update_ev);
+    let mut summary = risk_service::format_skip_summary(&update_ev);
+    if !collapsed.is_empty() {
+        summary.push_str(&format!(
+            "\nUnsupplied collapse: **{}** reverted to unclaimed.",
+            collapsed.join(", ")
+        ));
+    }
     let spec = build_turn_embed(
         &game,
         &bundle.rkm.display_name,
@@ -594,12 +633,16 @@ pub async fn stats(
     }
 
     let alliances_enabled = game.is_feature_enabled(Feature::Alliances);
+    let campaign_enabled = game.is_feature_enabled(Feature::Campaign);
     let claimed_territories = game.claims.len();
-    let mode_label = if alliances_enabled {
-        format!("{} · Alliances", game.mode.display_name())
-    } else {
-        game.mode.display_name().to_owned()
-    };
+    let mut mode_parts = vec![game.mode.display_name()];
+    if alliances_enabled {
+        mode_parts.push("Alliances");
+    }
+    if campaign_enabled {
+        mode_parts.push("Campaign");
+    }
+    let mode_label = mode_parts.join(" · ");
     let current_turn = match game.current_player() {
         Some(p) => {
             let cname = game

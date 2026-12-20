@@ -1,6 +1,12 @@
+pub mod campaign;
 pub mod game;
 pub mod legacy;
 pub mod palettes;
+
+pub use campaign::{
+    biome_defense_bonus, compute_all_unsupplied, compute_supply_status, tick_nation_supply,
+    CampaignAttack, CampaignState, SupplyStatus, MAX_DEFENSE_SIDES, SUPPLY_COLLAPSE_TURNS,
+};
 
 pub use game::{
     AllianceEvent, AllianceStatus, AttackResolver, ClaimEvent, ClaimOverride, Dice, EndReason,
@@ -444,5 +450,116 @@ mod tests {
 
         game.phase = GamePhase::Active;
         assert_eq!(game.setup_expiry_message(999_999), None);
+    }
+
+    #[test]
+    fn campaign_supply_bfs_collapse_airport_and_terrain_bonus() {
+        use risk_map::{Biome, Border, RkmMap, Territory};
+        let mk_map = |edges: Vec<(&str, &str)>| {
+            let vertices = ["A", "B", "C", "D"]
+                .into_iter()
+                .map(|id| Territory {
+                    id: id.to_owned(),
+                    nuclei: vec![],
+                })
+                .collect();
+            let edges = edges
+                .into_iter()
+                .map(|(a, b)| Border {
+                    from: a.to_owned(),
+                    to: b.to_owned(),
+                })
+                .collect();
+            let rkm = RkmMap {
+                codename: "test".to_owned(),
+                display_name: "Test".to_owned(),
+                author: "Test".to_owned(),
+                vertices,
+                edges,
+                base_layer_png: vec![],
+                text_layer_png: None,
+                checksum: [0; 64],
+            };
+            AdjacencyTable::from_map(&rkm)
+        };
+        // A-B-C-D chain; nation 1 owns A (Capital), C, D while nation 2 owns B (cuts C and D off).
+        let adj = mk_map(vec![("A", "B"), ("B", "C"), ("C", "D")]);
+        let mk_claim = |nid: &str, tid: &str, ttype: TerritoryType| LegacyClaim {
+            identifier: StringId::new(nid),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: tid.to_owned(),
+                },
+                territory_type: ttype,
+            },
+        };
+        let mut claims = vec![
+            mk_claim("n1", "A", TerritoryType::Capital),
+            mk_claim("n2", "B", TerritoryType::Plain),
+            mk_claim("n1", "C", TerritoryType::Plain),
+            mk_claim("n1", "D", TerritoryType::Plain),
+        ];
+
+        let st = compute_supply_status("n1", &claims, &adj);
+        assert!(st.supplied.contains("A"));
+        assert!(st.unsupplied.contains("C"));
+        assert!(st.unsupplied.contains("D"));
+
+        // Protect D (Airport); C must collapse after 3 ticks while D stays owned.
+        let mut cstate = CampaignState::default();
+        cstate.protected_territories.insert("D".to_owned());
+        assert!(tick_nation_supply("n1", &mut claims, &mut cstate, &adj).is_empty());
+        assert!(tick_nation_supply("n1", &mut claims, &mut cstate, &adj).is_empty());
+        let collapsed = tick_nation_supply("n1", &mut claims, &mut cstate, &adj);
+        assert_eq!(collapsed, vec!["C".to_owned()]);
+        assert!(claims
+            .iter()
+            .any(|c| c.territory.identity.raw_value == "D" && c.identifier.id == "n1"));
+        assert!(!claims.iter().any(|c| c.territory.identity.raw_value == "C"));
+
+        // Terrain bonuses match spec order.
+        assert_eq!(biome_defense_bonus(Biome::Plains), 0);
+        assert_eq!(biome_defense_bonus(Biome::Forest), 1);
+        assert_eq!(biome_defense_bonus(Biome::Hills), 2);
+        assert_eq!(biome_defense_bonus(Biome::Mountain), 3);
+        assert_eq!(biome_defense_bonus(Biome::Urban), 1);
+        assert_eq!(biome_defense_bonus(Biome::Desert), 0);
+
+        // Save round-trip preserves CampaignState inside extra["campaign"] when non-empty.
+        let mut game = Game::new(
+            "camp1",
+            GameMode::Conquest,
+            GameConstants {
+                maximum_players: 6,
+                ..Default::default()
+            },
+            gothic6(),
+            vec![LegacyFeatureFlag {
+                feature: Feature::Campaign,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        game.campaign.disconnected_turns.insert("C".to_owned(), 2);
+        game.campaign.protected_territories.insert("D".to_owned());
+        let save = game.to_legacy_save();
+        assert!(save.extra.contains_key("campaign"));
+        let reloaded = Game::from_legacy_save(save).unwrap();
+        assert_eq!(reloaded.campaign, game.campaign);
+        assert!(reloaded.is_feature_enabled(Feature::Campaign));
+
+        // Classic games without CampaignState omit "campaign" completely.
+        let plain = Game::new(
+            "plain1",
+            GameMode::Conquest,
+            GameConstants {
+                maximum_players: 6,
+                ..Default::default()
+            },
+            gothic6(),
+            vec![],
+        )
+        .unwrap();
+        assert!(!plain.to_legacy_save().extra.contains_key("campaign"));
     }
 }

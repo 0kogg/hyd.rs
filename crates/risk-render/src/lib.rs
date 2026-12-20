@@ -30,6 +30,27 @@ pub fn render_game_png(
     capital_mask: Option<&CapitalMask>,
     typo: &mut TypographyEngine,
 ) -> Result<Vec<u8>, RenderError> {
+    render_game_png_with_supply(
+        game,
+        map_display_name,
+        template,
+        metadata,
+        capital_mask,
+        typo,
+        None,
+    )
+}
+
+/// Renders a game map snapshot, drawing a subtle diagonal hatch on unsupplied `Campaign` tiles.
+pub fn render_game_png_with_supply(
+    game: &Game,
+    map_display_name: &str,
+    template: &MapRenderTemplate,
+    metadata: &RkmMetadata,
+    capital_mask: Option<&CapitalMask>,
+    typo: &mut TypographyEngine,
+    unsupplied: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<u8>, RenderError> {
     let mut rgba = template.new_base_buffer();
 
     let mut nation_colors: HashMap<&str, ([u8; 4], [u8; 4])> =
@@ -57,6 +78,8 @@ pub fn render_game_png(
             } else {
                 template.fill_territory(&mut rgba, tid, fill);
             }
+        } else if unsupplied.is_some_and(|set| set.contains(tid)) {
+            template.fill_territory_hatched(&mut rgba, tid, fill);
         } else {
             template.fill_territory(&mut rgba, tid, fill);
         }

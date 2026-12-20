@@ -6,6 +6,7 @@ use risk_map::AdjacencyTable;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::campaign::CampaignState;
 use crate::legacy::{
     Feature, GameConstants, GameMode, GamePhase, LegacyAlliance, LegacyClaim,
     LegacyClaimedTerritory, LegacyColor, LegacyFeatureFlag, LegacyInstant, LegacyNation,
@@ -207,6 +208,7 @@ pub struct Game {
     pub claims: Vec<LegacyClaim>,
     pub alliances: Vec<LegacyAlliance>,
     pub feature_flags: Vec<LegacyFeatureFlag>,
+    pub campaign: CampaignState,
     extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -238,6 +240,7 @@ impl Game {
             claims: Vec::new(),
             alliances: Vec::new(),
             feature_flags,
+            campaign: CampaignState::default(),
             extra: BTreeMap::new(),
         })
     }
@@ -250,6 +253,11 @@ impl Game {
                 "The maximum number of players must equal the amount of colors provided".to_owned(),
             ));
         }
+        let mut extra = save.extra;
+        let campaign: CampaignState = extra
+            .remove("campaign")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
         Ok(Self {
             identifier: save.identifier,
             mode,
@@ -264,11 +272,18 @@ impl Game {
             claims: save.claims,
             alliances: save.alliances,
             feature_flags: save.feature_flags,
-            extra: save.extra,
+            campaign,
+            extra,
         })
     }
 
     pub fn to_legacy_save(&self) -> LegacySave {
+        let mut extra = self.extra.clone();
+        if !self.campaign.is_empty() {
+            if let Ok(val) = serde_json::to_value(&self.campaign) {
+                extra.insert("campaign".to_owned(), val);
+            }
+        }
         LegacySave {
             identifier: self.identifier.clone(),
             constants: self.constants,
@@ -283,8 +298,25 @@ impl Game {
             alliances: self.alliances.clone(),
             feature_flags: self.feature_flags.clone(),
             mode_type: self.mode.type_name().to_owned(),
-            extra: self.extra.clone(),
+            extra,
         }
+    }
+
+    /// Ticks supply-line collapse counters for `nation_id` when `Feature::Campaign` is enabled.
+    pub fn tick_nation_supply(
+        &mut self,
+        nation_id: &str,
+        adjacency: &AdjacencyTable,
+    ) -> Vec<String> {
+        if !self.is_feature_enabled(Feature::Campaign) || self.phase != GamePhase::Active {
+            return Vec::new();
+        }
+        crate::campaign::tick_nation_supply(
+            nation_id,
+            &mut self.claims,
+            &mut self.campaign,
+            adjacency,
+        )
     }
 
     pub fn is_feature_enabled(&self, feature: Feature) -> bool {

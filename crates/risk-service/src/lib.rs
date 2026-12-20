@@ -58,6 +58,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parses_alliances_and_campaign_features() {
+        let both = parse_features("alliances, campaign");
+        assert!(both
+            .iter()
+            .any(|f| f.feature == risk_core::Feature::Alliances && f.enabled));
+        assert!(both
+            .iter()
+            .any(|f| f.feature == risk_core::Feature::Campaign && f.enabled));
+
+        let only_camp = parse_features("campaign");
+        assert_eq!(only_camp.len(), 1);
+        assert_eq!(only_camp[0].feature, risk_core::Feature::Campaign);
+    }
+
     #[tokio::test]
     async fn render_cache_coalesces_and_respects_invalidation() {
         use std::sync::atomic::{AtomicUsize, Ordering};
