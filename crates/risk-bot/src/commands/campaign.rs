@@ -1,9 +1,13 @@
 use poise::serenity_prelude as serenity;
 use rand::rngs::OsRng;
 use risk_core::{
-    compute_supply_status_with_campaign, execute_bombing_strike, BuildingKind, BuildingState,
-    CampaignState, Feature, GamePhase, SettlementState, SettlementTier, StrikeOutcome,
-    BOMBER_FUNDS_COST, BOMBER_MANPOWER_COST, RAIL_FUNDS_COST, RAIL_MANPOWER_COST,
+    compute_supply_status_with_campaign, demolish_building, effective_building_cost,
+    effective_nuke_cost, effective_rail_cost, effective_strike_cost, execute_bombing_strike,
+    execute_nuclear_strike, repair_all_buildings, research_tech, upgrade_building, BuildingKind,
+    BuildingState, CampaignState, Feature, GamePhase, NukeOutcome, NukeTier, SettlementState,
+    SettlementTier, StrikeOutcome, TechBranch, BOMBER_MANPOWER_COST, MAX_AMMO,
+    NUKE_BOMBER_AMMO_COST, NUKE_BOMBER_MANPOWER_COST, NUKE_MISSILE_AMMO_COST,
+    NUKE_MISSILE_MANPOWER_COST, RAIL_MANPOWER_COST, SILO_UPKEEP_PER_TURN, STRIKE_AMMO_COST,
     SUPPLY_COLLAPSE_TURNS, TOWN_FUNDS_COST,
 };
 use risk_service::{build_turn_embed, DEFAULT_BORDER_RGB};
@@ -19,7 +23,7 @@ pub enum BuildChoice {
     Town,
     #[name = "Upgrade Settlement (City 10 / Metropolis 16 funds)"]
     UpgradeSettlement,
-    #[name = "Factory (12 funds, 10 mp, +5 income)"]
+    #[name = "Factory (12 funds, 10 mp, +5 income, +4 ammo)"]
     Factory,
     #[name = "Fort / Defense Post (10 funds, 15 mp)"]
     Fort,
@@ -27,10 +31,42 @@ pub enum BuildChoice {
     Airport,
     #[name = "Anti-Air (12 funds, 10 mp, shields bombing)"]
     AntiAir,
+    #[name = "Command Post (8 funds, 8 mp, +1 atk nearby)"]
+    CommandPost,
+    #[name = "Repair Depot (10 funds, 8 mp, auto-repairs)"]
+    RepairDepot,
+    #[name = "Research Center (14 funds, 12 mp, tech/nukes)"]
+    ResearchCenter,
+    #[name = "Ammo Camp (8 funds, 6 mp, +8 ammo/turn)"]
+    AmmoCamp,
+    #[name = "Upgrade Building (Research Lv2 14 / Silo Lv3 18)"]
+    UpgradeBuilding,
     #[name = "Repair Building (50% cost)"]
     Repair,
+    #[name = "Repair All Damaged Buildings"]
+    RepairAll,
+    #[name = "Demolish / Salvage Building (50% refund)"]
+    Demolish,
     #[name = "Rail Link (8 funds, 5 mp, needs to_territory)"]
     Rail,
+}
+
+#[derive(poise::ChoiceParameter)]
+pub enum TechChoice {
+    #[name = "Military (cheaper strike/nukes, +1 atk cap)"]
+    Military,
+    #[name = "Industry (+income, cheaper econ/rails, fast cities)"]
+    Industry,
+    #[name = "Defense (cheaper forts/AA, AA 20%, 4-turn collapse)"]
+    Defense,
+}
+
+#[derive(poise::ChoiceParameter)]
+pub enum NukeTierChoice {
+    #[name = "Nuclear Bomber (22f/15mp/8a, needs RC Lv2+ or Airport)"]
+    Bomber,
+    #[name = "Nuclear Missile (34f/20mp/12a, needs Lv3 Silo)"]
+    Missile,
 }
 
 /// Show Campaign economy, settlements, buildings, rails, and unsupplied tile warnings.
@@ -99,9 +135,13 @@ pub async fn campaign(ctx: Context<'_>) -> Result<(), BotError> {
     );
     let income = game.campaign.calc_income(&nid, &game.claims);
     let manpower = game.campaign.calc_manpower(&nid, &game.claims);
+    let population = game.campaign.calc_population(&nid, &game.claims);
+    let ammo_income = game.campaign.calc_ammo_income(&nid, &game.claims);
+    let tech = game.campaign.tech_of(&nid);
     let econ = game.campaign.economy.get(&nid);
     let funds = econ.map(|e| e.funds).unwrap_or(0);
     let mp_now = econ.map(|e| e.manpower).unwrap_or(manpower);
+    let ammo_now = econ.map(|e| e.ammo).unwrap_or(risk_core::STARTING_AMMO);
     let bomb_turns = econ.map(|e| e.bombing_penalty_turns).unwrap_or(0);
 
     let owned: Vec<&str> = game
@@ -113,13 +153,20 @@ pub async fn campaign(ctx: Context<'_>) -> Result<(), BotError> {
 
     let mut settlements = Vec::new();
     let mut buildings = Vec::new();
+    let mut silos = 0u32;
     for tid in &owned {
         if let Some(s) = game.campaign.settlements.get(*tid) {
             settlements.push(format!("`{tid}` {}", s.tier.as_str()));
         }
         if let Some(b) = game.campaign.buildings.get(*tid) {
+            if !b.damaged && b.kind == BuildingKind::ResearchCenter && b.level >= 3 {
+                silos += 1;
+            }
             let dmg = if b.damaged { " (damaged)" } else { "" };
-            buildings.push(format!("`{tid}` {}{dmg}", b.kind.as_str()));
+            buildings.push(format!(
+                "`{tid}` {}{dmg}",
+                b.kind.display_with_level(b.level)
+            ));
         }
     }
     settlements.sort();
@@ -155,10 +202,27 @@ pub async fn campaign(ctx: Context<'_>) -> Result<(), BotError> {
 
     let mut embed = serenity::CreateEmbed::new()
         .color(color)
-        .title(format!("{} · Campaign Status", bundle.rkm.display_name))
+        .title(format!(
+            "{} · Campaign (Beta, unfinished)",
+            bundle.rkm.display_name
+        ))
         .field("Funds", format!("{funds} (+{income}/turn)"), true)
         .field("Manpower", format!("{mp_now} (pool {manpower})"), true)
+        .field(
+            "Ammo",
+            format!("{ammo_now}/{MAX_AMMO} (+{ammo_income}/turn)"),
+            true,
+        )
+        .field("Civilians", population.to_string(), true)
         .field("Rails", rails_count.to_string(), true)
+        .field(
+            "Tech",
+            format!(
+                "Mil Lv{} · Ind Lv{} · Def Lv{}",
+                tech.military, tech.industry, tech.defense
+            ),
+            true,
+        )
         .field(
             "Settlements",
             if settlements.is_empty() {
@@ -193,26 +257,43 @@ pub async fn campaign(ctx: Context<'_>) -> Result<(), BotError> {
             false,
         );
     }
+    if silos > 0 {
+        embed = embed.field(
+            "Nuclear Silo Upkeep",
+            format!(
+                "{silos} active silo(s): -{} funds/turn",
+                silos * SILO_UPKEEP_PER_TURN
+            ),
+            false,
+        );
+    }
+    let strike_f = effective_strike_cost(&game.campaign, &nid);
     embed = embed.footer(serenity::CreateEmbedFooter::new(format!(
-        "Use /build or /strike ({BOMBER_FUNDS_COST} funds, {BOMBER_MANPOWER_COST} mp)"
+        "/build · /research · /strike ({strike_f}f, {BOMBER_MANPOWER_COST}mp, {STRIKE_AMMO_COST}a) · /nuke"
     )));
     ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
         .await?;
     Ok(())
 }
 
-/// Build, upgrade, repair settlements/buildings, or lay a rail link (Campaign feature).
+/// Build, upgrade, repair, demolish buildings, or lay a rail link (Campaign Beta).
 #[poise::command(slash_command, guild_only)]
 pub async fn build(
     ctx: Context<'_>,
-    #[description = "Target territory ID you own"] territory: String,
-    #[description = "What to build or upgrade"] item: BuildChoice,
+    #[description = "What to build, upgrade, repair, or demolish"] item: BuildChoice,
+    #[description = "Target territory ID you own (optional for Repair All)"] territory: Option<
+        String,
+    >,
     #[description = "Adjacent owned territory ID (only for Rail)"] to_territory: Option<String>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let (gid, cid) = guild_and_channel(ctx)?;
     let uid = ctx.author().id.get().to_string();
-    let tid = territory.trim().to_ascii_uppercase();
+    let tid = territory
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
 
     let lock = ctx.data().service.game_lock(&gid, &cid);
     let _guard = lock.lock().await;
@@ -261,21 +342,36 @@ pub async fn build(
         .await?;
         return Ok(());
     };
-    let owns_tid = game
-        .claims
-        .iter()
-        .any(|c| c.identifier.id == nid && c.territory.identity.raw_value == tid);
-    if !owns_tid {
-        ctx.send(
-            poise::CreateReply::default()
-                .embed(make_error_embed(
-                    "build",
-                    &format!("You do not own territory `{tid}`."),
-                ))
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
+    let needs_tid = !matches!(item, BuildChoice::RepairAll);
+    if needs_tid {
+        if tid.is_empty() {
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_error_embed(
+                        "build",
+                        "Provide `territory` for this build action.",
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        let owns_tid = game
+            .claims
+            .iter()
+            .any(|c| c.identifier.id == nid && c.territory.identity.raw_value == tid);
+        if !owns_tid {
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_error_embed(
+                        "build",
+                        &format!("You do not own territory `{tid}`."),
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
     }
 
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
@@ -332,18 +428,29 @@ pub async fn build(
                 next.as_str()
             ))
         }
-        BuildChoice::Factory | BuildChoice::Fort | BuildChoice::Airport | BuildChoice::AntiAir => {
+        BuildChoice::Factory
+        | BuildChoice::Fort
+        | BuildChoice::Airport
+        | BuildChoice::AntiAir
+        | BuildChoice::CommandPost
+        | BuildChoice::RepairDepot
+        | BuildChoice::ResearchCenter
+        | BuildChoice::AmmoCamp => {
             let kind = match item {
                 BuildChoice::Factory => BuildingKind::Factory,
                 BuildChoice::Fort => BuildingKind::Fort,
                 BuildChoice::Airport => BuildingKind::Airport,
                 BuildChoice::AntiAir => BuildingKind::AntiAir,
+                BuildChoice::CommandPost => BuildingKind::CommandPost,
+                BuildChoice::RepairDepot => BuildingKind::RepairDepot,
+                BuildChoice::ResearchCenter => BuildingKind::ResearchCenter,
+                BuildChoice::AmmoCamp => BuildingKind::AmmoCamp,
                 _ => unreachable!(),
             };
             if game.campaign.buildings.contains_key(&tid) {
                 return Err(format!("`{tid}` already has a building (1 slot per tile)."));
             }
-            let f_cost = kind.funds_cost();
+            let f_cost = effective_building_cost(&game.campaign, &nid, kind);
             let m_cost = kind.manpower_cost();
             let econ = game.campaign.economy_mut(&nid);
             if econ.funds < f_cost {
@@ -367,6 +474,27 @@ pub async fn build(
             );
             Ok(format!(
                 "Built **{}** at `{tid}` (-{f_cost} funds, -{m_cost} manpower).",
+                kind.as_str()
+            ))
+        }
+        BuildChoice::UpgradeBuilding => {
+            let (kind, level, cost) =
+                upgrade_building(&mut game.campaign, &nid, &tid, &game.claims)?;
+            Ok(format!(
+                "Upgraded `{tid}` to **{}** (-{cost} funds).",
+                kind.display_with_level(level)
+            ))
+        }
+        BuildChoice::RepairAll => {
+            let (count, spent) = repair_all_buildings(&mut game.campaign, &nid, &game.claims)?;
+            Ok(format!(
+                "Repaired **{count}** damaged building(s) (-{spent} funds)."
+            ))
+        }
+        BuildChoice::Demolish => {
+            let (kind, refund) = demolish_building(&mut game.campaign, &nid, &tid, &game.claims)?;
+            Ok(format!(
+                "Demolished **{}** at `{tid}` (+{refund} funds refunded).",
                 kind.as_str()
             ))
         }
@@ -420,12 +548,10 @@ pub async fn build(
             if game.campaign.rails.contains(&key) {
                 return Err(format!("Rail already connects `{tid}` and `{to_id}`."));
             }
+            let r_cost = effective_rail_cost(&game.campaign, &nid);
             let econ = game.campaign.economy_mut(&nid);
-            if econ.funds < RAIL_FUNDS_COST {
-                return Err(format!(
-                    "Need {RAIL_FUNDS_COST} funds (you have {}).",
-                    econ.funds
-                ));
+            if econ.funds < r_cost {
+                return Err(format!("Need {r_cost} funds (you have {}).", econ.funds));
             }
             if econ.manpower < RAIL_MANPOWER_COST {
                 return Err(format!(
@@ -433,12 +559,12 @@ pub async fn build(
                     econ.manpower
                 ));
             }
-            econ.funds -= RAIL_FUNDS_COST;
+            econ.funds -= r_cost;
             econ.manpower -= RAIL_MANPOWER_COST;
             game.campaign.rails.insert(key);
             Ok(format!(
-                    "Built **rail line** `{tid}` - `{to_id}` (-{RAIL_FUNDS_COST} funds, -{RAIL_MANPOWER_COST} manpower)."
-                ))
+                "Built **rail line** `{tid}` - `{to_id}` (-{r_cost} funds, -{RAIL_MANPOWER_COST} manpower)."
+            ))
         }
     })();
 
@@ -568,6 +694,7 @@ pub async fn strike(
 
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let mut rng = OsRng;
+    let f_cost = effective_strike_cost(&game.campaign, &attacker_nid);
     let outcome = match execute_bombing_strike(
         &attacker_nid,
         &defender_nid,
@@ -600,10 +727,10 @@ pub async fn strike(
     );
     let desc = match outcome {
         StrikeOutcome::Intercepted => format!(
-            "Bomber run on `{tid}` was intercepted! (-{BOMBER_FUNDS_COST} funds, -{BOMBER_MANPOWER_COST} mp)"
+            "Bomber run on `{tid}` was intercepted! (-{f_cost} funds, -{BOMBER_MANPOWER_COST} mp, -{STRIKE_AMMO_COST} ammo)"
         ),
         StrikeOutcome::Hit { target, effect, .. } => format!(
-            "Direct hit on `{target}`: {effect}. (-{BOMBER_FUNDS_COST} funds, -{BOMBER_MANPOWER_COST} mp)"
+            "Direct hit on `{target}`: {effect}. (-{f_cost} funds, -{BOMBER_MANPOWER_COST} mp, -{STRIKE_AMMO_COST} ammo)"
         ),
     };
     let summary = format!("{actor}: {desc}");
@@ -623,6 +750,288 @@ pub async fn strike(
     send_public_followup(
         ctx,
         Some("Strike successfully processed."),
+        None,
+        turn_spec_to_embed(&spec),
+        Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Research the next level of a technology branch (Campaign Beta).
+#[poise::command(slash_command, guild_only)]
+pub async fn research(
+    ctx: Context<'_>,
+    #[description = "Technology branch to advance (Lv1-Lv3)"] branch: TechChoice,
+) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+    let (gid, cid) = guild_and_channel(ctx)?;
+    let uid = ctx.author().id.get().to_string();
+
+    let lock = ctx.data().service.game_lock(&gid, &cid);
+    let _guard = lock.lock().await;
+    let Some(mut game) = ctx.data().service.load_game(&gid, &cid)? else {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "research",
+                    "No game exists in this channel.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    if !game.is_feature_enabled(Feature::Campaign) {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "research",
+                    "Campaign is not enabled for this game.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if game.phase != GamePhase::Active {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "research",
+                    "The game must be in the active phase to use this command.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(nid) = game.nation_by_leader(&uid).map(|n| n.identifier.id.clone()) else {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "research",
+                    "You are not in the current game.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    let tb = match branch {
+        TechChoice::Military => TechBranch::Military,
+        TechChoice::Industry => TechBranch::Industry,
+        TechChoice::Defense => TechBranch::Defense,
+    };
+    let (br, lv, cost) = match research_tech(&mut game.campaign, &nid, tb, &game.claims) {
+        Ok(res) => res,
+        Err(e) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_error_embed("research", &e))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    ctx.data().service.save_game(&gid, &game)?;
+    let bundle = ctx.data().service.load_map(&game.map_codename).await?;
+    let actor = format_player_bold(
+        &game,
+        ctx.cache(),
+        &uid,
+        game.player(&uid)
+            .map(|p| p.name.as_str())
+            .unwrap_or("Player"),
+    );
+    let summary = format!(
+        "{actor} researched **{} Lv{lv}** (-{cost} funds).",
+        br.as_str()
+    );
+    let mut spec = build_turn_embed(
+        &game,
+        &bundle.rkm.display_name,
+        None,
+        &summary,
+        Some(&bundle.adjacency),
+    );
+    annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
+    let png = ctx.data().service.render_game(game).await?;
+    let filename = spec
+        .image_filename
+        .clone()
+        .unwrap_or_else(|| "map.png".to_owned());
+    send_public_followup(
+        ctx,
+        Some("Research successfully processed."),
+        None,
+        turn_spec_to_embed(&spec),
+        Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Launch a Tier 1 Nuclear Bomber or Tier 2 Nuclear Missile (Campaign Beta).
+#[poise::command(slash_command, guild_only)]
+pub async fn nuke(
+    ctx: Context<'_>,
+    #[description = "Enemy target territory ID"] target: String,
+    #[description = "Delivery tier (Bomber or Missile)"] tier: NukeTierChoice,
+) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+    let (gid, cid) = guild_and_channel(ctx)?;
+    let uid = ctx.author().id.get().to_string();
+    let tid = target.trim().to_ascii_uppercase();
+
+    let lock = ctx.data().service.game_lock(&gid, &cid);
+    let _guard = lock.lock().await;
+    let Some(mut game) = ctx.data().service.load_game(&gid, &cid)? else {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed("nuke", "No game exists in this channel."))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    if !game.is_feature_enabled(Feature::Campaign) {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "nuke",
+                    "Campaign is not enabled for this game.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if game.phase != GamePhase::Active {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "nuke",
+                    "The game must be in the active phase to use this command.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(attacker_nid) = game.nation_by_leader(&uid).map(|n| n.identifier.id.clone()) else {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed("nuke", "You are not in the current game."))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    let Some(defender_nid) = game
+        .claim_by_territory(&tid)
+        .map(|c| c.identifier.id.clone())
+    else {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "nuke",
+                    &format!("Territory `{tid}` is not owned by any player."),
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let nuke_tier = match tier {
+        NukeTierChoice::Bomber => NukeTier::Bomber,
+        NukeTierChoice::Missile => NukeTier::Missile,
+    };
+    let f_cost = effective_nuke_cost(&game.campaign, &attacker_nid, nuke_tier);
+    let m_cost = match nuke_tier {
+        NukeTier::Bomber => NUKE_BOMBER_MANPOWER_COST,
+        NukeTier::Missile => NUKE_MISSILE_MANPOWER_COST,
+    };
+    let a_cost = match nuke_tier {
+        NukeTier::Bomber => NUKE_BOMBER_AMMO_COST,
+        NukeTier::Missile => NUKE_MISSILE_AMMO_COST,
+    };
+
+    let bundle = ctx.data().service.load_map(&game.map_codename).await?;
+    let mut rng = OsRng;
+    let outcome = match execute_nuclear_strike(
+        &attacker_nid,
+        &defender_nid,
+        &tid,
+        nuke_tier,
+        &game.claims,
+        &mut game.campaign,
+        &bundle.adjacency,
+        &mut rng,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_error_embed("nuke", &e))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    ctx.data().service.save_game(&gid, &game)?;
+    let actor = format_player_bold(
+        &game,
+        ctx.cache(),
+        &uid,
+        game.player(&uid)
+            .map(|p| p.name.as_str())
+            .unwrap_or("Player"),
+    );
+    let desc = match outcome {
+        NukeOutcome::Intercepted => format!(
+            "{} targeting `{tid}` was intercepted! (-{f_cost}f, -{m_cost}mp, -{a_cost}a)",
+            nuke_tier.as_str()
+        ),
+        NukeOutcome::Detonated {
+            target,
+            affected,
+            effects,
+            claim_penalty,
+        } => {
+            let detail = if effects.is_empty() {
+                format!("blast hit {} tile(s)", affected.len())
+            } else {
+                effects.join("; ")
+            };
+            format!(
+                "**{}** detonated on `{target}`: {detail} (-{claim_penalty} claim penalty; -{f_cost}f, -{m_cost}mp, -{a_cost}a).",
+                nuke_tier.as_str()
+            )
+        }
+    };
+    let summary = format!("{actor}: {desc}");
+    let mut spec = build_turn_embed(
+        &game,
+        &bundle.rkm.display_name,
+        None,
+        &summary,
+        Some(&bundle.adjacency),
+    );
+    annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
+    let png = ctx.data().service.render_game(game).await?;
+    let filename = spec
+        .image_filename
+        .clone()
+        .unwrap_or_else(|| "map.png".to_owned());
+    send_public_followup(
+        ctx,
+        Some("Nuclear strike successfully processed."),
         None,
         turn_spec_to_embed(&spec),
         Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),

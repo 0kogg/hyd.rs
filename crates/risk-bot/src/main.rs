@@ -112,7 +112,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 commands::admin::namestyle(),
                 commands::campaign::campaign(),
                 commands::campaign::build(),
+                commands::campaign::research(),
                 commands::campaign::strike(),
+                commands::campaign::nuke(),
             ],
             ..Default::default()
         })

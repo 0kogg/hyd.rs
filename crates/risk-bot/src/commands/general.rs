@@ -97,8 +97,8 @@ pub async fn help(
             false,
         )
         .field(
-            "04 · Campaign (optional feature)",
-            "Enable with `/create features:campaign`\n`/campaign` economy & supply · `/build` towns, forts, factories, rails · `/strike` bombing\nTerrain defense: forest +1 · urban +1 · hills +2 · mountain +3 (cap d10)",
+            "04 · Campaign (Beta, unfinished)",
+            "Enable with `/create features:campaign`\n`/campaign` status · `/build` towns, buildings, repair, demolish, rails · `/research` tech · `/strike` bombing · `/nuke` nuclear strikes\nStack enemy attacks in `/claim` (e.g. `B2, B2, B2`). Terrain defense: forest +1 · urban +1 · hills +2 · mountain +3 (cap d10)",
             false,
         );
 

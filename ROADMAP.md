@@ -14,7 +14,7 @@ Tracks planned features and polish items after the core port, `.rsm`/`.rsp` form
 - Standalone repo with bundled `res/` assets (17 `.rsm` maps, 12 fonts, images, palettes, 3 locales).
 - Java-to-Rust migration CLI (`risk-bot --migrate`).
 - `.rsm` (Rusky Map) and `.rsp` (Rusky Palette) v1 codecs, auto-detection, and `--convert-map` / `--unpack-map` / `--pack-map`.
-- `Campaign` feature (supply BFS, 3-turn collapse, biome defense cap, funds, manpower, settlements, factories, forts, airports, anti-air, bombing strikes, rails, procedural badged map icons).
+- `Campaign (Beta, unfinished)` / **Twilight** update (supply BFS, 3/4-turn collapse, leave/kick cleanup, concentrated attacks, biome defense cap, funds, manpower, civilians, non-bottlenecking ammo + `Ammo Camp`, settlements, factories, forts, airports, anti-air, `Command Post`, `Repair Depot`, `Research Center -> Lv3 Nuclear Silo`, demolish/repair-all, 3-branch tech tree, `/strike`, `/nuke`, rails, procedural badged map icons).
 - Real geographic biome tags across all 17 bundled `.rsm` maps (`plains`, `forest`, `hills`, `mountain`, `desert`, `urban`), Campaign-only biome color tints, Unciv/WorldBox-style tinted occupied territories with thick outer nation borders, and Campaign info in `/help`.
 - Option A crisp `Arial` color list font, `1600px` `Lanczos3` map rendering, exact Java `/help`, `/stats`, and `TurnEmbedUtil` wording.
 - `Nickname (@username)` player formatting across embeds, stored per game on `/join` with cache fallback.

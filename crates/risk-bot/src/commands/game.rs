@@ -286,6 +286,18 @@ fn append_campaign_report(summary: &mut String, report: &risk_core::CampaignTurn
             report.collapsed.join(", ")
         ));
     }
+    if !report.auto_repaired.is_empty() {
+        summary.push_str(&format!(
+            "\nRepair Depot restored: `{}`.",
+            report.auto_repaired.join("`, `")
+        ));
+    }
+    if report.upkeep_paid > 0 {
+        summary.push_str(&format!(
+            "\nNuclear Silo upkeep: -{} funds.",
+            report.upkeep_paid
+        ));
+    }
     if !report.upgraded_settlements.is_empty() {
         let items: Vec<String> = report
             .upgraded_settlements
