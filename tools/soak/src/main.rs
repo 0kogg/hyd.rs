@@ -252,44 +252,17 @@ fn main() {
         graph_png.len()
     );
 
-    // 7. Font comparison sheet for matching Java's color list font exactly
-    let candidates = [
-        ("Raleway SemiBold (N)", "Raleway SemiBold", false),
-        ("Raleway (N)", "Raleway", false),
-        ("Open Sans (N)", "Open Sans", false),
-        ("Noto Sans (N)", "Noto Sans", false),
-        ("Arial (N)", "Arial", false),
-        ("Segoe UI (N)", "Segoe UI", false),
-    ];
-    let cw = 320u32;
-    let rh = 38u32;
-    let ch = rh * candidates.len() as u32 + 12;
-    let mut cbuf = vec![255u8; (cw as usize) * (ch as usize) * 4];
-    for px in cbuf.as_chunks_mut::<4>().0 {
-        px.copy_from_slice(&[255, 140, 150, 255]);
-    }
-    let mut typo_cmp = TypographyEngine::new(&repo_root.join("res/font"));
-    for (i, (label, fam, bold)) in candidates.iter().enumerate() {
-        let y = 6 + (i as i32) * (rh as i32);
-        typo_cmp.paint_text_in_bounds(
-            &mut cbuf,
-            cw,
-            ch,
-            &format!("SALMON  LAVENDER  ({label})"),
-            fam,
-            *bold,
-            [116, 79, 40, 255],
-            8,
-            y,
-            cw as i32 - 8,
-            y + 28,
-            false,
-            false,
-            12.0,
-            15.0,
-        );
-    }
-    let cmp_png = encode_png(cw, ch, &cbuf).expect("encode cmp");
-    std::fs::write(out_dir.join("font-compare.png"), &cmp_png).expect("write font-compare.png");
-    println!("Font compare -> {}/font-compare.png", out_dir.display());
+    // 7. Standalone palette display using the real renderer (Option A: crisp Arial/Liberation/Noto)
+    let mut typo_pal = TypographyEngine::new(&repo_root.join("res/font"));
+    let (pw, ph, pbuf) = risk_render::render_palette_display(&game.palette, &mut typo_pal);
+    let pal_png = encode_png(pw, ph, &pbuf).expect("encode palette");
+    let pal_path = out_dir.join("palette-display.png");
+    std::fs::write(&pal_path, &pal_png).expect("write palette-display.png");
+    println!(
+        "Palette display -> {} ({}x{}, {} bytes)",
+        pal_path.display(),
+        pw,
+        ph,
+        pal_png.len()
+    );
 }

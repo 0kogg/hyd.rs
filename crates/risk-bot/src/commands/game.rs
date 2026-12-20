@@ -427,11 +427,11 @@ pub async fn palette(
     Ok(())
 }
 
-/// Show statistics about the current game and players.
+/// Show statistics about the current game and the players in it.
 #[poise::command(slash_command, guild_only)]
 pub async fn stats(
     ctx: Context<'_>,
-    #[description = "Optional player color for details"] color: Option<String>,
+    #[description = "Provide a color from the current game palette."] color: Option<String>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let (gid, cid) = guild_and_channel(ctx)?;
@@ -451,7 +451,7 @@ pub async fn stats(
             poise::CreateReply::default()
                 .embed(make_error_embed(
                     "stats",
-                    "The game must be in an active state to use this command.",
+                    "The game must be in the active phase to use this command.",
                 ))
                 .ephemeral(true),
         )
@@ -459,12 +459,17 @@ pub async fn stats(
         return Ok(());
     }
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
+    let total_territories = bundle.rkm.vertices.len();
+    let map_title = &bundle.rkm.display_name;
 
     if let Some(color_str) = color.filter(|s| !s.trim().is_empty()) {
         let Some(chosen) = parse_color(&color_str, &game.palette) else {
             ctx.send(
                 poise::CreateReply::default()
-                    .embed(make_error_embed("stats", "Unknown color."))
+                    .embed(make_error_embed(
+                        "stats",
+                        "No nation with that color could be found.",
+                    ))
                     .ephemeral(true),
             )
             .await?;
@@ -473,7 +478,10 @@ pub async fn stats(
         let Some(nation) = game.nations.iter().find(|n| n.color_id == chosen.order) else {
             ctx.send(
                 poise::CreateReply::default()
-                    .embed(make_error_embed("stats", "No nation with that color."))
+                    .embed(make_error_embed(
+                        "stats",
+                        "No nation with that color could be found.",
+                    ))
                     .ephemeral(true),
             )
             .await?;
@@ -482,69 +490,131 @@ pub async fn stats(
         let Some(player) = game.player(&nation.leader_identifier.id) else {
             ctx.send(
                 poise::CreateReply::default()
-                    .embed(make_error_embed("stats", "Player not found."))
+                    .embed(make_error_embed(
+                        "stats",
+                        "No player with that color could be found.",
+                    ))
                     .ephemeral(true),
             )
             .await?;
             return Ok(());
         };
+
         let owned = game
             .claims
             .iter()
             .filter(|c| c.identifier.id == nation.identifier.id)
             .count();
-        let capital = game
-            .claims
-            .iter()
-            .find(|c| {
-                c.identifier.id == nation.identifier.id
-                    && c.territory.territory_type == TerritoryType::Capital
-            })
-            .map(|c| c.territory.identity.raw_value.as_str())
-            .unwrap_or("None");
+        let has_capital = game.claims.iter().any(|c| {
+            c.identifier.id == nation.identifier.id
+                && c.territory.territory_type == TerritoryType::Capital
+        });
         let allowance = game.allowed_claim_amount(&nation.identifier.id, &bundle.adjacency);
-        let pos = game
+        let total_players = game.players.len();
+        let turn_pos = game
             .players
             .iter()
             .position(|p| p.identifier.id == player.identifier.id)
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let allies = game.allied_nation_ids(&nation.identifier.id);
-        let ally_text = if !game.is_feature_enabled(Feature::Alliances) {
-            "Disabled".to_owned()
-        } else if allies.is_empty() {
-            "None".to_owned()
-        } else {
-            allies
-                .iter()
-                .filter_map(|id| {
-                    let n = game.nation(id)?;
-                    game.player(&n.leader_identifier.id).map(|p| p.name.clone())
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
+            .map(|i| i + 1);
+        let turn_value = match turn_pos {
+            Some(pos) => format!(
+                "#{pos} of {total_players}{}",
+                if pos == 1 { " (Current)" } else { "" }
+            ),
+            None => "-".to_owned(),
         };
 
-        let embed = serenity::CreateEmbed::new()
+        let mut embed = serenity::CreateEmbed::new()
             .color(chosen.argb() & 0x00FF_FFFF)
             .title(format!("{} · {}", player.name, to_title_case(&chosen.name)))
-            .description(format!(
-                "{} · {}",
-                bundle.rkm.display_name,
-                game.mode.display_name()
-            ))
-            .field("Territories", owned.to_string(), true)
-            .field("Claim Allowance", allowance.to_string(), true)
-            .field("Turn Position", format!("#{pos}"), true)
-            .field("Capital", capital, true)
-            .field("Allies", ally_text, false)
-            .footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
+            .description(format!("{map_title} · {}", game.mode.display_name()))
+            .field(
+                "Territories",
+                format!(
+                    "{owned}/{total_territories} ({})",
+                    format_percent(owned, total_territories)
+                ),
+                true,
+            )
+            .field(
+                "Claim Allowance",
+                format!(
+                    "{allowance} {}",
+                    if allowance == 1 {
+                        "territory"
+                    } else {
+                        "territories"
+                    }
+                ),
+                true,
+            )
+            .field("Turn Position", turn_value, true)
+            .field("Capital", if has_capital { "Intact" } else { "Lost" }, true);
+
+        if game.is_feature_enabled(Feature::Alliances) {
+            let mut allies: Vec<_> = game
+                .allied_nation_ids(&nation.identifier.id)
+                .into_iter()
+                .filter_map(|id| game.nation(&id))
+                .collect();
+            allies.sort_by_key(|n| n.color_id);
+            if allies.is_empty() {
+                embed = embed.field("Allies", "None", true);
+            } else {
+                let ally_lines: Vec<String> = allies
+                    .iter()
+                    .map(|ally| {
+                        let ally_color = game
+                            .palette
+                            .color_by_id(ally.color_id)
+                            .map(|c| c.name.as_str())
+                            .unwrap_or("Unknown");
+                        let ally_name = game
+                            .player(&ally.leader_identifier.id)
+                            .map(|p| format!("**{}**", p.name))
+                            .unwrap_or_else(|| "**Unknown**".to_owned());
+                        format!("{ally_name} · {ally_color}")
+                    })
+                    .collect();
+                embed = add_chunked_field(
+                    embed,
+                    &format!("Allies ({})", allies.len()),
+                    &ally_lines,
+                    "None",
+                );
+            }
+        } else {
+            embed = embed.field("Allies", "Disabled", true);
+        }
+
+        embed = embed.footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
         ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
             .await?;
         return Ok(());
     }
 
-    let mut rows: Vec<(usize, usize, String, String)> = game
+    let alliances_enabled = game.is_feature_enabled(Feature::Alliances);
+    let claimed_territories = game.claims.len();
+    let mode_label = if alliances_enabled {
+        format!("{} · Alliances", game.mode.display_name())
+    } else {
+        game.mode.display_name().to_owned()
+    };
+    let current_turn = match game.current_player() {
+        Some(p) => {
+            let cname = game
+                .nation_by_leader(&p.identifier.id)
+                .and_then(|n| game.palette.color_by_id(n.color_id))
+                .map(|c| c.name.as_str());
+            match cname {
+                Some(c) => format!("{} ({c})", p.name),
+                None => p.name.clone(),
+            }
+        }
+        None => "-".to_owned(),
+    };
+
+    let mut rows: Vec<(usize, usize, String, String, bool, usize)> = game
         .players
         .iter()
         .enumerate()
@@ -558,47 +628,128 @@ pub async fn stats(
                         .count()
                 })
                 .unwrap_or(0);
+            let has_capital = nation.is_some_and(|n| {
+                game.claims.iter().any(|c| {
+                    c.identifier.id == n.identifier.id
+                        && c.territory.territory_type == TerritoryType::Capital
+                })
+            });
             let cname = nation
                 .and_then(|n| game.palette.color_by_id(n.color_id))
                 .map(|c| c.name.clone())
-                .unwrap_or_default();
-            (count, idx, p.name.clone(), cname)
+                .unwrap_or_else(|| "Unknown".to_owned());
+            let ally_count = if alliances_enabled {
+                nation
+                    .map(|n| game.allied_nation_ids(&n.identifier.id).len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            (
+                count,
+                idx + 1,
+                p.name.clone(),
+                cname,
+                has_capital,
+                ally_count,
+            )
         })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let standings = rows
+
+    let lines: Vec<String> = rows
         .iter()
         .enumerate()
-        .map(|(rank, (count, _, name, cname))| {
-            format!("{}. **{name}** ({cname}): {count}", rank + 1)
+        .map(|(rank, (count, _, name, cname, has_capital, ally_count))| {
+            let t_word = if *count == 1 {
+                "territory"
+            } else {
+                "territories"
+            };
+            let cap = if *has_capital {
+                "Capital"
+            } else {
+                "No capital"
+            };
+            let mut line = format!(
+                "{}. **{name}** · {cname}: **{count}** {t_word} ({}) · {cap}",
+                rank + 1,
+                format_percent(*count, total_territories)
+            );
+            if alliances_enabled {
+                let a_word = if *ally_count == 1 { "ally" } else { "allies" };
+                line.push_str(&format!(" · {ally_count} {a_word}"));
+            }
+            line
         })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect();
 
-    let embed = serenity::CreateEmbed::new()
+    let mut embed = serenity::CreateEmbed::new()
         .color(DEFAULT_BORDER_RGB)
-        .title(format!("{} · Standings", bundle.rkm.display_name))
-        .field("Mode", game.mode.display_name(), true)
+        .title(format!("{map_title} · Standings"))
+        .field("Mode", mode_label, true)
         .field(
             "Claimed",
-            format!("{}/{}", game.claims.len(), bundle.rkm.vertices.len()),
+            format!(
+                "{claimed_territories} / {total_territories} ({})",
+                format_percent(claimed_territories, total_territories)
+            ),
             true,
         )
-        .field(
-            "Current Turn",
-            game.current_player()
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "None".to_owned()),
-            true,
-        )
-        .field("Standings", standings, false)
-        .footer(serenity::CreateEmbedFooter::new(format!(
-            "Use /stats color:<color> for player details · {}",
-            ctx.data().version
-        )));
+        .field("Current Turn", current_turn, true);
+    embed = add_chunked_field(embed, "Standings", &lines, "*No active players.*");
+    embed = embed.footer(serenity::CreateEmbedFooter::new(format!(
+        "Use /stats color:<color> for player details · {}",
+        ctx.data().version
+    )));
     ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
         .await?;
     Ok(())
+}
+
+fn format_percent(part: usize, total: usize) -> String {
+    if total == 0 {
+        return "0.0%".to_owned();
+    }
+    format!("{:.1}%", (part as f64 * 100.0) / total as f64)
+}
+
+fn add_chunked_field(
+    mut embed: serenity::CreateEmbed,
+    title: &str,
+    lines: &[String],
+    empty_value: &str,
+) -> serenity::CreateEmbed {
+    const MAX_LEN: usize = 1024;
+    if lines.is_empty() {
+        return embed.field(title, empty_value, false);
+    }
+    let mut chunk = String::new();
+    let mut current_title = title.to_owned();
+    for raw in lines {
+        let line = if raw.len() > MAX_LEN {
+            format!("{}...", &raw[..MAX_LEN - 3])
+        } else {
+            raw.clone()
+        };
+        let extra = if chunk.is_empty() {
+            line.len()
+        } else {
+            line.len() + 1
+        };
+        if chunk.len() + extra > MAX_LEN {
+            embed = embed.field(current_title, std::mem::take(&mut chunk), false);
+            current_title = format!("{title} (cont.)");
+        }
+        if !chunk.is_empty() {
+            chunk.push('\n');
+        }
+        chunk.push_str(&line);
+    }
+    if !chunk.is_empty() {
+        embed = embed.field(current_title, chunk, false);
+    }
+    embed
 }
 
 /// Leave the current game.

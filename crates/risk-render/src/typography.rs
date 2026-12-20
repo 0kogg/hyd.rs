@@ -41,6 +41,7 @@ pub struct LabelCacheKey {
     pub size_hundredths: u32,
     pub rgba: [u8; 4],
     pub max_width: u32,
+    pub crisp: bool,
     pub font_generation: u64,
 }
 
@@ -154,6 +155,16 @@ impl TypographyEngine {
         self.loaded_font_files
     }
 
+    /// Returns `true` if `font_system`'s database contains a font matching `family_name`.
+    pub fn has_family(&self, family_name: &str) -> bool {
+        self.font_system.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(family_name))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn rasterize_label(
         &mut self,
         text: &str,
@@ -162,6 +173,23 @@ impl TypographyEngine {
         font_size: f32,
         rgba: [u8; 4],
         max_width: u32,
+    ) -> RasterizedLabel {
+        self.rasterize_label_styled(text, family, bold, font_size, rgba, max_width, false)
+    }
+
+    /// Rasterizes a text label, optionally snapping monochrome glyph alpha to crisp 1-bit edges
+    /// (thresholded coverage) to match headless Java2D's aliased panel typography. Color emoji
+    /// pixels are left antialiased so flags and icons keep full color fidelity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_label_styled(
+        &mut self,
+        text: &str,
+        family: &str,
+        bold: bool,
+        font_size: f32,
+        rgba: [u8; 4],
+        max_width: u32,
+        crisp: bool,
     ) -> RasterizedLabel {
         let key = LabelCacheKey {
             text: text.to_owned(),
@@ -174,6 +202,7 @@ impl TypographyEngine {
             size_hundredths: (font_size * 100.0).round() as u32,
             rgba,
             max_width,
+            crisp,
             font_generation: self.font_generation,
         };
         if let Some(hit) = self.label_cache.get(&key) {
@@ -218,9 +247,17 @@ impl TypographyEngine {
             &mut self.swash_cache,
             text_color,
             |x, y, w, h, color| {
-                let src = [color.r(), color.g(), color.b(), color.a()];
+                let mut src = [color.r(), color.g(), color.b(), color.a()];
                 if src[3] == 0 {
                     return;
+                }
+                if crisp && src[0] == rgba[0] && src[1] == rgba[1] && src[2] == rgba[2] {
+                    // Threshold monochrome glyph coverage for crisp 1-bit strokes like headless Java2D.
+                    if src[3] >= 120 {
+                        src[3] = rgba[3];
+                    } else {
+                        return;
+                    }
                 }
                 let x = x - shift_x;
                 for dy in 0..h {
@@ -319,6 +356,47 @@ impl TypographyEngine {
         min_size: f32,
         max_size: f32,
     ) {
+        self.paint_text_in_bounds_styled(
+            dst,
+            dst_w,
+            dst_h,
+            text,
+            family,
+            bold,
+            rgba,
+            x1,
+            y1,
+            x2,
+            y2,
+            right_align,
+            center,
+            min_size,
+            max_size,
+            false,
+        );
+    }
+
+    /// Same as `paint_text_in_bounds`, with an option for crisp 1-bit aliased text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_text_in_bounds_styled(
+        &mut self,
+        dst: &mut [u8],
+        dst_w: u32,
+        dst_h: u32,
+        text: &str,
+        family: &str,
+        bold: bool,
+        rgba: [u8; 4],
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        right_align: bool,
+        center: bool,
+        min_size: f32,
+        max_size: f32,
+        crisp: bool,
+    ) {
         let text = if text.trim().is_empty() {
             "[Blank]"
         } else {
@@ -327,7 +405,7 @@ impl TypographyEngine {
         let rect_w = (x2 - x1).abs().max(1) as u32;
         let rect_h = (y2 - y1).abs().max(1) as u32;
         let size = self.optimal_font_size(text, family, bold, rect_w as f32, min_size, max_size);
-        let label = self.rasterize_label(text, family, bold, size, rgba, rect_w);
+        let label = self.rasterize_label_styled(text, family, bold, size, rgba, rect_w, crisp);
 
         let draw_x = if center {
             x1 + (rect_w as i32 - label.width as i32) / 2

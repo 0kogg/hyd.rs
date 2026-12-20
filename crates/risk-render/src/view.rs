@@ -31,6 +31,18 @@ pub fn render_palette_display(
     draw_panel_border(&mut buf, w, h, border, BORDER_THICKNESS);
     round_corners(&mut buf, w, h);
 
+    // Prefer Arial (Windows/macOS), then metrically identical Liberation Sans (Linux),
+    // then bundled Noto Sans so cross-platform rendering stays consistent.
+    let color_font_family = if typo.has_family("Arial") {
+        "Arial"
+    } else if typo.has_family("Liberation Sans") {
+        "Liberation Sans"
+    } else if typo.has_family("DejaVu Sans") {
+        "DejaVu Sans"
+    } else {
+        "Noto Sans"
+    };
+
     for color in &palette.sorted_color_set {
         let i = color.order.max(0);
         let x1 = BORDER_THICKNESS;
@@ -59,12 +71,12 @@ pub fn render_palette_display(
             border,
         );
 
-        typo.paint_text_in_bounds(
+        typo.paint_text_in_bounds_styled(
             &mut buf,
             w,
             h,
             &color.name.to_uppercase(),
-            "Raleway SemiBold",
+            color_font_family,
             false,
             default_text,
             x1,
@@ -75,6 +87,7 @@ pub fn render_palette_display(
             true,
             12.0,
             15.0,
+            true,
         );
     }
 
