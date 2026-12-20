@@ -12,7 +12,8 @@ use risk_service::{
 use crate::commands::setup::PaletteChoice;
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
-    download_trusted_attachment, parse_rkp_or_preset, should_mention_on_turn, turn_spec_to_embed,
+    annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
+    format_player_name, parse_rkp_or_preset, should_mention_on_turn, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -149,13 +150,14 @@ pub async fn claim(
     let mut summary = risk_service::format_claim_summary(&claim_ev, &update_ev, &game);
     append_campaign_report(&mut summary, &camp_report);
     let png = ctx.data().service.render_game(game.clone()).await?;
-    let spec = build_turn_embed(
+    let mut spec = build_turn_embed(
         &game,
         &bundle.rkm.display_name,
         Some(&update_ev),
         &summary,
         Some(&bundle.adjacency),
     );
+    annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
     ctx.send(
         poise::CreateReply::default()
@@ -240,13 +242,14 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
 
     let mut summary = risk_service::format_skip_summary(&update_ev);
     append_campaign_report(&mut summary, &camp_report);
-    let spec = build_turn_embed(
+    let mut spec = build_turn_embed(
         &game,
         &bundle.rkm.display_name,
         Some(&update_ev),
         &summary,
         Some(&bundle.adjacency),
     );
+    annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
     ctx.send(
         poise::CreateReply::default()
@@ -325,13 +328,14 @@ pub async fn turn(ctx: Context<'_>) -> Result<(), BotError> {
 
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let png = ctx.data().service.render_game(game.clone()).await?;
-    let spec = build_turn_embed(
+    let mut spec = build_turn_embed(
         &game,
         &bundle.rkm.display_name,
         None,
         "",
         Some(&bundle.adjacency),
     );
+    annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
     ctx.send(
         poise::CreateReply::default()
@@ -582,7 +586,11 @@ pub async fn stats(
 
         let mut embed = serenity::CreateEmbed::new()
             .color(chosen.argb() & 0x00FF_FFFF)
-            .title(format!("{} · {}", player.name, to_title_case(&chosen.name)))
+            .title(format!(
+                "{} · {}",
+                format_player_name(&game, ctx.cache(), &player.identifier.id, &player.name),
+                to_title_case(&chosen.name)
+            ))
             .description(format!("{map_title} · {}", game.mode.display_name()))
             .field(
                 "Territories",
@@ -627,7 +635,9 @@ pub async fn stats(
                             .unwrap_or("Unknown");
                         let ally_name = game
                             .player(&ally.leader_identifier.id)
-                            .map(|p| format!("**{}**", p.name))
+                            .map(|p| {
+                                format_player_bold(&game, ctx.cache(), &p.identifier.id, &p.name)
+                            })
                             .unwrap_or_else(|| "**Unknown**".to_owned());
                         format!("{ally_name} · {ally_color}")
                     })
@@ -662,13 +672,14 @@ pub async fn stats(
     let mode_label = mode_parts.join(" · ");
     let current_turn = match game.current_player() {
         Some(p) => {
+            let label = format_player_name(&game, ctx.cache(), &p.identifier.id, &p.name);
             let cname = game
                 .nation_by_leader(&p.identifier.id)
                 .and_then(|n| game.palette.color_by_id(n.color_id))
                 .map(|c| c.name.as_str());
             match cname {
-                Some(c) => format!("{} ({c})", p.name),
-                None => p.name.clone(),
+                Some(c) => format!("{label} ({c})"),
+                None => label,
             }
         }
         None => "-".to_owned(),
@@ -708,7 +719,7 @@ pub async fn stats(
             (
                 count,
                 idx + 1,
-                p.name.clone(),
+                format_player_bold(&game, ctx.cache(), &p.identifier.id, &p.name),
                 cname,
                 has_capital,
                 ally_count,
@@ -732,7 +743,7 @@ pub async fn stats(
                 "No capital"
             };
             let mut line = format!(
-                "{}. **{name}** · {cname}: **{count}** {t_word} ({}) · {cap}",
+                "{}. {name} · {cname}: **{count}** {t_word} ({}) · {cap}",
                 rank + 1,
                 format_percent(*count, total_territories)
             );
@@ -830,7 +841,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
         .await?;
         return Ok(());
     };
-    let Some(leaving_name) = game.player(&uid).map(|p| p.name.clone()) else {
+    let Some(leaving_raw) = game.player(&uid).map(|p| p.name.clone()) else {
         ctx.send(
             poise::CreateReply::default()
                 .embed(make_error_embed(
@@ -842,6 +853,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
         .await?;
         return Ok(());
     };
+    let leaving_bold = format_player_bold(&game, ctx.cache(), &uid, &leaving_raw);
 
     game.remove_player(&uid)?;
     let bundle = if !game.map_codename.is_empty() {
@@ -865,16 +877,17 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
         ctx.data().service.save_game(&gid, &game)?;
     }
 
-    let spec = build_turn_embed(
+    let mut spec = build_turn_embed(
         &game,
         bundle
             .as_ref()
             .map(|b| b.rkm.display_name.as_str())
             .unwrap_or(""),
         update_ev.as_ref(),
-        &risk_service::format_leave_summary(&leaving_name),
+        &format!("{leaving_bold} has left the game."),
         bundle.as_ref().map(|b| &b.adjacency),
     );
+    annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
     ctx.send(
         poise::CreateReply::default()
             .embed(make_success_embed("leave", "You have left the game."))

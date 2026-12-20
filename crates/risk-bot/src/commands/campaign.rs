@@ -453,6 +453,20 @@ pub async fn build(
     };
 
     ctx.data().service.save_game(&gid, &game)?;
+    let embed_color = game
+        .nation_by_leader(&uid)
+        .and_then(|n| game.palette.color_by_id(n.color_id))
+        .map(|c| c.argb() & 0x00FF_FFFF)
+        .unwrap_or(DEFAULT_BORDER_RGB);
+    let actor = crate::util::format_player_bold(
+        &game,
+        ctx.cache(),
+        &uid,
+        game.player(&uid)
+            .map(|p| p.name.as_str())
+            .unwrap_or("Player"),
+    );
+    let map_name = bundle.rkm.display_name.clone();
     let png = ctx.data().service.render_game(game).await?;
     ctx.send(
         poise::CreateReply::default()
@@ -460,11 +474,17 @@ pub async fn build(
             .ephemeral(true),
     )
     .await?;
+    let embed = serenity::CreateEmbed::new()
+        .color(embed_color)
+        .title(format!("{map_name} · Campaign Construction"))
+        .description(format!("{actor}: {msg}"))
+        .image("attachment://map.png")
+        .footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
     ctx.channel_id()
         .send_message(
             ctx.http(),
             serenity::CreateMessage::new()
-                .embed(make_success_embed("Campaign Construction", &msg))
+                .embed(embed)
                 .add_file(serenity::CreateAttachment::bytes((*png).clone(), "map.png")),
         )
         .await?;
@@ -572,6 +592,20 @@ pub async fn strike(
     };
 
     ctx.data().service.save_game(&gid, &game)?;
+    let embed_color = game
+        .nation_by_leader(&uid)
+        .and_then(|n| game.palette.color_by_id(n.color_id))
+        .map(|c| c.argb() & 0x00FF_FFFF)
+        .unwrap_or(DEFAULT_BORDER_RGB);
+    let actor = crate::util::format_player_bold(
+        &game,
+        ctx.cache(),
+        &uid,
+        game.player(&uid)
+            .map(|p| p.name.as_str())
+            .unwrap_or("Player"),
+    );
+    let map_name = bundle.rkm.display_name.clone();
     let desc = match outcome {
         StrikeOutcome::Intercepted => format!(
             "Bomber run on `{tid}` was intercepted! (-{BOMBER_FUNDS_COST} funds, -{BOMBER_MANPOWER_COST} mp)"
@@ -587,11 +621,17 @@ pub async fn strike(
             .ephemeral(true),
     )
     .await?;
+    let embed = serenity::CreateEmbed::new()
+        .color(embed_color)
+        .title(format!("{map_name} · Air Strike"))
+        .description(format!("{actor}: {desc}"))
+        .image("attachment://map.png")
+        .footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
     ctx.channel_id()
         .send_message(
             ctx.http(),
             serenity::CreateMessage::new()
-                .embed(make_success_embed("Air Strike", &desc))
+                .embed(embed)
                 .add_file(serenity::CreateAttachment::bytes((*png).clone(), "map.png")),
         )
         .await?;

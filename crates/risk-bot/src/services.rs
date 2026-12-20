@@ -233,13 +233,14 @@ pub fn build_reminder_message(game: &Game) -> Option<serenity::CreateMessage> {
             .and_then(|n| game.palette.color_by_id(n.color_id))
             .map(|c| c.name.as_str())
             .unwrap_or("");
+        let player_lbl = crate::util::format_player_bold_direct(
+            &player.name,
+            game.player_handle(&player.identifier.id).unwrap_or(""),
+        );
         let desc = if color_name.is_empty() {
-            format!("**{}**: it is your turn.{staleness}", player.name)
+            format!("{player_lbl}: it is your turn.{staleness}")
         } else {
-            format!(
-                "**{}** ({color_name}): it is your turn.{staleness}",
-                player.name
-            )
+            format!("{player_lbl} ({color_name}): it is your turn.{staleness}")
         };
         let embed = serenity::CreateEmbed::new()
             .color(color)

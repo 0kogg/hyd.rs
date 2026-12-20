@@ -3,8 +3,6 @@ use risk_core::{
 };
 use risk_map::AdjacencyTable;
 
-use crate::parse::to_title_case;
-
 pub const ERROR_EMBED_RGB: u32 = (218 << 16) | (55 << 8) | 60;
 pub const SUCCESS_EMBED_RGB: u32 = (36 << 16) | (128 << 8) | 70;
 pub const MOD_CMD_RGB: u32 = (235 << 16) | (125 << 8) | 50;
@@ -79,12 +77,6 @@ pub fn build_turn_embed(
     adjacency: Option<&AdjacencyTable>,
 ) -> TurnEmbedSpec {
     let end_reason = update.map(|u| u.end_reason).unwrap_or(EndReason::None);
-    let mode_name = game.mode.display_name();
-    let author = if map_display_name.is_empty() {
-        mode_name.to_owned()
-    } else {
-        format!("{map_display_name} · {mode_name}")
-    };
 
     let color_rgb = match game.phase {
         GamePhase::Active => game
@@ -102,19 +94,18 @@ pub fn build_turn_embed(
         _ => DEFAULT_BORDER_RGB,
     };
 
+    let author = if game.phase == GamePhase::Active {
+        String::new()
+    } else if map_display_name.is_empty() {
+        game.mode.display_name().to_owned()
+    } else {
+        format!("{map_display_name} · {}", game.mode.display_name())
+    };
+
     let title = match game.phase {
         GamePhase::Active => {
-            if let Some(player) = game.current_player() {
-                let color_name = game
-                    .current_nation()
-                    .and_then(|n| game.palette.color_by_id(n.color_id))
-                    .map(|c| to_title_case(&c.name))
-                    .unwrap_or_default();
-                if color_name.is_empty() {
-                    format!("Turn: {}", player.name)
-                } else {
-                    format!("Turn: {} ({color_name})", player.name)
-                }
+            if !map_display_name.is_empty() {
+                map_display_name.to_owned()
             } else {
                 "Current Turn".to_owned()
             }
@@ -183,17 +174,7 @@ pub fn build_turn_embed(
             }
             EndReason::None => "The game is now over.".to_owned(),
         },
-        GamePhase::Active => {
-            if let (Some(nation), Some(adj)) = (game.current_nation(), adjacency) {
-                let n = game.allowed_claim_amount(&nation.identifier.id, adj);
-                format!(
-                    "May claim {n} {} this turn.",
-                    if n == 1 { "territory" } else { "territories" }
-                )
-            } else {
-                String::new()
-            }
-        }
+        GamePhase::Active => String::new(),
         GamePhase::Setup => String::new(),
     };
 
@@ -208,11 +189,24 @@ pub fn build_turn_embed(
     let footer = match game.phase {
         GamePhase::Ended => "Thank you for playing!".to_owned(),
         GamePhase::Active => {
-            let count = game.players.len();
-            format!(
-                "{count} {} · /claim",
-                if count == 1 { "player" } else { "players" }
-            )
+            if let (Some(player), Some(nation), Some(adj)) =
+                (game.current_player(), game.current_nation(), adjacency)
+            {
+                let n = game.allowed_claim_amount(&nation.identifier.id, adj);
+                format!(
+                    "It is {}'s turn. They may claim {n} {} this turn.",
+                    player.name,
+                    if n == 1 { "territory" } else { "territories" }
+                )
+            } else if let Some(player) = game.current_player() {
+                format!("It is {}'s turn.", player.name)
+            } else {
+                let count = game.players.len();
+                format!(
+                    "{count} {} · /claim",
+                    if count == 1 { "player" } else { "players" }
+                )
+            }
         }
         GamePhase::Setup => {
             if game.map_codename.is_empty() {

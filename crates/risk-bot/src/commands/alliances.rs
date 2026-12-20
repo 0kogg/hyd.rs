@@ -3,6 +3,7 @@ use risk_core::{AllianceStatus, EndReason, Feature};
 use risk_service::{sanitize_error_message, DEFAULT_BORDER_RGB};
 
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
+use crate::util::{format_player_bold, format_player_name};
 
 /// Form or request an alliance with another player.
 #[poise::command(slash_command, guild_only, aliases("accept"))]
@@ -69,13 +70,27 @@ pub async fn ally(
     .await?;
 
     if ev.end_reason == EndReason::AlliedVictory {
+        let a_lbl = format_player_bold(
+            &game,
+            ctx.cache(),
+            &ev.ally_leader.identifier.id,
+            &ev.ally_leader.name,
+        );
+        let b_lbl = format_player_bold(
+            &game,
+            ctx.cache(),
+            &ev.coally_leader.identifier.id,
+            &ev.coally_leader.name,
+        );
         ctx.data().service.delete_game(&gid, &cid)?;
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
         let png = ctx.data().service.render_game(game).await?;
         let embed = serenity::CreateEmbed::new()
             .color(DEFAULT_BORDER_RGB)
             .title("Allied Victory")
-            .description("All remaining players are allied!")
+            .description(format!(
+                "{a_lbl} and {b_lbl} have formed an alliance.\n\nAllied victory! The remaining players have won the game."
+            ))
             .image("attachment://map.png")
             .footer(serenity::CreateEmbedFooter::new("Thank you for playing!"));
         ctx.channel_id()
@@ -88,18 +103,37 @@ pub async fn ally(
             .await?;
     } else {
         ctx.data().service.save_game(&gid, &game)?;
-        let title = if ev.status == AllianceStatus::Complete {
-            "Alliance Formed"
-        } else {
-            "Alliance Request Sent"
+        let a_lbl = format_player_bold(
+            &game,
+            ctx.cache(),
+            &ev.ally_leader.identifier.id,
+            &ev.ally_leader.name,
+        );
+        let b_lbl = format_player_bold(
+            &game,
+            ctx.cache(),
+            &ev.coally_leader.identifier.id,
+            &ev.coally_leader.name,
+        );
+        let (title, desc) = match ev.status {
+            AllianceStatus::Complete => (
+                "Alliance Formed",
+                format!("{a_lbl} and {b_lbl} have formed an alliance."),
+            ),
+            AllianceStatus::Outgoing => (
+                "Alliance Request Sent",
+                format!("{a_lbl} has sent an alliance request to {b_lbl}."),
+            ),
+            AllianceStatus::Incoming => (
+                "Alliance Request Received",
+                format!("{a_lbl} has received an alliance request from {b_lbl}."),
+            ),
+            AllianceStatus::None => ("Alliance", format!("{a_lbl} and {b_lbl}")),
         };
         let embed = serenity::CreateEmbed::new()
             .color(DEFAULT_BORDER_RGB)
             .title(title)
-            .description(format!(
-                "**{}** and **{}**: {:?}",
-                ev.ally_leader.name, ev.coally_leader.name, ev.status
-            ))
+            .description(desc)
             .footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
         ctx.channel_id()
             .send_message(ctx.http(), serenity::CreateMessage::new().embed(embed))
@@ -180,6 +214,28 @@ pub async fn unally(
             .ephemeral(true),
     )
     .await?;
+    let a_lbl = format_player_bold(
+        &game,
+        ctx.cache(),
+        &ev.ally_leader.identifier.id,
+        &ev.ally_leader.name,
+    );
+    let b_lbl = format_player_bold(
+        &game,
+        ctx.cache(),
+        &ev.coally_leader.identifier.id,
+        &ev.coally_leader.name,
+    );
+    let desc = match prev {
+        AllianceStatus::Complete => format!("{a_lbl} and {b_lbl} have broken their alliance."),
+        AllianceStatus::Incoming => {
+            format!("{a_lbl} has rejected {b_lbl}'s alliance request.")
+        }
+        AllianceStatus::Outgoing => {
+            format!("{a_lbl} has cancelled their alliance request to {b_lbl}.")
+        }
+        AllianceStatus::None => format!("{a_lbl} and {b_lbl}"),
+    };
     ctx.channel_id()
         .send_message(
             ctx.http(),
@@ -187,10 +243,7 @@ pub async fn unally(
                 serenity::CreateEmbed::new()
                     .color(DEFAULT_BORDER_RGB)
                     .title(title)
-                    .description(format!(
-                        "**{}** ↔ **{}**",
-                        ev.ally_leader.name, ev.coally_leader.name
-                    ))
+                    .description(desc)
                     .footer(serenity::CreateEmbedFooter::new(&ctx.data().version)),
             ),
         )
@@ -255,8 +308,8 @@ pub async fn list(
     };
     let target_name = game
         .player(&target_id)
-        .map(|p| p.name.as_str())
-        .unwrap_or("Player");
+        .map(|p| format_player_name(&game, ctx.cache(), &p.identifier.id, &p.name))
+        .unwrap_or_else(|| "Player".to_owned());
 
     let mut complete = Vec::new();
     let mut outgoing = Vec::new();
@@ -267,8 +320,8 @@ pub async fn list(
         }
         let name = game
             .player(&other.leader_identifier.id)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Unknown".to_owned());
+            .map(|p| format_player_bold(&game, ctx.cache(), &p.identifier.id, &p.name))
+            .unwrap_or_else(|| "**Unknown**".to_owned());
         match game.alliance_status(&nation.identifier.id, &other.identifier.id) {
             AllianceStatus::Complete => complete.push(name),
             AllianceStatus::Outgoing => outgoing.push(name),

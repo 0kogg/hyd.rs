@@ -12,7 +12,9 @@ use risk_storage::{
 };
 
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
-use crate::util::{download_trusted_attachment, turn_spec_to_embed};
+use crate::util::{
+    annotate_turn_spec_handles, download_trusted_attachment, format_player_bold, turn_spec_to_embed,
+};
 
 #[derive(poise::ChoiceParameter)]
 pub enum PingServiceChoice {
@@ -134,6 +136,7 @@ pub async fn kick(
         .player(&leader_id)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "Player".to_owned());
+    let kicked_bold = format_player_bold(&game, ctx.cache(), &leader_id, &kicked_name);
 
     game.remove_player(&leader_id)?;
     let bundle = if !game.map_codename.is_empty() {
@@ -157,16 +160,17 @@ pub async fn kick(
         ctx.data().service.save_game(&gid, &game)?;
     }
 
-    let spec = build_turn_embed(
+    let mut spec = build_turn_embed(
         &game,
         bundle
             .as_ref()
             .map(|b| b.rkm.display_name.as_str())
             .unwrap_or(""),
         update_ev.as_ref(),
-        &risk_service::format_kick_summary(&kicked_name),
+        &format!("{kicked_bold} has been kicked from the game."),
         bundle.as_ref().map(|b| &b.adjacency),
     );
+    annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
     ctx.send(
         poise::CreateReply::default()
             .embed(make_success_embed(

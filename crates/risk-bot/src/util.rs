@@ -13,10 +13,12 @@ pub fn build_palette_preset(_paths: &DataPaths, preset: Option<&str>) -> LegacyP
 pub fn turn_spec_to_embed(spec: &TurnEmbedSpec) -> serenity::CreateEmbed {
     let mut embed = serenity::CreateEmbed::new()
         .color(spec.color_rgb)
-        .author(serenity::CreateEmbedAuthor::new(&spec.author))
         .title(&spec.title)
         .description(&spec.description)
         .footer(serenity::CreateEmbedFooter::new(&spec.footer));
+    if !spec.author.is_empty() {
+        embed = embed.author(serenity::CreateEmbedAuthor::new(&spec.author));
+    }
     if let Some(ref img) = spec.image_filename {
         embed = embed.image(format!("attachment://{img}"));
     }
@@ -73,4 +75,144 @@ pub fn parse_rkp_or_preset(
         return decode_any_palette_bytes(raw);
     }
     Ok(palette_preset(preset))
+}
+
+/// Escapes Discord markdown characters and bounds user-supplied names to 180 chars.
+pub fn escape_discord_md(value: &str) -> String {
+    let bounded = if value.chars().count() > 180 {
+        let prefix: String = value.chars().take(180).collect();
+        format!("{prefix}...")
+    } else {
+        value.to_owned()
+    };
+    let mut out = String::with_capacity(bounded.len());
+    for ch in bounded.chars() {
+        if matches!(ch, '\\' | '*' | '_' | '`' | '~' | '|') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Returns `discord_username` if `player_name` is a custom nickname differing from it.
+pub fn custom_handle_if_diff<'a>(player_name: &str, discord_username: &'a str) -> Option<&'a str> {
+    let u = discord_username.trim();
+    if u.is_empty() || player_name.trim().is_empty() {
+        return None;
+    }
+    if player_name.trim().eq_ignore_ascii_case(u) {
+        None
+    } else {
+        Some(u)
+    }
+}
+
+/// Resolves a player's Discord `@username` from saved game handles first, then the Serenity cache.
+pub fn lookup_player_handle(
+    game: &risk_core::Game,
+    cache: &serenity::Cache,
+    player_id: &str,
+) -> Option<String> {
+    if let Some(h) = game.player_handle(player_id) {
+        return Some(h.to_owned());
+    }
+    let uid = player_id.parse::<u64>().ok()?;
+    cache
+        .user(serenity::UserId::new(uid))
+        .map(|u| u.name.clone())
+}
+
+/// Formats `Nickname (@username)` or `username`.
+pub fn format_player_name(
+    game: &risk_core::Game,
+    cache: &serenity::Cache,
+    player_id: &str,
+    player_name: &str,
+) -> String {
+    if player_name.trim().is_empty() {
+        return "Someone".to_owned();
+    }
+    let safe_name = escape_discord_md(player_name);
+    match lookup_player_handle(game, cache, player_id)
+        .as_deref()
+        .and_then(|u| custom_handle_if_diff(player_name, u))
+    {
+        Some(handle) => format!("{safe_name} (@{})", escape_discord_md(handle)),
+        None => safe_name,
+    }
+}
+
+/// Formats `**Nickname** (@username)` or `**username**`.
+pub fn format_player_bold(
+    game: &risk_core::Game,
+    cache: &serenity::Cache,
+    player_id: &str,
+    player_name: &str,
+) -> String {
+    if player_name.trim().is_empty() {
+        return "**Someone**".to_owned();
+    }
+    let safe_name = escape_discord_md(player_name);
+    match lookup_player_handle(game, cache, player_id)
+        .as_deref()
+        .and_then(|u| custom_handle_if_diff(player_name, u))
+    {
+        Some(handle) => format!("**{safe_name}** (@{})", escape_discord_md(handle)),
+        None => format!("**{safe_name}**"),
+    }
+}
+
+/// Formats `**Nickname** (@username)` directly when the Discord username is already in hand.
+pub fn format_player_bold_direct(player_name: &str, discord_username: &str) -> String {
+    if player_name.trim().is_empty() {
+        return "**Someone**".to_owned();
+    }
+    let safe_name = escape_discord_md(player_name);
+    match custom_handle_if_diff(player_name, discord_username) {
+        Some(handle) => format!("**{safe_name}** (@{})", escape_discord_md(handle)),
+        None => format!("**{safe_name}**"),
+    }
+}
+
+/// Rewrites `**Name**`, titles, and turn footers in a `TurnEmbedSpec` to include `(@username)`.
+pub fn annotate_turn_spec_handles(
+    spec: &mut TurnEmbedSpec,
+    game: &risk_core::Game,
+    cache: &serenity::Cache,
+) {
+    for p in &game.players {
+        let Some(handle) = lookup_player_handle(game, cache, &p.identifier.id) else {
+            continue;
+        };
+        let Some(custom) = custom_handle_if_diff(&p.name, &handle) else {
+            continue;
+        };
+        let safe_handle = escape_discord_md(custom);
+        let safe_name = escape_discord_md(&p.name);
+
+        let bold_plain = format!("**{}**", p.name);
+        let bold_with = format!("**{safe_name}** (@{safe_handle})");
+        if spec.description.contains(&bold_plain) && !spec.description.contains(&bold_with) {
+            spec.description = spec.description.replace(&bold_plain, &bold_with);
+        }
+
+        let footer_plain = format!("It is {}'s turn.", p.name);
+        let footer_with = format!("It is {safe_name}'s turn (@{safe_handle}).");
+        if spec.footer.contains(&footer_plain) && !spec.footer.contains(&footer_with) {
+            spec.footer = spec.footer.replace(&footer_plain, &footer_with);
+        }
+
+        let turn_plain = format!("Turn: {}", p.name);
+        let turn_with = format!("Turn: {safe_name} (@{safe_handle})");
+        if spec.title.starts_with(&turn_plain) && !spec.title.starts_with(&turn_with) {
+            spec.title = spec.title.replacen(&turn_plain, &turn_with, 1);
+        }
+
+        let vic_plain = format!("Victory: {}", p.name);
+        let vic_with = format!("Victory: {safe_name} (@{safe_handle})");
+        if spec.title == vic_plain {
+            spec.title = vic_with;
+        }
+    }
 }

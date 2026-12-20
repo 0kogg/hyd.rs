@@ -302,6 +302,33 @@ impl Game {
         }
     }
 
+    /// Records a player's Discord `@username` in `extra["handles"]` (used for `Nickname (@username)`).
+    pub fn set_player_handle(&mut self, player_id: &str, handle: &str) {
+        let trimmed = handle.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let map = self
+            .extra
+            .entry("handles".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let serde_json::Value::Object(obj) = map {
+            obj.insert(
+                player_id.to_owned(),
+                serde_json::Value::String(trimmed.to_owned()),
+            );
+        }
+    }
+
+    /// Returns a player's recorded Discord `@username` if stored.
+    pub fn player_handle(&self, player_id: &str) -> Option<&str> {
+        self.extra
+            .get("handles")
+            .and_then(|v| v.as_object())
+            .and_then(|obj| obj.get(player_id))
+            .and_then(|v| v.as_str())
+    }
+
     /// Full end-of-turn `Campaign` tick (supply collapse, income, settlement growth, events).
     pub fn tick_nation_campaign_turn(
         &mut self,

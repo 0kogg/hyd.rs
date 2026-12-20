@@ -9,7 +9,8 @@ use risk_service::{
 use crate::commands::general::ModeChoice;
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
-    download_trusted_attachment, parse_rkp_or_preset, should_mention_on_turn, turn_spec_to_embed,
+    annotate_turn_spec_handles, download_trusted_attachment, format_player_bold_direct,
+    parse_rkp_or_preset, should_mention_on_turn, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -233,11 +234,7 @@ pub async fn join(
     let (gid, cid) = guild_and_channel(ctx)?;
     let display_name = match player_name.filter(|s| !s.trim().is_empty()) {
         Some(n) => n,
-        None => ctx
-            .author_member()
-            .await
-            .map(|m| m.display_name().to_owned())
-            .unwrap_or_else(|| ctx.author().name.clone()),
+        None => ctx.author().name.clone(),
     };
 
     let lock = ctx.data().service.game_lock(&gid, &cid);
@@ -263,6 +260,7 @@ pub async fn join(
     };
 
     let uid = ctx.author().id.get().to_string();
+    let discord_username = ctx.author().name.clone();
     if let Err(e) = game.add_player(&uid, &display_name) {
         ctx.send(
             poise::CreateReply::default()
@@ -272,6 +270,7 @@ pub async fn join(
         .await?;
         return Ok(());
     }
+    game.set_player_handle(&uid, &discord_username);
     if let Err(e) = game.create_nation(&chosen, &uid) {
         ctx.send(
             poise::CreateReply::default()
@@ -297,7 +296,8 @@ pub async fn join(
         .color(chosen.argb() & 0x00FF_FFFF)
         .title("Join")
         .description(format!(
-            "{display_name} has joined the game as **{}**.",
+            "{} has joined the game as **{}**.",
+            format_player_bold_direct(&display_name, &discord_username),
             chosen.name
         ))
         .footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
@@ -465,13 +465,14 @@ pub async fn start(
     ctx.data().service.save_game(&gid, &game)?;
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let png = ctx.data().service.render_game(game.clone()).await?;
-    let spec = build_turn_embed(
+    let mut spec = build_turn_embed(
         &game,
         &bundle.rkm.display_name,
         None,
         &risk_service::format_start_summary(turn_order),
         Some(&bundle.adjacency),
     );
+    annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
     ctx.send(
         poise::CreateReply::default()
