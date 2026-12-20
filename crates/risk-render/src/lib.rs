@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use image::RgbaImage;
 use risk_core::{Feature, Game, TerritoryType};
-use risk_map::RkmMetadata;
+use risk_map::{Biome, RkmMetadata};
 
 pub use campaign_icons::{draw_campaign_icons, draw_campaign_rails};
 
@@ -44,6 +44,20 @@ pub fn render_game_png(
     )
 }
 
+/// Returns a subtle cartographic tint color for unclaimed land in `Campaign` games,
+/// keeping strong contrast against dark brown (`#744F28`) territory labels.
+/// `Biome::Plains` returns `None` so it uses the map's natural parchment base.
+pub fn biome_tint_rgba(biome: Biome) -> Option<[u8; 4]> {
+    match biome {
+        Biome::Plains => None,
+        Biome::Forest => Some([180, 210, 172, 255]),
+        Biome::Hills => Some([216, 202, 164, 255]),
+        Biome::Mountain => Some([176, 182, 196, 255]),
+        Biome::Desert => Some([242, 214, 158, 255]),
+        Biome::Urban => Some([224, 192, 198, 255]),
+    }
+}
+
 /// Renders a game map snapshot, drawing a subtle diagonal hatch on unsupplied `Campaign` tiles.
 pub fn render_game_png_with_supply(
     game: &Game,
@@ -54,7 +68,47 @@ pub fn render_game_png_with_supply(
     typo: &mut TypographyEngine,
     unsupplied: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Vec<u8>, RenderError> {
+    render_game_png_with_campaign(
+        game,
+        map_display_name,
+        template,
+        metadata,
+        capital_mask,
+        typo,
+        unsupplied,
+        None,
+    )
+}
+
+/// Renders a game map snapshot with optional `Campaign` unsupplied hatch and unclaimed biome tints.
+#[allow(clippy::too_many_arguments)]
+pub fn render_game_png_with_campaign(
+    game: &Game,
+    map_display_name: &str,
+    template: &MapRenderTemplate,
+    metadata: &RkmMetadata,
+    capital_mask: Option<&CapitalMask>,
+    typo: &mut TypographyEngine,
+    unsupplied: Option<&std::collections::BTreeSet<String>>,
+    biomes: Option<&HashMap<String, Biome>>,
+) -> Result<Vec<u8>, RenderError> {
     let mut rgba = template.new_base_buffer();
+
+    if let Some(map_biomes) = biomes {
+        let claimed: std::collections::HashSet<&str> = game
+            .claims
+            .iter()
+            .map(|c| c.territory.identity.raw_value.as_str())
+            .collect();
+        for (tid, &biome) in map_biomes {
+            if claimed.contains(tid.as_str()) || !template.has_territory(tid) {
+                continue;
+            }
+            if let Some(tint) = biome_tint_rgba(biome) {
+                template.fill_territory(&mut rgba, tid, tint);
+            }
+        }
+    }
 
     let mut nation_colors: HashMap<&str, ([u8; 4], [u8; 4])> =
         HashMap::with_capacity(game.nations.len());
@@ -332,7 +386,17 @@ mod tests {
         unsupplied.insert("11F".to_owned());
 
         let mut typo = TypographyEngine::new(&root.join("res/font"));
-        let png = render_game_png_with_supply(
+        let europe_rsm = risk_map::decode_rsm(
+            &std::fs::read(root.join("heydan-rs/res/maps/europe.rsm")).unwrap(),
+        )
+        .expect("decode europe.rsm");
+        let biomes: HashMap<String, Biome> = europe_rsm
+            .manifest
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.biome))
+            .collect();
+        let png = render_game_png_with_campaign(
             &game,
             &rkm.display_name,
             &template,
@@ -340,6 +404,7 @@ mod tests {
             None,
             &mut typo,
             Some(&unsupplied),
+            Some(&biomes),
         )
         .expect("render campaign");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -347,5 +412,82 @@ mod tests {
         let out_dir = root.join("heydan-rs/spike-out");
         let _ = std::fs::create_dir_all(&out_dir);
         let _ = std::fs::write(out_dir.join("campaign-europe.png"), &png);
+    }
+
+    #[test]
+    fn decodes_all_bundled_rsm_maps_with_real_biomes_and_renders_previews() {
+        let root = repo_root();
+        let maps_dir = root.join("heydan-rs/res/maps");
+        let out_dir = root.join("heydan-rs/spike-out");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let mut typo = TypographyEngine::new(&root.join("heydan-rs/res/font"));
+        let mut count = 0usize;
+
+        for entry in std::fs::read_dir(&maps_dir)
+            .expect("read maps dir")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rsm") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap()
+                .to_owned();
+            let bytes = std::fs::read(&path).expect("read rsm");
+            let rsm = risk_map::decode_rsm(&bytes).unwrap_or_else(|e| panic!("{stem}: {e}"));
+            let non_plains = rsm
+                .manifest
+                .nodes
+                .iter()
+                .filter(|n| n.biome != Biome::Plains)
+                .count();
+            assert!(non_plains > 0, "{stem} should have real non-plains biomes");
+            count += 1;
+
+            if matches!(
+                stem.as_str(),
+                "north-america" | "mediterranean" | "four-nations" | "taiwan"
+            ) {
+                let rkm = rsm.to_rkm_map();
+                let template = MapRenderTemplate::build(&rkm).expect("template");
+                let meta_path = maps_dir.join("metadata").join(format!("{stem}.json"));
+                let meta: RkmMetadata =
+                    serde_json::from_slice(&std::fs::read(meta_path).expect("meta"))
+                        .expect("parse meta");
+                let biomes: HashMap<String, Biome> = rsm
+                    .manifest
+                    .nodes
+                    .iter()
+                    .map(|n| (n.id.clone(), n.biome))
+                    .collect();
+                let game = Game::new(
+                    "preview",
+                    risk_core::GameMode::Conquest,
+                    risk_core::GameConstants::default(),
+                    risk_core::palette_preset(None),
+                    vec![risk_core::LegacyFeatureFlag {
+                        feature: Feature::Campaign,
+                        enabled: true,
+                    }],
+                )
+                .unwrap();
+                let png = render_game_png_with_campaign(
+                    &game,
+                    &rkm.display_name,
+                    &template,
+                    &meta,
+                    None,
+                    &mut typo,
+                    None,
+                    Some(&biomes),
+                )
+                .expect("render preview");
+                let _ = std::fs::write(out_dir.join(format!("biome-{stem}.png")), &png);
+            }
+        }
+        assert_eq!(count, 17, "expected all 17 bundled .rsm maps");
     }
 }

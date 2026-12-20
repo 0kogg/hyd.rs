@@ -95,6 +95,11 @@ pub async fn help(
             "03 · Configure",
             "`/services` turn reminders · `/config` server settings\n`/help mode:[name]` game-mode rules",
             false,
+        )
+        .field(
+            "04 · Campaign (optional feature)",
+            "Enable with `/create features:campaign`\n`/campaign` economy & supply · `/build` towns, forts, factories, rails · `/strike` bombing\nTerrain defense: forest +1 · urban +1 · hills +2 · mountain +3 (cap d10)",
+            false,
         );
 
     if let Some(m) = mode {

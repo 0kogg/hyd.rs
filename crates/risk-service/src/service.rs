@@ -7,7 +7,9 @@ use risk_core::{compute_all_unsupplied_with_campaign, Feature, Game, LegacySave}
 use risk_map::{
     decode_any_map, read_any_display_name, AdjacencyTable, AnyMap, Biome, RkmMap, RkmMetadata,
 };
-use risk_render::{render_game_png_with_supply, CapitalMask, MapRenderTemplate, TypographyEngine};
+use risk_render::{
+    render_game_png_with_campaign, CapitalMask, MapRenderTemplate, TypographyEngine,
+};
 use risk_storage::{read_json, write_json_atomic, DataPaths, StorageError};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
@@ -183,16 +185,19 @@ impl GameService {
                 let mut typo_guard = typo
                     .lock()
                     .map_err(|_| "typography mutex poisoned".to_owned())?;
-                let unsupplied = if game.is_feature_enabled(Feature::Campaign) {
-                    Some(compute_all_unsupplied_with_campaign(
-                        &game.claims,
-                        &bundle.adjacency,
-                        Some(&game.campaign),
-                    ))
+                let (unsupplied, biomes) = if game.is_feature_enabled(Feature::Campaign) {
+                    (
+                        Some(compute_all_unsupplied_with_campaign(
+                            &game.claims,
+                            &bundle.adjacency,
+                            Some(&game.campaign),
+                        )),
+                        Some(&bundle.biomes),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
-                render_game_png_with_supply(
+                render_game_png_with_campaign(
                     &game,
                     &bundle.rkm.display_name,
                     &bundle.template,
@@ -200,6 +205,7 @@ impl GameService {
                     mask.as_deref(),
                     &mut typo_guard,
                     unsupplied.as_ref(),
+                    biomes,
                 )
                 .map_err(|e| e.to_string())
             })
