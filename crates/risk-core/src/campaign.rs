@@ -25,6 +25,15 @@ pub const RAIL_MANPOWER_COST: u32 = 5;
 pub const TOWN_FUNDS_COST: u32 = 6;
 pub const CITY_FUNDS_COST: u32 = 10;
 pub const METROPOLIS_FUNDS_COST: u32 = 16;
+/// Research Center upgrade costs (`Lv2`, `Lv3` Nuclear Silo) and silo upkeep.
+pub const RESEARCH_LV2_FUNDS_COST: u32 = 14;
+pub const RESEARCH_LV3_FUNDS_COST: u32 = 18;
+pub const SILO_UPKEEP_PER_TURN: u32 = 3;
+/// Nuclear weapon launch costs.
+pub const NUKE_BOMBER_FUNDS_COST: u32 = 22;
+pub const NUKE_BOMBER_MANPOWER_COST: u32 = 15;
+pub const NUKE_MISSILE_FUNDS_COST: u32 = 34;
+pub const NUKE_MISSILE_MANPOWER_COST: u32 = 20;
 
 /// Settlement tier on a territory (`Town` -> `City` -> `Metropolis`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -112,6 +121,9 @@ pub enum BuildingKind {
     Fort,
     Airport,
     AntiAir,
+    CommandPost,
+    RepairDepot,
+    ResearchCenter,
 }
 
 impl BuildingKind {
@@ -121,6 +133,21 @@ impl BuildingKind {
             Self::Fort => "Fort",
             Self::Airport => "Airport",
             Self::AntiAir => "Anti-Air",
+            Self::CommandPost => "Command Post",
+            Self::RepairDepot => "Repair Depot",
+            Self::ResearchCenter => "Research Center",
+        }
+    }
+
+    pub fn display_with_level(self, level: u8) -> String {
+        if self == Self::ResearchCenter {
+            if level >= 3 {
+                "Nuclear Silo (Lv3)".to_owned()
+            } else {
+                format!("Research Center (Lv{})", level.max(1))
+            }
+        } else {
+            self.as_str().to_owned()
         }
     }
 
@@ -130,6 +157,9 @@ impl BuildingKind {
             Self::Fort => 10,
             Self::Airport => 16,
             Self::AntiAir => 12,
+            Self::CommandPost => 8,
+            Self::RepairDepot => 10,
+            Self::ResearchCenter => 14,
         }
     }
 
@@ -139,12 +169,33 @@ impl BuildingKind {
             Self::Fort => 15,
             Self::Airport => 10,
             Self::AntiAir => 10,
+            Self::CommandPost => 8,
+            Self::RepairDepot => 8,
+            Self::ResearchCenter => 12,
         }
     }
 
     /// Repair cost is 50% of construction funds cost.
     pub fn repair_cost(self) -> u32 {
         self.funds_cost() / 2
+    }
+
+    /// Salvage/demolish refund is 50% of construction funds cost.
+    pub fn demolish_refund(self) -> u32 {
+        self.funds_cost() / 2
+    }
+
+    /// Next upgrade cost for multi-level buildings (`ResearchCenter` Lv1 -> Lv2 -> Lv3 Silo).
+    pub fn upgrade_cost(self, current_level: u8) -> Option<u32> {
+        if self == Self::ResearchCenter {
+            match current_level {
+                0 | 1 => Some(RESEARCH_LV2_FUNDS_COST),
+                2 => Some(RESEARCH_LV3_FUNDS_COST),
+                _ => None,
+            }
+        } else {
+            None
+        }
     }
 }
 
@@ -403,6 +454,8 @@ pub fn compute_all_unsupplied_with_campaign(
 pub struct CampaignTurnReport {
     pub collapsed: Vec<String>,
     pub upgraded_settlements: Vec<(String, SettlementTier)>,
+    pub auto_repaired: Vec<String>,
+    pub upkeep_paid: u32,
     pub income_gained: u32,
     pub event_note: Option<String>,
 }
@@ -460,20 +513,63 @@ pub fn tick_nation_campaign_turn(
 ) -> CampaignTurnReport {
     let collapsed = tick_nation_supply(nation_id, claims, state, adjacency);
 
-    // Economy payout + manpower refresh.
+    // Economy payout + manpower refresh + silo upkeep.
     let income = state.calc_income(nation_id, claims);
     let manpower = state.calc_manpower(nation_id, claims);
-    let econ = state.economy_mut(nation_id);
-    econ.funds = econ.funds.saturating_add(income);
-    econ.manpower = manpower;
-    econ.bombing_penalty_turns = econ.bombing_penalty_turns.saturating_sub(1);
-
-    // Advance settlement auto-upgrade timers on owned tiles.
     let owned: BTreeSet<String> = claims
         .iter()
         .filter(|c| c.identifier.id == nation_id)
         .map(|c| c.territory.identity.raw_value.clone())
         .collect();
+    let silo_count = owned
+        .iter()
+        .filter(|tid| {
+            state.buildings.get(*tid).is_some_and(|b| {
+                !b.damaged && b.kind == BuildingKind::ResearchCenter && b.level >= 3
+            })
+        })
+        .count() as u32;
+    let upkeep = silo_count.saturating_mul(SILO_UPKEEP_PER_TURN);
+    let econ = state.economy_mut(nation_id);
+    econ.funds = econ.funds.saturating_add(income);
+    let upkeep_paid = upkeep.min(econ.funds);
+    econ.funds = econ.funds.saturating_sub(upkeep_paid);
+    econ.manpower = manpower;
+    econ.bombing_penalty_turns = econ.bombing_penalty_turns.saturating_sub(1);
+
+    // Repair Depot auto-repair: each undamaged depot repairs 1 damaged building on self or neighbor.
+    let depots: Vec<String> = owned
+        .iter()
+        .filter(|tid| {
+            state
+                .buildings
+                .get(*tid)
+                .is_some_and(|b| !b.damaged && b.kind == BuildingKind::RepairDepot)
+        })
+        .cloned()
+        .collect();
+    let mut auto_repaired = Vec::new();
+    for depot_tid in depots {
+        let mut target: Option<String> = None;
+        if state.buildings.get(&depot_tid).is_some_and(|b| b.damaged) {
+            target = Some(depot_tid.clone());
+        } else if let Some(neighbors) = adjacency.neighbors(&depot_tid) {
+            for nb in neighbors {
+                if owned.contains(nb) && state.buildings.get(nb).is_some_and(|b| b.damaged) {
+                    target = Some(nb.clone());
+                    break;
+                }
+            }
+        }
+        if let Some(tid) = target {
+            if let Some(b) = state.buildings.get_mut(&tid) {
+                b.damaged = false;
+                auto_repaired.push(tid);
+            }
+        }
+    }
+
+    // Advance settlement auto-upgrade timers on owned tiles.
     let mut upgraded_settlements = Vec::new();
     for tid in &owned {
         if let Some(s) = state.settlements.get_mut(tid) {
@@ -510,13 +606,15 @@ pub fn tick_nation_campaign_turn(
     CampaignTurnReport {
         collapsed,
         upgraded_settlements,
+        auto_repaired,
+        upkeep_paid,
         income_gained: income,
         event_note,
     }
 }
 
 /// Applies capture side effects on a territory (`settlement` degrades 1 tier, building becomes
-/// damaged instead of disappearing, disconnected timer resets).
+/// damaged instead of disappearing, multi-level buildings degrade 1 level, disconnected timer resets).
 pub fn on_territory_captured(state: &mut CampaignState, territory_id: &str) {
     state.disconnected_turns.remove(territory_id);
     if let Some(s) = state.settlements.get_mut(territory_id) {
@@ -525,7 +623,335 @@ pub fn on_territory_captured(state: &mut CampaignState, territory_id: &str) {
     }
     if let Some(b) = state.buildings.get_mut(territory_id) {
         b.damaged = true;
+        if b.level > 1 {
+            b.level -= 1;
+        }
     }
+}
+
+/// Demolishes/salvages a building on `territory_id`, refunding 50% of its construction funds cost.
+pub fn demolish_building(
+    state: &mut CampaignState,
+    nation_id: &str,
+    territory_id: &str,
+    claims: &[LegacyClaim],
+) -> Result<(BuildingKind, u32), String> {
+    let owns = claims
+        .iter()
+        .any(|c| c.identifier.id == nation_id && c.territory.identity.raw_value == territory_id);
+    if !owns {
+        return Err(format!("You do not own territory `{territory_id}`."));
+    }
+    let Some(removed) = state.buildings.remove(territory_id) else {
+        return Err(format!("`{territory_id}` has no building to demolish."));
+    };
+    let refund = removed.kind.demolish_refund();
+    let econ = state.economy_mut(nation_id);
+    econ.funds = econ.funds.saturating_add(refund);
+    Ok((removed.kind, refund))
+}
+
+/// Repairs every damaged building owned by `nation_id` in one action.
+pub fn repair_all_buildings(
+    state: &mut CampaignState,
+    nation_id: &str,
+    claims: &[LegacyClaim],
+) -> Result<(usize, u32), String> {
+    let owned: BTreeSet<&str> = claims
+        .iter()
+        .filter(|c| c.identifier.id == nation_id)
+        .map(|c| c.territory.identity.raw_value.as_str())
+        .collect();
+    let targets: Vec<String> = state
+        .buildings
+        .iter()
+        .filter(|(tid, b)| b.damaged && owned.contains(tid.as_str()))
+        .map(|(tid, _)| tid.clone())
+        .collect();
+    if targets.is_empty() {
+        return Err("You have no damaged buildings to repair.".to_owned());
+    }
+    let total_cost: u32 = targets
+        .iter()
+        .filter_map(|tid| state.buildings.get(tid))
+        .map(|b| b.kind.repair_cost())
+        .sum();
+    let funds = state.economy_mut(nation_id).funds;
+    if funds < total_cost {
+        return Err(format!(
+            "Need {total_cost} funds to repair {} building(s) (you have {funds}).",
+            targets.len()
+        ));
+    }
+    state.economy_mut(nation_id).funds -= total_cost;
+    for tid in &targets {
+        if let Some(b) = state.buildings.get_mut(tid) {
+            b.damaged = false;
+        }
+    }
+    Ok((targets.len(), total_cost))
+}
+
+/// Upgrades a multi-level building (currently `ResearchCenter` Lv1 -> Lv2 -> Lv3 Nuclear Silo).
+pub fn upgrade_building(
+    state: &mut CampaignState,
+    nation_id: &str,
+    territory_id: &str,
+    claims: &[LegacyClaim],
+) -> Result<(BuildingKind, u8, u32), String> {
+    let owns = claims
+        .iter()
+        .any(|c| c.identifier.id == nation_id && c.territory.identity.raw_value == territory_id);
+    if !owns {
+        return Err(format!("You do not own territory `{territory_id}`."));
+    }
+    let Some(cur) = state.buildings.get(territory_id).cloned() else {
+        return Err(format!("`{territory_id}` has no building to upgrade."));
+    };
+    if cur.damaged {
+        return Err(format!(
+            "Repair the {} at `{territory_id}` before upgrading it.",
+            cur.kind.as_str()
+        ));
+    }
+    let Some(cost) = cur.kind.upgrade_cost(cur.level) else {
+        return Err(format!(
+            "{} at `{territory_id}` cannot be upgraded further.",
+            cur.kind.display_with_level(cur.level)
+        ));
+    };
+    let funds = state.economy_mut(nation_id).funds;
+    if funds < cost {
+        return Err(format!("Need {cost} funds to upgrade (you have {funds})."));
+    }
+    let next_level = cur.level.max(1) + 1;
+    state.economy_mut(nation_id).funds -= cost;
+    if let Some(b) = state.buildings.get_mut(territory_id) {
+        b.level = next_level;
+    }
+    Ok((cur.kind, next_level, cost))
+}
+
+/// Nuclear weapon delivery tier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum NukeTier {
+    Bomber,
+    Missile,
+}
+
+impl NukeTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bomber => "Nuclear Bomber",
+            Self::Missile => "Nuclear Missile",
+        }
+    }
+
+    pub fn funds_cost(self) -> u32 {
+        match self {
+            Self::Bomber => NUKE_BOMBER_FUNDS_COST,
+            Self::Missile => NUKE_MISSILE_FUNDS_COST,
+        }
+    }
+
+    pub fn manpower_cost(self) -> u32 {
+        match self {
+            Self::Bomber => NUKE_BOMBER_MANPOWER_COST,
+            Self::Missile => NUKE_MISSILE_MANPOWER_COST,
+        }
+    }
+}
+
+/// Result of launching a nuclear strike against an enemy territory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NukeOutcome {
+    Intercepted,
+    Detonated {
+        target: String,
+        affected: Vec<String>,
+        effects: Vec<String>,
+        claim_penalty: u8,
+    },
+}
+
+/// Checks whether `defender_nation_id` has AA/Silo air-defense coverage over `target_tid`.
+fn has_air_defense(
+    defender_nation_id: &str,
+    target_tid: &str,
+    claims: &[LegacyClaim],
+    state: &CampaignState,
+    adjacency: &AdjacencyTable,
+) -> bool {
+    let is_shield = |tid: &str| {
+        state.buildings.get(tid).is_some_and(|b| {
+            !b.damaged
+                && (b.kind == BuildingKind::AntiAir
+                    || (b.kind == BuildingKind::ResearchCenter && b.level >= 3))
+        })
+    };
+    if is_shield(target_tid) {
+        return true;
+    }
+    if let Some(neighbors) = adjacency.neighbors(target_tid) {
+        for nb in neighbors {
+            let is_def_tile = claims.iter().any(|c| {
+                c.territory.identity.raw_value == *nb && c.identifier.id == defender_nation_id
+            });
+            if is_def_tile && is_shield(nb) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Executes a Tier 1 (`Bomber`) or Tier 2 (`Missile`) nuclear strike.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_nuclear_strike(
+    attacker_nation_id: &str,
+    defender_nation_id: &str,
+    target_tid: &str,
+    tier: NukeTier,
+    claims: &[LegacyClaim],
+    state: &mut CampaignState,
+    adjacency: &AdjacencyTable,
+    rng: &mut impl Rng,
+) -> Result<NukeOutcome, String> {
+    if attacker_nation_id == defender_nation_id {
+        return Err("You cannot nuke your own territory.".to_owned());
+    }
+    let owner_ok = claims.iter().any(|c| {
+        c.territory.identity.raw_value == target_tid && c.identifier.id == defender_nation_id
+    });
+    if !owner_ok {
+        return Err("Target territory is not owned by an enemy.".to_owned());
+    }
+
+    let attacker_owned: BTreeSet<&str> = claims
+        .iter()
+        .filter(|c| c.identifier.id == attacker_nation_id)
+        .map(|c| c.territory.identity.raw_value.as_str())
+        .collect();
+    let has_prereq = match tier {
+        NukeTier::Bomber => state.buildings.iter().any(|(tid, b)| {
+            !b.damaged
+                && attacker_owned.contains(tid.as_str())
+                && ((b.kind == BuildingKind::ResearchCenter && b.level >= 2)
+                    || b.kind == BuildingKind::Airport)
+        }),
+        NukeTier::Missile => state.buildings.iter().any(|(tid, b)| {
+            !b.damaged
+                && attacker_owned.contains(tid.as_str())
+                && b.kind == BuildingKind::ResearchCenter
+                && b.level >= 3
+        }),
+    };
+    if !has_prereq {
+        return Err(match tier {
+            NukeTier::Bomber => {
+                "Nuclear Bomber requires an undamaged Research Center (Lv2+) or Airport.".to_owned()
+            }
+            NukeTier::Missile => {
+                "Nuclear Missile requires an undamaged Nuclear Silo (Research Center Lv3)."
+                    .to_owned()
+            }
+        });
+    }
+
+    let f_cost = tier.funds_cost();
+    let m_cost = tier.manpower_cost();
+    let econ = state.economy_mut(attacker_nation_id);
+    if econ.funds < f_cost {
+        return Err(format!(
+            "Not enough funds (need {f_cost}, have {}).",
+            econ.funds
+        ));
+    }
+    if econ.manpower < m_cost {
+        return Err(format!(
+            "Not enough manpower (need {m_cost}, have {}).",
+            econ.manpower
+        ));
+    }
+    econ.funds -= f_cost;
+    econ.manpower -= m_cost;
+
+    let aa_shielded = has_air_defense(defender_nation_id, target_tid, claims, state, adjacency);
+    let hit_chance = match (tier, aa_shielded) {
+        (NukeTier::Bomber, true) => 35u32,
+        (NukeTier::Bomber, false) => 80u32,
+        (NukeTier::Missile, true) => 85u32,
+        (NukeTier::Missile, false) => 100u32,
+    };
+    if hit_chance < 100 && rng.gen_range(0..100u32) >= hit_chance {
+        return Ok(NukeOutcome::Intercepted);
+    }
+
+    // Collect blast zone tiles deterministically (target + adjacent defender tiles).
+    let mut splash: Vec<String> = adjacency
+        .neighbors(target_tid)
+        .into_iter()
+        .flatten()
+        .filter(|nb| {
+            claims.iter().any(|c| {
+                c.territory.identity.raw_value == **nb && c.identifier.id == defender_nation_id
+            })
+        })
+        .cloned()
+        .collect();
+    splash.sort();
+    if tier == NukeTier::Bomber {
+        splash.truncate(2);
+    }
+    let mut affected = vec![target_tid.to_owned()];
+    affected.extend(splash);
+
+    let mut effects = Vec::new();
+    for (idx, tid) in affected.iter().enumerate() {
+        let mut tile_notes = Vec::new();
+        if let Some(b) = state.buildings.get_mut(tid) {
+            let mut changed = false;
+            if !b.damaged {
+                b.damaged = true;
+                changed = true;
+            }
+            if idx == 0 && b.kind == BuildingKind::ResearchCenter && b.level > 1 {
+                b.level -= 1;
+                changed = true;
+            }
+            if changed {
+                tile_notes.push(format!("{} hit", b.kind.display_with_level(b.level)));
+            }
+        }
+        if let Some(s) = state.settlements.get_mut(tid) {
+            let prev = s.tier;
+            s.tier = s.tier.degrade();
+            s.turns_held = 0;
+            if s.tier != prev {
+                tile_notes.push(format!("{} -> {}", prev.as_str(), s.tier.as_str()));
+            }
+        }
+        if !tile_notes.is_empty() {
+            effects.push(format!("`{tid}` ({})", tile_notes.join(", ")));
+        }
+    }
+
+    let penalty = match tier {
+        NukeTier::Bomber => 1u8,
+        NukeTier::Missile => 2u8,
+    };
+    let def_econ = state.economy_mut(defender_nation_id);
+    def_econ.bombing_penalty_turns = def_econ
+        .bombing_penalty_turns
+        .saturating_add(penalty)
+        .min(3);
+
+    Ok(NukeOutcome::Detonated {
+        target: target_tid.to_owned(),
+        affected,
+        effects,
+        claim_penalty: penalty,
+    })
 }
 
 /// Result of launching a bombing strike against an enemy territory.
@@ -577,29 +1003,8 @@ pub fn execute_bombing_strike(
     econ.funds -= BOMBER_FUNDS_COST;
     econ.manpower -= BOMBER_MANPOWER_COST;
 
-    // Check AA shield on target or any adjacent defender tile.
-    let mut aa_shielded = state
-        .buildings
-        .get(target_tid)
-        .is_some_and(|b| !b.damaged && b.kind == BuildingKind::AntiAir);
-    if !aa_shielded {
-        if let Some(neighbors) = adjacency.neighbors(target_tid) {
-            for nb in neighbors {
-                let is_def_tile = claims.iter().any(|c| {
-                    c.territory.identity.raw_value == *nb && c.identifier.id == defender_nation_id
-                });
-                if is_def_tile
-                    && state
-                        .buildings
-                        .get(nb)
-                        .is_some_and(|b| !b.damaged && b.kind == BuildingKind::AntiAir)
-                {
-                    aa_shielded = true;
-                    break;
-                }
-            }
-        }
-    }
+    // Check AA or Lv3 Silo shield on target or any adjacent defender tile.
+    let aa_shielded = has_air_defense(defender_nation_id, target_tid, claims, state, adjacency);
 
     let hit_chance = if aa_shielded { 35u32 } else { 80u32 };
     if rng.gen_range(0..100u32) >= hit_chance {
@@ -691,12 +1096,34 @@ impl AttackResolver for CampaignAttack<'_> {
         let mut defense_sides: u32 = 6;
         let mut has_supplied_attacker = false;
         let mut adjacent_fort = false;
+        let mut has_command_post = false;
 
         for neighbor in neighbors {
             if let Some(&(owner, ttype)) = claim_by_territory.get(neighbor.as_str()) {
                 if owner == attacker_id {
                     if !self.unsupplied.contains(neighbor) {
                         has_supplied_attacker = true;
+                    }
+                    if self
+                        .state
+                        .buildings
+                        .get(neighbor)
+                        .is_some_and(|b| !b.damaged && b.kind == BuildingKind::CommandPost)
+                    {
+                        has_command_post = true;
+                    } else if let Some(n2s) = adjacency.neighbors(neighbor) {
+                        for n2 in n2s {
+                            if claim_by_territory
+                                .get(n2.as_str())
+                                .is_some_and(|&(o, _)| o == attacker_id)
+                                && self.state.buildings.get(n2).is_some_and(|b| {
+                                    !b.damaged && b.kind == BuildingKind::CommandPost
+                                })
+                            {
+                                has_command_post = true;
+                                break;
+                            }
+                        }
                     }
                     if ttype == TerritoryType::Capital {
                         attack_rolls += 1 + constants.capital_attack_bonus;
@@ -759,6 +1186,9 @@ impl AttackResolver for CampaignAttack<'_> {
             .map(|e| e.manpower)
             .unwrap_or(10);
         if atk_mp * 2 >= def_mp * 3 && atk_mp > def_mp {
+            attack_sides = attack_sides.saturating_add(1).min(MAX_ATTACK_SIDES);
+        }
+        if has_command_post {
             attack_sides = attack_sides.saturating_add(1).min(MAX_ATTACK_SIDES);
         }
 

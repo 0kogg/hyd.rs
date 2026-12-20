@@ -577,11 +577,29 @@ impl Game {
             .filter(|n| n.leader_identifier.id == player_id)
             .map(|n| n.identifier.id.clone())
             .collect();
+        let removed_tiles: HashSet<String> = self
+            .claims
+            .iter()
+            .filter(|c| removed_nations.contains(&c.identifier.id))
+            .map(|c| c.territory.identity.raw_value.clone())
+            .collect();
         self.claims
             .retain(|c| !removed_nations.contains(&c.identifier.id));
         self.alliances.retain(|a| {
             !removed_nations.contains(&a.ally.id) && !removed_nations.contains(&a.coally.id)
         });
+        for tid in &removed_tiles {
+            self.campaign.settlements.remove(tid);
+            self.campaign.buildings.remove(tid);
+            self.campaign.disconnected_turns.remove(tid);
+            self.campaign.protected_territories.remove(tid);
+        }
+        self.campaign
+            .rails
+            .retain(|(a, b)| !removed_tiles.contains(a) && !removed_tiles.contains(b));
+        for nid in &removed_nations {
+            self.campaign.economy.remove(nid);
+        }
         self.nations.retain(|n| n.leader_identifier.id != player_id);
         self.players.retain(|p| p.identifier.id != player_id);
         Ok(())
@@ -915,12 +933,38 @@ impl Game {
                     ));
                 }
 
-                // Deduplicate preserving deterministic order.
+                let campaign_enabled = self.is_feature_enabled(Feature::Campaign);
+
+                // In Campaign mode, allow repeating enemy-owned tiles for concentrated attacks;
+                // unclaimed duplicates are rejected and classic mode deduplicates as in Java.
                 let mut seen = HashSet::new();
                 let mut targets: Vec<String> = Vec::with_capacity(territories.len());
-                for t in territories {
-                    if seen.insert(t.clone()) {
+                if campaign_enabled {
+                    let mut dup_unclaimed = Vec::new();
+                    for t in territories {
+                        let is_new = seen.insert(t.clone());
+                        if !is_new {
+                            let is_enemy = self
+                                .claim_by_territory(t)
+                                .is_some_and(|c| c.identifier.id != nation_id);
+                            if !is_enemy {
+                                dup_unclaimed.push(t.as_str());
+                                continue;
+                            }
+                        }
                         targets.push(t.clone());
+                    }
+                    if !dup_unclaimed.is_empty() {
+                        return Err(GameError::InvalidState(format!(
+                            "Cannot stack claims on unclaimed territories: {}",
+                            dup_unclaimed.join(", ")
+                        )));
+                    }
+                } else {
+                    for t in territories {
+                        if seen.insert(t.clone()) {
+                            targets.push(t.clone());
+                        }
                     }
                 }
 
@@ -1111,6 +1155,10 @@ impl Game {
                         .claim_by_territory(&territory_id)
                         .map(|c| c.identifier.id.clone());
                     if let Some(defender_id) = defender_id {
+                        if defender_id == nation_id {
+                            // Remaining stacked claim on a tile already captured earlier this turn.
+                            continue;
+                        }
                         if attack.success(
                             nation_id,
                             &defender_id,

@@ -5,13 +5,16 @@ pub mod palettes;
 
 pub use campaign::{
     biome_defense_bonus, compute_all_unsupplied, compute_all_unsupplied_with_campaign,
-    compute_supply_status, compute_supply_status_with_campaign, execute_bombing_strike,
-    on_territory_captured, tick_nation_campaign_turn, tick_nation_supply, BuildingKind,
-    BuildingState, CampaignAttack, CampaignState, CampaignTurnReport, NationEconomy,
+    compute_supply_status, compute_supply_status_with_campaign, demolish_building,
+    execute_bombing_strike, execute_nuclear_strike, on_territory_captured, repair_all_buildings,
+    tick_nation_campaign_turn, tick_nation_supply, upgrade_building, BuildingKind, BuildingState,
+    CampaignAttack, CampaignState, CampaignTurnReport, NationEconomy, NukeOutcome, NukeTier,
     SettlementState, SettlementTier, StrikeOutcome, SupplyStatus, BOMBER_FUNDS_COST,
     BOMBER_MANPOWER_COST, CITY_FUNDS_COST, MAX_ATTACK_SIDES, MAX_DEFENSE_SIDES,
-    METROPOLIS_FUNDS_COST, RAIL_FUNDS_COST, RAIL_MANPOWER_COST, SETTLEMENT_AUTO_UPGRADE_TURNS,
-    SUPPLY_COLLAPSE_TURNS, TOWN_FUNDS_COST,
+    METROPOLIS_FUNDS_COST, NUKE_BOMBER_FUNDS_COST, NUKE_BOMBER_MANPOWER_COST,
+    NUKE_MISSILE_FUNDS_COST, NUKE_MISSILE_MANPOWER_COST, RAIL_FUNDS_COST, RAIL_MANPOWER_COST,
+    RESEARCH_LV2_FUNDS_COST, RESEARCH_LV3_FUNDS_COST, SETTLEMENT_AUTO_UPGRADE_TURNS,
+    SILO_UPKEEP_PER_TURN, SUPPLY_COLLAPSE_TURNS, TOWN_FUNDS_COST,
 };
 
 pub use game::{
@@ -681,5 +684,249 @@ mod tests {
             outcome,
             StrikeOutcome::Hit { .. } | StrikeOutcome::Intercepted
         ));
+    }
+
+    #[test]
+    fn twilight_concentrated_attacks_demolish_repair_research_nukes_and_leave_cleanup() {
+        use risk_map::{Border, RkmMap, Territory};
+
+        let vertices = ["A", "B", "C", "D", "E"]
+            .into_iter()
+            .map(|id| Territory {
+                id: id.to_owned(),
+                nuclei: vec![],
+            })
+            .collect();
+        let edges = [("A", "B"), ("B", "C"), ("B", "D"), ("C", "E"), ("D", "E")]
+            .into_iter()
+            .map(|(a, b)| Border {
+                from: a.to_owned(),
+                to: b.to_owned(),
+            })
+            .collect();
+        let map = RkmMap {
+            codename: "twilight-test".to_owned(),
+            display_name: "Twilight Test".to_owned(),
+            author: "test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        };
+        let adj = AdjacencyTable::from_map(&map);
+
+        let mut game = Game::new(
+            "g-tw",
+            GameMode::Conquest,
+            GameConstants::default(),
+            palette_preset(None),
+            vec![LegacyFeatureFlag {
+                feature: Feature::Campaign,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        game.map_codename = "twilight-test".to_owned();
+        let pal = game.palette.clone();
+        game.add_player("p1", "Red").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Blue").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        let n1 = game.nations[0].identifier.id.clone();
+        let n2 = game.nations[1].identifier.id.clone();
+
+        game.claims = vec![
+            LegacyClaim {
+                identifier: StringId::new(n1.clone()),
+                territory: LegacyClaimedTerritory {
+                    identity: LegacyTerritoryIdentity {
+                        raw_value: "A".to_owned(),
+                    },
+                    territory_type: TerritoryType::Capital,
+                },
+            },
+            LegacyClaim {
+                identifier: StringId::new(n1.clone()),
+                territory: LegacyClaimedTerritory {
+                    identity: LegacyTerritoryIdentity {
+                        raw_value: "B".to_owned(),
+                    },
+                    territory_type: TerritoryType::Plain,
+                },
+            },
+            LegacyClaim {
+                identifier: StringId::new(n2.clone()),
+                territory: LegacyClaimedTerritory {
+                    identity: LegacyTerritoryIdentity {
+                        raw_value: "C".to_owned(),
+                    },
+                    territory_type: TerritoryType::Capital,
+                },
+            },
+            LegacyClaim {
+                identifier: StringId::new(n2.clone()),
+                territory: LegacyClaimedTerritory {
+                    identity: LegacyTerritoryIdentity {
+                        raw_value: "D".to_owned(),
+                    },
+                    territory_type: TerritoryType::Plain,
+                },
+            },
+            LegacyClaim {
+                identifier: StringId::new(n2.clone()),
+                territory: LegacyClaimedTerritory {
+                    identity: LegacyTerritoryIdentity {
+                        raw_value: "E".to_owned(),
+                    },
+                    territory_type: TerritoryType::Plain,
+                },
+            },
+        ];
+        game.phase = GamePhase::Active;
+
+        // 1. Demolish refunds 50% and frees the building slot.
+        game.campaign.buildings.insert(
+            "A".to_owned(),
+            BuildingState {
+                kind: BuildingKind::CommandPost,
+                level: 1,
+                damaged: true,
+            },
+        );
+        game.campaign.economy_mut(&n1).funds = 0;
+        let (kind, refund) = demolish_building(&mut game.campaign, &n1, "A", &game.claims).unwrap();
+        assert_eq!(kind, BuildingKind::CommandPost);
+        assert_eq!(refund, 4);
+        assert!(!game.campaign.buildings.contains_key("A"));
+
+        // 2. RepairAll repairs multiple damaged buildings cleanly.
+        game.campaign.buildings.insert(
+            "A".to_owned(),
+            BuildingState {
+                kind: BuildingKind::Fort,
+                level: 1,
+                damaged: true,
+            },
+        );
+        game.campaign.buildings.insert(
+            "B".to_owned(),
+            BuildingState {
+                kind: BuildingKind::RepairDepot,
+                level: 1,
+                damaged: true,
+            },
+        );
+        game.campaign.economy_mut(&n1).funds = 10; // Fort(5) + RepairDepot(5)
+        let (cnt, spent) = repair_all_buildings(&mut game.campaign, &n1, &game.claims).unwrap();
+        assert_eq!((cnt, spent), (2, 10));
+        assert!(!game.campaign.buildings["A"].damaged);
+        assert!(!game.campaign.buildings["B"].damaged);
+
+        // 3. RepairDepot auto-repairs 1 adjacent damaged building on tick.
+        game.campaign.buildings.get_mut("A").unwrap().damaged = true;
+        let mut rng = StdRng::seed_from_u64(7);
+        let report =
+            tick_nation_campaign_turn(&n1, &mut game.claims, &mut game.campaign, &adj, &mut rng);
+        assert_eq!(report.auto_repaired, vec!["A".to_owned()]);
+        assert!(!game.campaign.buildings["A"].damaged);
+
+        // 4. ResearchCenter upgrades Lv1 -> Lv2 -> Lv3 Silo, pays upkeep, degrades on capture.
+        game.campaign.buildings.insert(
+            "A".to_owned(),
+            BuildingState {
+                kind: BuildingKind::ResearchCenter,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.campaign.economy_mut(&n1).funds = 100;
+        let (_, lv, _) = upgrade_building(&mut game.campaign, &n1, "A", &game.claims).unwrap();
+        assert_eq!(lv, 2);
+        let (_, lv, _) = upgrade_building(&mut game.campaign, &n1, "A", &game.claims).unwrap();
+        assert_eq!(lv, 3);
+        let report =
+            tick_nation_campaign_turn(&n1, &mut game.claims, &mut game.campaign, &adj, &mut rng);
+        assert_eq!(report.upkeep_paid, SILO_UPKEEP_PER_TURN);
+
+        // 5. Nuclear Missile detonates across target + all adjacent defender tiles.
+        game.campaign.settlements.insert(
+            "C".to_owned(),
+            SettlementState {
+                tier: SettlementTier::Metropolis,
+                turns_held: 0,
+            },
+        );
+        game.campaign.buildings.insert(
+            "D".to_owned(),
+            BuildingState {
+                kind: BuildingKind::Factory,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.campaign.economy_mut(&n1).funds = 100;
+        game.campaign.economy_mut(&n1).manpower = 40;
+        let out = execute_nuclear_strike(
+            &n1,
+            &n2,
+            "C",
+            NukeTier::Missile,
+            &game.claims,
+            &mut game.campaign,
+            &adj,
+            &mut rng,
+        )
+        .unwrap();
+        match out {
+            NukeOutcome::Detonated {
+                affected,
+                claim_penalty,
+                ..
+            } => {
+                assert!(affected.contains(&"C".to_owned()));
+                assert!(affected.contains(&"E".to_owned()));
+                assert_eq!(claim_penalty, 2);
+                assert_eq!(game.campaign.settlements["C"].tier, SettlementTier::City);
+            }
+            NukeOutcome::Intercepted => panic!("unshielded missile should hit 100%"),
+        }
+
+        // Capture degrades ResearchCenter Lv3 -> Lv2 and damages it.
+        on_territory_captured(&mut game.campaign, "A");
+        assert_eq!(game.campaign.buildings["A"].level, 2);
+        assert!(game.campaign.buildings["A"].damaged);
+
+        // 6. Concentrated attacks allow stacking enemy tile C in Campaign mode.
+        let allowed = game.allowed_claim_amount(&n1, &adj) as usize;
+        assert!(allowed >= 1);
+        let stacked = vec!["C".to_owned(); allowed];
+        let _ = game
+            .claim(
+                &n1,
+                &stacked,
+                ClaimOverride::None,
+                &adj,
+                &StandardAttack,
+                &mut rng,
+            )
+            .expect("concentrated attack succeeds");
+
+        // 7. Leaving/kicking a player cleans up their buildings, settlements, rails, economy.
+        game.campaign
+            .rails
+            .insert(CampaignState::normalize_rail("D", "E"));
+        game.campaign.buildings.insert(
+            "E".to_owned(),
+            BuildingState {
+                kind: BuildingKind::Fort,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.remove_player("p2").unwrap();
+        assert!(!game.campaign.buildings.contains_key("E"));
+        assert!(!game.campaign.economy.contains_key(&n2));
+        assert!(game.campaign.rails.is_empty());
     }
 }
