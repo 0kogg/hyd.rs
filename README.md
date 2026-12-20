@@ -4,7 +4,7 @@
 
 Official instance: [add the bot to your server](https://discord.com/oauth2/authorize?client_id=1573355910762598500) · [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0)
 
-A fork of Riskrieg, rewritten in Rust. Serenity + Poise + Tokio + `cosmic-text`, with fast map rendering, per-game turn locking, cached renders, automatic turn pings, 2-hour setup round auto-expiry, and daily backups.
+A fork of Riskrieg, rewritten in Rust.
 
 ## Install
 
