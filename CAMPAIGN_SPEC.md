@@ -54,8 +54,8 @@ All extra state lives in `LegacySave.extra["campaign"]` (omitted when empty) so 
 
 ---
 
-## Biome Data Note
-The **format problem** is solved by `.rsm` (`nodes[].biome` in `map.json`). Classic `.rkm` maps and converted `.rsm` maps currently default to `"plains"`. Edit any map's `map.json` via:
+## Biome Data & Rendering Note
+All 17 bundled `.rsm` maps now include real geographic biome tags (`plains`, `forest`, `hills`, `mountain`, `desert`, `urban`) in `nodes[].biome`. Biome terrain tinting is strictly exclusive to games with `Feature::Campaign` enabled (classic non-Campaign games always render untouched base map colors). Edit any map's `map.json` via:
 
 ```bash
 risk-bot --unpack-map res/maps/europe.rsm --out ./europe-edit

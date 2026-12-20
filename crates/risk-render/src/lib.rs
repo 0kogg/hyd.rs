@@ -94,18 +94,20 @@ pub fn render_game_png_with_campaign(
 ) -> Result<Vec<u8>, RenderError> {
     let mut rgba = template.new_base_buffer();
 
-    if let Some(map_biomes) = biomes {
-        let claimed: std::collections::HashSet<&str> = game
-            .claims
-            .iter()
-            .map(|c| c.territory.identity.raw_value.as_str())
-            .collect();
-        for (tid, &biome) in map_biomes {
-            if claimed.contains(tid.as_str()) || !template.has_territory(tid) {
-                continue;
-            }
-            if let Some(tint) = biome_tint_rgba(biome) {
-                template.fill_territory(&mut rgba, tid, tint);
+    if game.is_feature_enabled(Feature::Campaign) {
+        if let Some(map_biomes) = biomes {
+            let claimed: std::collections::HashSet<&str> = game
+                .claims
+                .iter()
+                .map(|c| c.territory.identity.raw_value.as_str())
+                .collect();
+            for (tid, &biome) in map_biomes {
+                if claimed.contains(tid.as_str()) || !template.has_territory(tid) {
+                    continue;
+                }
+                if let Some(tint) = biome_tint_rgba(biome) {
+                    template.fill_territory(&mut rgba, tid, tint);
+                }
             }
         }
     }
