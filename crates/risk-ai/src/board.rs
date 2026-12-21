@@ -8,7 +8,7 @@ use risk_core::{
 use risk_map::AdjacencyTable;
 
 /// Bump whenever evaluation logic or weights change so cached `EvalKey`s cannot go stale.
-pub const EVALUATOR_VERSION: u32 = 70;
+pub const EVALUATOR_VERSION: u32 = 71;
 
 /// Inline stack capacity in 64-bit words (`5 * 64 = 320` territories, covering all 17 bundled
 /// maps including `europe` at 303 with zero heap allocations).
@@ -129,6 +129,21 @@ pub struct EvalState {
 }
 
 impl EvalState {
+    /// Reuses existing allocations when copying another state (used by reusable search workspaces).
+    pub fn copy_from(&mut self, other: &EvalState) {
+        self.territory_count.clear();
+        self.territory_count
+            .extend_from_slice(&other.territory_count);
+        self.interior_count.clear();
+        self.interior_count.extend_from_slice(&other.interior_count);
+        self.frontier_count.clear();
+        self.frontier_count.extend_from_slice(&other.frontier_count);
+        self.exposed_cap_edges.clear();
+        self.exposed_cap_edges
+            .extend_from_slice(&other.exposed_cap_edges);
+        self.unclaimed_count = other.unclaimed_count;
+    }
+
     pub fn recompute(board: &FastBoard) -> Self {
         let n_nations = board.nation_ids.len();
         let n_tiles = board.num_tiles();
@@ -317,6 +332,30 @@ pub struct FastBoard {
 }
 
 impl FastBoard {
+    /// Copies another board into this allocation, reusing existing `Vec` capacities.
+    pub fn copy_from(&mut self, other: &FastBoard) {
+        self.topology = Arc::clone(&other.topology);
+        self.owner.clear();
+        self.owner.extend_from_slice(&other.owner);
+        self.is_capital.clear();
+        self.is_capital.extend_from_slice(&other.is_capital);
+        self.nation_ids.clear();
+        self.nation_ids.extend_from_slice(&other.nation_ids);
+        self.alliances.truncate(other.alliances.len());
+        self.alliances.resize_with(other.alliances.len(), Vec::new);
+        for (dst, src) in self.alliances.iter_mut().zip(other.alliances.iter()) {
+            dst.clear();
+            dst.extend_from_slice(src);
+        }
+        self.mode = other.mode;
+        self.constants = other.constants;
+        self.campaign_enabled = other.campaign_enabled;
+        self.alliances_enabled = other.alliances_enabled;
+        self.rules_hash = other.rules_hash;
+        self.hash = other.hash;
+        self.eval_state.copy_from(&other.eval_state);
+    }
+
     pub fn from_game(game: &Game, adjacency: &AdjacencyTable) -> Self {
         let topo = Arc::new(FastTopology::from_adjacency(adjacency));
         Self::from_game_with_arc(game, topo)
@@ -520,10 +559,17 @@ impl FastBoard {
     /// Legal frontier targets for `nation_idx`: excludes owned and allied tiles,
     /// using stack-allocated `Bitset` for maps <= 320 tiles.
     pub fn legal_frontier(&self, nation_idx: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.fill_legal_frontier(nation_idx, &mut out);
+        out
+    }
+
+    /// Reusable-buffer variant of [`Self::legal_frontier`] for search workspaces.
+    pub fn fill_legal_frontier(&self, nation_idx: usize, out: &mut Vec<usize>) {
+        out.clear();
         let n = self.num_tiles();
         let passable = self.friendly_reach_bitset(nation_idx);
         let mut seen = Bitset::new(n);
-        let mut out = Vec::new();
         for ti in 0..n {
             if !passable.contains(ti) {
                 continue;
@@ -541,7 +587,6 @@ impl FastBoard {
                 }
             }
         }
-        out
     }
 
     /// Returns whether `ti` is legally claimable right now by `nation_idx`.

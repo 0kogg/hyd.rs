@@ -57,6 +57,11 @@ impl DataPaths {
         self.root.join("res/config/riskgine/last-auto-train.txt")
     }
 
+    /// Local-only RAC hardware calibration cache (never tracked or uploaded).
+    pub fn riskgine_calibration_file(&self) -> PathBuf {
+        self.root.join("res/config/riskgine/calibration.json")
+    }
+
     pub fn server_config_file(&self, guild_id: u64) -> PathBuf {
         self.root
             .join(format!("res/config/server/config-{guild_id}.json"))

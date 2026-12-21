@@ -494,6 +494,60 @@ pub async fn train(
     Ok(())
 }
 
+/// Owner only. Benchmark this host locally and refresh the cached RAC search profile.
+#[poise::command(slash_command)]
+pub async fn calibrate(ctx: Context<'_>) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+    if !ctx.data().is_owner(ctx.author().id.get()) {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed("calibrate", "Owner only."))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let paths = ctx.data().service.paths.clone();
+    let result = tokio::task::spawn_blocking(move || risk_ai::calibrate_and_save(&paths))
+        .await
+        .map_err(|e| format!("Calibration task panicked: {e}"))?;
+    match result {
+        Ok(profile) => {
+            if let Ok(mut slot) = ctx.data().calibration.write() {
+                *slot = profile.clone();
+            }
+            let msg = format!(
+                "Local Adaptive Calibration (RAC) complete.\n\
+                 - Evaluator throughput: **{:.0} evals/s**\n\
+                 - Speed factor: `{:.2}x` | Iteration scale: `{:.2}x` | Budget scale: `{:.2}x`\n\
+                 - Suggested MCTS TT entries: **{}**\n\
+                 - Cached locally at `res/config/riskgine/calibration.json`.\n\
+                 - No hardware identifiers, replays, or player data are uploaded.",
+                profile.evals_per_sec,
+                profile.speed_factor,
+                profile.iteration_scale,
+                profile.budget_scale,
+                profile.tt_entries
+            );
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_success_embed("calibrate", &msg))
+                    .ephemeral(true),
+            )
+            .await?;
+        }
+        Err(e) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_error_embed("calibrate", &e))
+                    .ephemeral(true),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Update an owner-only bot setting.
 #[poise::command(slash_command, guild_only)]
 pub async fn bot(

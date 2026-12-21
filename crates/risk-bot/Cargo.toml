@@ -21,3 +21,8 @@ serenity = { version = "0.12", default-features = false, features = ["client", "
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+default = []
+# Forwards the optional Riskgine NNUE evaluation feature flag.
+nnue = ["risk-ai/nnue"]

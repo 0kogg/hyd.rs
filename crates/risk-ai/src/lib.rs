@@ -1,7 +1,9 @@
 pub mod board;
+pub mod calibration;
 pub mod dice_lut;
 pub mod eval;
 pub mod mcts;
+pub mod nnue;
 pub mod search;
 pub mod train;
 
@@ -9,15 +11,27 @@ pub use board::{
     splitmix64, Bitset, CampaignCache, EvalKey, EvalState, FastBoard, FastTopology,
     EVALUATOR_VERSION,
 };
+pub use calibration::{
+    calibrate_and_save, calibrate_local, load_cached_calibration, load_or_calibrate,
+    measure_local_hardware, save_calibration, CalibrationMeasurement, CalibrationProfile,
+    CALIBRATION_SCHEMA_VERSION, REFERENCE_EVALS_PER_SEC,
+};
 pub use dice_lut::win_probability;
 pub use eval::{
     embedded_weights_artifact, evaluate_board, evaluate_board_with_weights, evaluate_fast_board,
-    evaluate_fast_board_with_campaign, score_nation_core, score_nation_with_cache, EvalResult,
-    EvalWeights, WeightsArtifact,
+    evaluate_fast_board_linear, evaluate_fast_board_with_campaign, extract_nnue_features,
+    linear_score_nation, score_nation_core, score_nation_linear_with_cache,
+    score_nation_with_cache, EvalResult, EvalWeights, WeightsArtifact, WEIGHTS_SCHEMA_VERSION,
 };
 pub use mcts::{
-    search_best_move_mcts, search_best_move_mcts_with_arc, search_best_move_mcts_with_topology,
-    solve_endgame_if_small, MctsConfig, MctsResult,
+    search_best_move_mcts, search_best_move_mcts_with_arc,
+    search_best_move_mcts_with_arc_and_workspace, search_best_move_mcts_with_topology,
+    solve_endgame_if_small, MctsConfig, MctsResult, MctsWorkspace,
+};
+pub use nnue::{
+    evaluate_fast_board_nnue_fallback, nnue_features_for, nnue_position_loss,
+    score_nnue_with_network, train_nnue_network, NnueNetwork, NNUE_DEFAULT_HIDDEN,
+    NNUE_FEATURE_COUNT, NNUE_SCHEMA_VERSION,
 };
 pub use search::{
     accuracy_from_avg_loss, analyze_campaign_action_with_arc,
@@ -28,7 +42,7 @@ pub use search::{
 };
 
 /// Riskgine engine version label shown in embeds and CLI output.
-pub const RISKGINE_VERSION: &str = "v7";
+pub const RISKGINE_VERSION: &str = "v7.1";
 
 /// Small-print disclaimer shown on Riskgine analysis embeds.
 pub const RISKGINE_FINEPRINT: &str = "Please don't rage, it might be inaccurate";
@@ -229,6 +243,7 @@ mod tests {
                 max_iterations: 16,
                 rollout_plies: 2,
                 exploration: 1.15,
+                tt_entries: 2048,
             },
         );
         assert!(mcts.iterations >= 1);
@@ -504,12 +519,13 @@ mod tests {
 
     #[test]
     fn v7_version_fineprint_and_adaptive_expectimax_beyond_six_claims() {
-        assert_eq!(RISKGINE_VERSION, "v7");
+        assert_eq!(RISKGINE_VERSION, "v7.1");
         assert_eq!(
             RISKGINE_FINEPRINT,
             "Please don't rage, it might be inaccurate"
         );
-        assert_eq!(EVALUATOR_VERSION, 70);
+        assert_eq!(EVALUATOR_VERSION, 71);
+        assert_eq!(WEIGHTS_SCHEMA_VERSION, 3);
         let artifact = embedded_weights_artifact();
         artifact.validate().unwrap();
         assert_eq!(artifact.engine_version, RISKGINE_VERSION);
@@ -636,6 +652,7 @@ mod tests {
                 max_iterations: 32,
                 rollout_plies: 2,
                 exploration: 1.15,
+                tt_entries: 2048,
             },
         );
         assert!(mcts.iterations >= 1);

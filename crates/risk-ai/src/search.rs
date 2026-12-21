@@ -16,6 +16,8 @@ const EXACT_ADAPTIVE_SAMPLES: usize = 64;
 const BEAM_STATE_SAMPLES: usize = 16;
 /// Shared absolute deadline for a full move-grade analysis (suggestion + enemy replies).
 const ANALYSIS_BUDGET_MS: u64 = 80;
+/// Bounded per-search transposition table capacity (deterministic clear-and-reuse replacement).
+const SEARCH_TT_MAX_ENTRIES: usize = 8192;
 
 /// Chess-style move classification emitted by Riskgine v7 (Beta, Experimental).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -230,7 +232,8 @@ pub(crate) fn recommend_move_beam_all_with_deadline(
     }
 
     let weights = EvalWeights::default();
-    let mut tt: HashMap<EvalKey, f32> = HashMap::new();
+    let mut tt: HashMap<EvalKey, f32> = HashMap::with_capacity(512);
+    let mut scratch = SearchScratch::new(board);
     let expired = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
 
     if board.mode == GameMode::Blitzkrieg {
@@ -309,7 +312,7 @@ pub(crate) fn recommend_move_beam_all_with_deadline(
                 let ev = if use_cheap_fallback || expired(deadline) {
                     cheap as f32
                 } else {
-                    expected_delta_for_indices(
+                    expected_delta_for_indices_with_scratch(
                         Some(game),
                         board,
                         ni,
@@ -318,6 +321,7 @@ pub(crate) fn recommend_move_beam_all_with_deadline(
                         &weights,
                         &mut tt,
                         BEAM_STATE_SAMPLES,
+                        &mut scratch,
                     )
                 };
                 scored.push((ev, cheap, seq, pass));
@@ -401,7 +405,7 @@ pub(crate) fn recommend_move_beam_all_with_deadline(
             let ev = if use_cheap_fallback || expired(deadline) {
                 cheap as f32
             } else {
-                expected_delta_for_indices(
+                expected_delta_for_indices_with_scratch(
                     Some(game),
                     board,
                     ni,
@@ -410,6 +414,7 @@ pub(crate) fn recommend_move_beam_all_with_deadline(
                     &weights,
                     &mut tt,
                     BEAM_STATE_SAMPLES,
+                    &mut scratch,
                 )
             };
             scored.push((ev, cheap, seq));
@@ -542,7 +547,7 @@ pub fn analyze_transition_with_arc(
     let a_ni = after_board.nation_index(actor_nation_id).unwrap_or(0);
 
     // Collision-safe per-search cache keyed by full EvalKey (map + rules + perspective + version).
-    let mut tt: HashMap<EvalKey, f32> = HashMap::new();
+    let mut tt: HashMap<EvalKey, f32> = HashMap::with_capacity(512);
     let b_score = before_eval.score_for(&before_board, actor_nation_id);
     let a_score = after_eval.score_for(&after_board, actor_nation_id);
     tt.insert(before_board.eval_key(b_ni), b_score);
@@ -810,8 +815,39 @@ fn cached_nation_score(
     tt: &mut HashMap<EvalKey, f32>,
 ) -> f32 {
     let key = board.eval_key(nation_idx);
-    *tt.entry(key)
-        .or_insert_with(|| evaluate_fast_board(board, weights, nation_idx))
+    if let Some(&cached) = tt.get(&key) {
+        return cached;
+    }
+    let value = evaluate_fast_board(board, weights, nation_idx);
+    if tt.len() >= SEARCH_TT_MAX_ENTRIES {
+        tt.clear();
+    }
+    tt.insert(key, value);
+    value
+}
+
+/// Reusable simulation buffers shared across beam/Expectimax candidate evaluations.
+struct SearchScratch {
+    work: FastBoard,
+    undo: Vec<(usize, Option<usize>, bool)>,
+}
+
+impl SearchScratch {
+    fn new(board: &FastBoard) -> Self {
+        Self {
+            work: board.clone(),
+            undo: Vec::with_capacity(64),
+        }
+    }
+
+    fn prepare(&mut self, board: &FastBoard, targets_len: usize) {
+        self.work.copy_from(board);
+        self.undo.clear();
+        let needed = targets_len.saturating_mul(3).max(4);
+        if self.undo.capacity() < needed {
+            self.undo.reserve(needed - self.undo.capacity());
+        }
+    }
 }
 
 /// Exact recursive Expectimax over a plan, recomputing each claim's probability from the
@@ -949,6 +985,32 @@ fn expected_delta_for_indices(
     tt: &mut HashMap<EvalKey, f32>,
     sample_budget: usize,
 ) -> f32 {
+    let mut scratch = SearchScratch::new(board);
+    expected_delta_for_indices_with_scratch(
+        game,
+        board,
+        nation_idx,
+        targets,
+        unsupplied,
+        weights,
+        tt,
+        sample_budget,
+        &mut scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expected_delta_for_indices_with_scratch(
+    game: Option<&Game>,
+    board: &FastBoard,
+    nation_idx: usize,
+    targets: &[usize],
+    unsupplied: &BTreeSet<String>,
+    weights: &EvalWeights,
+    tt: &mut HashMap<EvalKey, f32>,
+    sample_budget: usize,
+    scratch: &mut SearchScratch,
+) -> f32 {
     if targets.is_empty() {
         return 0.0;
     }
@@ -963,12 +1025,18 @@ fn expected_delta_for_indices(
             p > 0.0 && p < 1.0
         })
         .count();
-    let mut work = board.clone();
-    let mut undo: Vec<(usize, Option<usize>, bool)> =
-        Vec::with_capacity(targets.len().saturating_mul(3).max(4));
+    scratch.prepare(board, targets.len());
     let expected = if uncertain <= MAX_EXACT_UNCERTAIN {
         expectimax_exact_sequential(
-            0, &mut work, game, nation_idx, targets, unsupplied, weights, tt, &mut undo,
+            0,
+            &mut scratch.work,
+            game,
+            nation_idx,
+            targets,
+            unsupplied,
+            weights,
+            tt,
+            &mut scratch.undo,
         )
     } else {
         let seed = board.hash
@@ -977,14 +1045,14 @@ fn expected_delta_for_indices(
                 acc.rotate_left(7) ^ (ti as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
             });
         expectimax_sampled_sequential(
-            &mut work,
+            &mut scratch.work,
             game,
             nation_idx,
             targets,
             unsupplied,
             weights,
             tt,
-            &mut undo,
+            &mut scratch.undo,
             sample_budget,
             seed,
         )
@@ -1084,7 +1152,7 @@ pub fn enemy_best_response_loss(
     actor_nation_id: &str,
     _legacy_tt: &mut HashMap<u64, f32>,
 ) -> f32 {
-    let mut tt = HashMap::new();
+    let mut tt = HashMap::with_capacity(512);
     enemy_best_response_loss_keyed(
         after,
         after_board,
@@ -1110,6 +1178,7 @@ fn enemy_best_response_loss_keyed(
     let weights = EvalWeights::default();
     // Warm the shared TT with the actor's base score.
     let _ = cached_nation_score(after_board, &weights, actor_ni, tt);
+    let mut scratch = SearchScratch::new(after_board);
 
     let mut worst_drop = 0.0f32;
 
@@ -1145,7 +1214,7 @@ fn enemy_best_response_loss_keyed(
             continue;
         }
         // Joint adaptive Expectimax over the enemy's actual reply targets against `actor_ni`.
-        let actor_delta = expected_delta_for_indices(
+        let actor_delta = expected_delta_for_indices_with_scratch(
             Some(after),
             after_board,
             actor_ni,
@@ -1154,6 +1223,7 @@ fn enemy_best_response_loss_keyed(
             &weights,
             tt,
             EXACT_ADAPTIVE_SAMPLES,
+            &mut scratch,
         );
         let drop = (-actor_delta).max(0.0);
         if drop > worst_drop {

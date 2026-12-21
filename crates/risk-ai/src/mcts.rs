@@ -18,15 +18,18 @@ pub struct MctsConfig {
     pub max_iterations: usize,
     pub rollout_plies: usize,
     pub exploration: f32,
+    /// Maximum per-search transposition-table entries before deterministic clear/reuse.
+    pub tt_entries: usize,
 }
 
 impl Default for MctsConfig {
     fn default() -> Self {
         Self {
-            budget_ms: 80,
-            max_iterations: 256,
+            budget_ms: 96,
+            max_iterations: 320,
             rollout_plies: 4,
             exploration: 1.15,
+            tt_entries: MAX_SEARCH_TT_ENTRIES,
         }
     }
 }
@@ -39,6 +42,56 @@ pub struct MctsResult {
     pub iterations: usize,
     pub tt_hits: usize,
     pub extended_quiescence: bool,
+}
+
+const MAX_SEARCH_TT_ENTRIES: usize = 4096;
+
+/// Reusable buffers for repeated MCTS calls (zero per-search board/path/rollout reallocation
+/// after warm-up; bounded transposition table with deterministic clear-and-reuse replacement).
+pub struct MctsWorkspace {
+    work_board: Option<FastBoard>,
+    undo_stack: Vec<(usize, Option<usize>, bool)>,
+    path: Vec<usize>,
+    frontier: Vec<usize>,
+    ranked: Vec<(f64, usize)>,
+    selected_move: Vec<usize>,
+    tt: HashMap<EvalKey, f32>,
+    arena: Vec<TreeNode>,
+}
+
+impl Default for MctsWorkspace {
+    fn default() -> Self {
+        Self {
+            work_board: None,
+            undo_stack: Vec::with_capacity(160),
+            path: Vec::with_capacity(10),
+            frontier: Vec::with_capacity(64),
+            ranked: Vec::with_capacity(64),
+            selected_move: Vec::with_capacity(8),
+            tt: HashMap::with_capacity(512),
+            arena: Vec::with_capacity(128),
+        }
+    }
+}
+
+impl MctsWorkspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prepare(&mut self, root: &FastBoard) {
+        self.undo_stack.clear();
+        self.path.clear();
+        self.frontier.clear();
+        self.ranked.clear();
+        self.selected_move.clear();
+        self.tt.clear();
+        self.arena.clear();
+        match self.work_board.as_mut() {
+            Some(board) => board.copy_from(root),
+            None => self.work_board = Some(root.clone()),
+        }
+    }
 }
 
 /// Unbiased SplitMix64 PRNG (handles zero seed safely with full 64-bit avalanche).
@@ -227,6 +280,29 @@ pub fn search_best_move_mcts_with_arc(
     limit: usize,
     cfg: MctsConfig,
 ) -> MctsResult {
+    let mut workspace = MctsWorkspace::new();
+    search_best_move_mcts_with_arc_and_workspace(
+        game,
+        topo,
+        adjacency,
+        nation_id,
+        limit,
+        cfg,
+        &mut workspace,
+    )
+}
+
+/// Workspace-reusing variant of [`search_best_move_mcts_with_arc`] for hot bot/simulation loops.
+#[allow(clippy::too_many_arguments)]
+pub fn search_best_move_mcts_with_arc_and_workspace(
+    game: &Game,
+    topo: Arc<FastTopology>,
+    adjacency: &AdjacencyTable,
+    nation_id: &str,
+    limit: usize,
+    cfg: MctsConfig,
+    workspace: &mut MctsWorkspace,
+) -> MctsResult {
     let start = Instant::now();
     if limit == 0 {
         return MctsResult {
@@ -308,13 +384,28 @@ pub fn search_best_move_mcts_with_arc(
 
     let weights = EvalWeights::default();
     let num_nations = root_board.nation_ids.len().max(1);
+    let tt_limit = cfg.tt_entries.clamp(256, 16_384);
     let base_scores: Vec<f32> = (0..num_nations)
         .map(|ni| evaluate_fast_board_with_campaign(&root_board, &camp_cache, &weights, ni))
         .collect();
 
-    let mut local_tt: HashMap<EvalKey, f32> = HashMap::with_capacity(512);
+    workspace.prepare(&root_board);
+    let MctsWorkspace {
+        work_board: work_board_opt,
+        undo_stack,
+        path,
+        frontier,
+        ranked,
+        selected_move,
+        tt,
+        arena,
+    } = workspace;
+    let work_board = work_board_opt
+        .as_mut()
+        .expect("workspace board initialized");
+
     for (ni, &bs) in base_scores.iter().enumerate() {
-        local_tt.insert(root_board.eval_key(ni), bs);
+        tt.insert(root_board.eval_key(ni), bs);
     }
 
     // Exact analytical root priors (virtual visit = 1) so good plans get explored immediately.
@@ -327,22 +418,18 @@ pub fn search_best_move_mcts_with_arc(
             cand,
             &unsupplied,
             &weights,
-            &mut local_tt,
+            tt,
         );
         root_prior_ev.push(ev);
     }
     let root_prior_visits = vec![1u32; root_moves.len()];
 
-    let mut arena: Vec<TreeNode> = Vec::with_capacity(128);
     let mut root_node = TreeNode::new(root_ni, num_nations, 0);
     root_node.set_moves(root_moves, root_prior_ev, root_prior_visits);
     arena.push(root_node);
 
     let mut tt_hits = 0usize;
     let mut rng = FastRng(root_board.hash ^ root_board.rules_hash ^ 0x517c_c1b7_2722_0a95);
-    let mut work_board = root_board.clone();
-    let mut undo_stack: Vec<(usize, Option<usize>, bool)> = Vec::with_capacity(160);
-    let mut path: Vec<usize> = Vec::with_capacity(10);
     let mut iters = 0usize;
 
     'search: while iters < effective_max_iters && Instant::now() < deadline_at {
@@ -363,20 +450,20 @@ pub fn search_best_move_mcts_with_arc(
             rollout_depth = depth;
             if depth >= MAX_TREE_DEPTH || num_nations < 2 || Instant::now() >= deadline_at {
                 if Instant::now() >= deadline_at {
-                    work_board.rollback_to(&mut undo_stack, mark);
+                    work_board.rollback_to(undo_stack, mark);
                     break 'search;
                 }
                 break;
             }
             if arena[cur_id].moves.is_empty() && cur_id != 0 {
                 if Instant::now() >= deadline_at {
-                    work_board.rollback_to(&mut undo_stack, mark);
+                    work_board.rollback_to(undo_stack, mark);
                     break 'search;
                 }
                 let step_cap = work_board.claim_allowance(actor);
                 let moves = generate_node_moves(
                     game,
-                    &work_board,
+                    work_board,
                     actor,
                     step_cap,
                     &unsupplied,
@@ -420,15 +507,16 @@ pub fn search_best_move_mcts_with_arc(
             }
 
             // Resolve the selected plan sequentially on the mutable simulation board.
-            let move_tiles = arena[cur_id].moves[best_m].clone();
-            for &ti in &move_tiles {
+            selected_move.clear();
+            selected_move.extend_from_slice(&arena[cur_id].moves[best_m]);
+            for &ti in selected_move.iter() {
                 let p = work_board.attack_win_prob_with_game(game, actor, ti, &unsupplied);
                 if p > 0.0 && (p >= 1.0 || rng.next_f64() < p) {
-                    work_board.apply_capture_with_rules(ti, actor, &mut undo_stack);
+                    work_board.apply_capture_with_rules(ti, actor, undo_stack);
                 }
             }
             let state_hash = work_board.hash;
-            let next_actor = next_alive_actor(&work_board, actor);
+            let next_actor = next_alive_actor(work_board, actor);
             rollout_actor = next_actor;
             rollout_depth = depth + 1;
 
@@ -467,30 +555,28 @@ pub fn search_best_move_mcts_with_arc(
                     if Instant::now() >= deadline_at {
                         break;
                     }
-                    let mut frontier = work_board.legal_frontier(cursor_actor);
+                    work_board.fill_legal_frontier(cursor_actor, frontier);
                     if frontier.is_empty() {
                         break;
                     }
-                    let mut ranked: Vec<(f64, usize)> = frontier
-                        .drain(..)
-                        .map(|ti| {
-                            (
-                                tile_ev(game, &work_board, cursor_actor, ti, &unsupplied, &[]),
-                                ti,
-                            )
-                        })
-                        .collect();
-                    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    ranked.clear();
+                    ranked.extend(frontier.iter().map(|&ti| {
+                        (
+                            tile_ev(game, work_board, cursor_actor, ti, &unsupplied, &[]),
+                            ti,
+                        )
+                    }));
+                    ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
                     let pick_idx = sample_policy_rank(ranked.len(), &mut rng);
                     let ti = ranked[pick_idx].1;
                     let p =
                         work_board.attack_win_prob_with_game(game, cursor_actor, ti, &unsupplied);
                     if p > 0.0 && (p >= 1.0 || rng.next_f64() < p) {
-                        work_board.apply_capture_with_rules(ti, cursor_actor, &mut undo_stack);
+                        work_board.apply_capture_with_rules(ti, cursor_actor, undo_stack);
                     }
                 }
             }
-            cursor_actor = next_alive_actor(&work_board, cursor_actor);
+            cursor_actor = next_alive_actor(work_board, cursor_actor);
         }
 
         // Multi-nation delta vector backup (Max^n).
@@ -504,20 +590,23 @@ pub fn search_best_move_mcts_with_arc(
         };
         for (ni, delta_slot) in delta_slice.iter_mut().enumerate() {
             let key = work_board.eval_key(ni);
-            let abs_score = if let Some(&cached) = local_tt.get(&key) {
+            let abs_score = if let Some(&cached) = tt.get(&key) {
                 tt_hits += 1;
                 cached
             } else {
-                let val = evaluate_fast_board_with_campaign(&work_board, &camp_cache, &weights, ni);
-                local_tt.insert(key, val);
+                let val = evaluate_fast_board_with_campaign(work_board, &camp_cache, &weights, ni);
+                if tt.len() >= tt_limit {
+                    tt.clear();
+                }
+                tt.insert(key, val);
                 val
             };
             *delta_slot = abs_score - base_scores[ni];
         }
 
-        work_board.rollback_to(&mut undo_stack, mark);
+        work_board.rollback_to(undo_stack, mark);
 
-        for &nid in &path {
+        for &nid in path.iter() {
             let node = &mut arena[nid];
             node.visits += 1;
             for (ni, &d) in delta_slice.iter().enumerate() {
@@ -696,4 +785,117 @@ fn build_root_candidates(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use risk_core::{
+        palette_preset, Game, GameConstants, GameMode, GamePhase, LegacyClaim,
+        LegacyClaimedTerritory, LegacyTerritoryIdentity, StringId, TerritoryType,
+    };
+    use risk_map::{AdjacencyTable, Border, RkmMap, Territory};
+
+    fn test_adj() -> AdjacencyTable {
+        let vertices = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|id| Territory {
+                id: id.to_owned(),
+                nuclei: vec![],
+            })
+            .collect();
+        let edges = [("A", "B"), ("B", "C"), ("C", "D")]
+            .into_iter()
+            .map(|(a, b)| Border {
+                from: a.to_owned(),
+                to: b.to_owned(),
+            })
+            .collect();
+        AdjacencyTable::from_map(&RkmMap {
+            codename: "mcts-test".to_owned(),
+            display_name: "MCTS Test".to_owned(),
+            author: "test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        })
+    }
+
+    fn test_game() -> Game {
+        let mut game = Game::new(
+            "g-mcts",
+            GameMode::Conquest,
+            GameConstants::default(),
+            palette_preset(None),
+            vec![],
+        )
+        .unwrap();
+        let pal = game.palette.clone();
+        game.map_codename = "mcts-test".to_owned();
+        game.add_player("p1", "Alice").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Bob").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        let n1 = game.nations[0].identifier.id.clone();
+        let n2 = game.nations[1].identifier.id.clone();
+        let mk = |nid: &str, tid: &str, kind: TerritoryType| LegacyClaim {
+            identifier: StringId::new(nid),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: tid.to_owned(),
+                },
+                territory_type: kind,
+            },
+        };
+        game.claims = vec![
+            mk(&n1, "A", TerritoryType::Capital),
+            mk(&n1, "B", TerritoryType::Plain),
+            mk(&n2, "D", TerritoryType::Capital),
+        ];
+        game.phase = GamePhase::Active;
+        game
+    }
+
+    #[test]
+    fn mcts_workspace_reuse_is_deterministic() {
+        let game = test_game();
+        let adj = test_adj();
+        let topo = Arc::new(FastTopology::from_adjacency(&adj));
+        let cfg = MctsConfig {
+            budget_ms: 1_000,
+            max_iterations: 4,
+            rollout_plies: 2,
+            exploration: 1.15,
+            tt_entries: 4096,
+        };
+        let nid = game.nations[0].identifier.id.clone();
+        let mut ws = MctsWorkspace::new();
+        let a = search_best_move_mcts_with_arc_and_workspace(
+            &game,
+            Arc::clone(&topo),
+            &adj,
+            &nid,
+            1,
+            cfg,
+            &mut ws,
+        );
+        let b = search_best_move_mcts_with_arc_and_workspace(
+            &game,
+            Arc::clone(&topo),
+            &adj,
+            &nid,
+            1,
+            cfg,
+            &mut ws,
+        );
+        let c = search_best_move_mcts_with_arc(&game, topo, &adj, &nid, 1, cfg);
+        assert_eq!(a.iterations, b.iterations);
+        assert_eq!(a.tt_hits, b.tt_hits);
+        assert_eq!(a.best_targets, b.best_targets);
+        assert_eq!(a.best_targets, c.best_targets);
+        assert!(a.expected_score.is_finite());
+        assert!(!a.best_targets.is_empty() || a.iterations == 0);
+    }
 }

@@ -16,6 +16,8 @@ pub struct BotState {
     pub name_style_lock: AsyncMutex<()>,
     pub saved_name_style: RwLock<Option<NameStyleConfig>>,
     pub ping_paused: std::sync::atomic::AtomicBool,
+    /// Local-only RAC profile (cached under res/config/riskgine/calibration.json).
+    pub calibration: RwLock<risk_ai::CalibrationProfile>,
     pub upstream_invite_default: String,
     pub uptime_kuma_url: Option<String>,
     pub locales: LocalizationBundles,
@@ -46,6 +48,7 @@ impl BotState {
         let saved_name_style =
             risk_storage::read_json::<NameStyleConfig>(&service.paths.name_style_file()).ok();
         let locales = LocalizationBundles::load_from_dir(&service.paths.lang_command_dir());
+        let calibration = risk_ai::load_or_calibrate(&service.paths);
 
         Self {
             service,
@@ -56,6 +59,7 @@ impl BotState {
             name_style_lock: AsyncMutex::new(()),
             saved_name_style: RwLock::new(saved_name_style),
             ping_paused: std::sync::atomic::AtomicBool::new(false),
+            calibration: RwLock::new(calibration),
             upstream_invite_default,
             uptime_kuma_url,
             locales,

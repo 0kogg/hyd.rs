@@ -108,18 +108,22 @@ Relative to `RISKRIEG_HOME` (auto-detects `./res` or `../res` if unset):
 | `res/config/service/automatic-ping/<guildId>/<channelId>.json` | Turn ping schedules |
 | `res/config/riskgine/weights.json` | Checked-in Riskgine weights-only training artifact |
 | `res/config/riskgine/last-auto-train.txt` | Local last Monday auto-train date marker |
+| `res/config/riskgine/calibration.json` | Local-only RAC hardware calibration cache (never committed) |
 | `res/backups/` | Daily save backups |
 
 `/config` and `/services` manage most of these at runtime.
 
-## Riskgine v7 training
+## Riskgine v7.1 training, calibration & evaluator
 
-Riskgine learns only from finished replays that both record consent and belong to a server that currently has `allowTrainingData` enabled (`/config server`). Training happens locally on the bot host; **replays, boards, usernames, and IDs are never uploaded**.
+Riskgine learns only from finished replays that both record consent and belong to a server that currently has `allowTrainingData` enabled (`/config server`). Training happens locally on the bot host; **replays, boards, usernames, and IDs are never uploaded**. Only the weights-only artifact `res/config/riskgine/weights.json` is committed/shared.
 
 - Owner-only `/train` previews validation loss and only writes `res/config/riskgine/weights.json` when `apply:true` and validation improves.
 - A background service automatically attempts training once every **Monday** (local date) and applies improvements to the local weights-only JSON.
 - Commit/push only `res/config/riskgine/weights.json` to share learned weights. Restart the bot to load updated weights.
-- CLI equivalent: `cargo run --release -p risk-ai -- train [--dir <data-root>] [--apply]`.
+- v7.1 expands the linear evaluator from 10 to 15 tuned features (adding capital defense, chokepoint control, contested reach, border pressure, and weak-enemy bonus) with serde defaults so older v7 artifacts migrate transparently.
+- **Hardware auto-calibration (RAC):** the bot benchmarks local evaluator throughput at startup (or via owner-only `/calibrate`), caches only a small numeric profile under `res/config/riskgine/calibration.json`, and scales MCTS budgets/iterations. No hardware identifiers or host details are stored or uploaded.
+- **Optional NNUE-style nonlinear evaluator:** a tiny deterministic 1-hidden-layer tanh residual network can be trained from the same consented positions and stored inside the weights-only artifact. Enable it at build time with the `nnue` Cargo feature (`--features nnue`); otherwise, or when the network is missing/disabled/invalid, the linear evaluator is used automatically.
+- CLI equivalents: `cargo run --release -p risk-ai -- train [--dir <data-root>] [--apply]` and `cargo run --release -p risk-ai -- calibrate`.
 
 ### Optional environment settings
 

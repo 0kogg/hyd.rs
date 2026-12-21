@@ -235,20 +235,28 @@ pub async fn advance_bot_turns(
         let adj_for_ai = bundle.adjacency.clone();
         let topo_for_ai = std::sync::Arc::clone(&bundle.topology);
         let nid_for_ai = nation_id.clone();
+        let calibration = state
+            .calibration
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| risk_ai::calibrate_local());
         let chosen = tokio::task::spawn_blocking(move || {
             if is_hard {
+                let base_cfg = MctsConfig {
+                    budget_ms: 150,
+                    max_iterations: 48,
+                    rollout_plies: 3,
+                    exploration: 1.15,
+                    tt_entries: 4096,
+                };
+                let cfg = calibration.adjust_mcts_config(base_cfg);
                 search_best_move_mcts_with_arc(
                     &game_for_ai,
                     topo_for_ai,
                     &adj_for_ai,
                     &nid_for_ai,
                     limit,
-                    MctsConfig {
-                        budget_ms: 150,
-                        max_iterations: 48,
-                        rollout_plies: 3,
-                        exploration: 1.15,
-                    },
+                    cfg,
                 )
                 .best_targets
             } else {

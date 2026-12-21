@@ -1,6 +1,7 @@
 {
-  "engineVersion": "v7",
-  "evaluatorVersion": 70,
+  "schemaVersion": 3,
+  "engineVersion": "v7.1",
+  "evaluatorVersion": 71,
   "trainedAt": 0,
   "matches": 0,
   "positions": 0,
@@ -17,6 +18,11 @@
     "componentPenalty": 0.65,
     "supplyPenalty": 1.5,
     "counterThreat": 0.35,
-    "campaignIncome": 0.22
+    "campaignIncome": 0.22,
+    "capitalDefense": 1.0,
+    "chokepoint": 0.08,
+    "contestedReach": 0.05,
+    "borderPressure": 0.04,
+    "weakEnemyBonus": 0.08
   }
 }

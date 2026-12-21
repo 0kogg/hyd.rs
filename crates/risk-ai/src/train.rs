@@ -6,8 +6,8 @@ use risk_map::AdjacencyTable;
 use risk_storage::{reconstruct_game_at, MatchReplay};
 
 use crate::{
-    evaluate_fast_board, EvalWeights, FastBoard, WeightsArtifact, EVALUATOR_VERSION,
-    RISKGINE_VERSION,
+    evaluate_fast_board_linear, EvalWeights, FastBoard, WeightsArtifact, EVALUATOR_VERSION,
+    RISKGINE_VERSION, WEIGHTS_SCHEMA_VERSION,
 };
 
 pub const WEIGHTS_REL_PATH: &str = "res/config/riskgine/weights.json";
@@ -53,6 +53,8 @@ pub struct TrainOutcome {
     pub applied: bool,
     pub artifact_path: Option<PathBuf>,
     pub weights: EvalWeights,
+    pub nnue_trained: bool,
+    pub nnue_validation_loss: Option<f32>,
 }
 
 /// Extracts both position labels and move-quality labels from one finished replay.
@@ -146,7 +148,7 @@ pub fn replay_loss(samples: &[ReplaySample], weights: &EvalWeights) -> f32 {
         let mut alive = Vec::with_capacity(n);
         for (ni, score_slot) in scores.iter_mut().enumerate() {
             if board.territory_count(ni) > 0 {
-                *score_slot = evaluate_fast_board(board, weights, ni);
+                *score_slot = evaluate_fast_board_linear(board, weights, ni);
                 alive.push(ni);
             }
         }
@@ -177,8 +179,8 @@ pub fn move_quality_loss(samples: &[MoveSample], weights: &EvalWeights) -> f32 {
     }
     let mut loss = 0.0f64;
     for sample in samples {
-        let before = evaluate_fast_board(&sample.before, weights, sample.before_actor_idx);
-        let after = evaluate_fast_board(&sample.after, weights, sample.after_actor_idx);
+        let before = evaluate_fast_board_linear(&sample.before, weights, sample.before_actor_idx);
+        let after = evaluate_fast_board_linear(&sample.after, weights, sample.after_actor_idx);
         let y = if sample.won { 1.0 } else { 0.0 };
         let pred = 1.0 / (1.0 + (-(after - before) / 2.0).exp());
         loss += ((pred - y) as f64).powi(2);
@@ -213,7 +215,12 @@ fn weight_slot(weights: &mut EvalWeights, idx: usize) -> &mut f32 {
         6 => &mut weights.component_penalty,
         7 => &mut weights.supply_penalty,
         8 => &mut weights.counter_threat,
-        _ => &mut weights.campaign_income,
+        9 => &mut weights.campaign_income,
+        10 => &mut weights.capital_defense,
+        11 => &mut weights.chokepoint,
+        12 => &mut weights.contested_reach,
+        13 => &mut weights.border_pressure,
+        _ => &mut weights.weak_enemy_bonus,
     }
 }
 
@@ -221,7 +228,7 @@ fn clamp_weight(idx: usize, value: f32) -> f32 {
     match idx {
         0 => value.clamp(0.05, 5.0),
         2 => value.clamp(0.05, 10.0),
-        1 | 6 | 7 => value.clamp(0.0, 6.0),
+        1 | 6 | 7 | 10 => value.clamp(0.0, 6.0),
         _ => value.clamp(0.0, 4.0),
     }
 }
@@ -237,7 +244,7 @@ pub fn tune_eval_weights_with_moves(
     }
     let mut best_loss = combined_loss(positions, moves, &weights);
     for step in [0.15f32, 0.05, 0.02] {
-        for idx in 0..10 {
+        for idx in 0..15 {
             for dir in [-1.0f32, 1.0] {
                 let mut candidate = weights;
                 let next = clamp_weight(idx, *weight_slot(&mut candidate, idx) + dir * step);
@@ -361,11 +368,38 @@ pub fn train_from_paths(
     };
 
     let improved = validation_loss_after + 1e-6 < validation_loss_before;
+    // Train the optional tiny nonlinear residual network on the same consented positions.
+    let nnue_eval_positions = if !val_pos.is_empty() {
+        &val_pos
+    } else {
+        &train_pos
+    };
+    let nnue_candidate = if train_pos.is_empty() {
+        None
+    } else {
+        crate::nnue::train_nnue_network(&train_pos, &tuned)
+    };
+    let nnue_validation_loss = nnue_candidate
+        .as_ref()
+        .map(|net| crate::nnue::nnue_position_loss(nnue_eval_positions, &tuned, net));
+    let nnue_validated = match &nnue_candidate {
+        Some(net) => {
+            let linear_val = crate::train::replay_loss(nnue_eval_positions, &tuned);
+            crate::nnue::nnue_position_loss(nnue_eval_positions, &tuned, net) + 1e-6 < linear_val
+        }
+        None => false,
+    };
+    let nnue = nnue_candidate.map(|mut net| {
+        net.enabled = nnue_validated;
+        net
+    });
+    let nnue_trained = nnue.is_some();
     let trained_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let artifact = WeightsArtifact {
+        schema_version: WEIGHTS_SCHEMA_VERSION,
         engine_version: RISKGINE_VERSION.to_owned(),
         evaluator_version: EVALUATOR_VERSION,
         trained_at,
@@ -375,6 +409,7 @@ pub fn train_from_paths(
         train_loss: train_loss_after,
         validation_loss: validation_loss_after,
         weights: tuned,
+        nnue,
     };
     artifact.validate()?;
 
@@ -400,6 +435,8 @@ pub fn train_from_paths(
         applied,
         artifact_path,
         weights: tuned,
+        nnue_trained,
+        nnue_validation_loss,
     })
 }
 
@@ -535,6 +572,7 @@ mod tests {
     #[test]
     fn weights_artifact_validates_and_roundtrips() {
         let artifact = WeightsArtifact {
+            schema_version: WEIGHTS_SCHEMA_VERSION,
             engine_version: RISKGINE_VERSION.to_owned(),
             evaluator_version: EVALUATOR_VERSION,
             trained_at: 42,
@@ -544,11 +582,48 @@ mod tests {
             train_loss: 0.4,
             validation_loss: 0.5,
             weights: EvalWeights::default(),
+            nnue: None,
         };
         artifact.validate().unwrap();
         let encoded = serde_json::to_vec(&artifact).unwrap();
         let decoded: WeightsArtifact = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, artifact);
+    }
+
+    #[test]
+    fn v7_ten_field_artifact_migrates_with_defaults_and_schema() {
+        let legacy = r#"{
+            "engineVersion": "v7",
+            "evaluatorVersion": 70,
+            "trainedAt": 0,
+            "matches": 0,
+            "positions": 0,
+            "moveSamples": 0,
+            "trainLoss": 0.0,
+            "validationLoss": 0.0,
+            "weights": {
+                "territory": 1.0,
+                "claimsPerTurn": 0.75,
+                "claimBreakpoint": 2.0,
+                "interior": 0.45,
+                "frontier": 0.12,
+                "growthReach": 0.25,
+                "componentPenalty": 0.65,
+                "supplyPenalty": 1.5,
+                "counterThreat": 0.35,
+                "campaignIncome": 0.22
+            }
+        }"#;
+        let artifact: WeightsArtifact = serde_json::from_str(legacy).unwrap();
+        assert_eq!(artifact.schema_version, 1);
+        assert!(artifact.validate().is_ok());
+        let defaults = EvalWeights::default();
+        assert_eq!(artifact.weights.capital_defense, defaults.capital_defense);
+        assert_eq!(artifact.weights.chokepoint, defaults.chokepoint);
+        assert_eq!(artifact.weights.contested_reach, defaults.contested_reach);
+        assert_eq!(artifact.weights.border_pressure, defaults.border_pressure);
+        assert_eq!(artifact.weights.weak_enemy_bonus, defaults.weak_enemy_bonus);
+        assert!(artifact.nnue.is_none());
     }
 
     #[test]
@@ -604,6 +679,9 @@ mod tests {
             assert_eq!(saved.matches, 2);
             assert_eq!(saved.engine_version, RISKGINE_VERSION);
             assert_eq!(saved.evaluator_version, EVALUATOR_VERSION);
+            assert_eq!(saved.schema_version, WEIGHTS_SCHEMA_VERSION);
+            assert!(outcome.nnue_trained);
+            assert!(outcome.nnue_validation_loss.is_some());
         }
         let _ = std::fs::remove_dir_all(&base);
     }

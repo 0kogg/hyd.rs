@@ -6,8 +6,14 @@ use risk_map::AdjacencyTable;
 use serde::{Deserialize, Serialize};
 
 use crate::board::{Bitset, CampaignCache, FastBoard};
+use crate::nnue::{NnueNetwork, NNUE_FEATURE_COUNT};
 
-/// Tunable linear evaluation weights (optimized offline via `risk-ai train` / `selfplay`).
+/// Current weights-only artifact schema. Schema 1 was Riskgine v7's 10 linear weights;
+/// schema 2 added the 5 extra state features; schema 3 adds the optional NNUE payload.
+pub const WEIGHTS_SCHEMA_VERSION: u32 = 3;
+
+/// Tunable evaluation weights (15 linear features, optimized offline via `risk-ai train` / `selfplay`).
+/// Newer fields have serde defaults so v7 (10-field) weight artifacts migrate transparently.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvalWeights {
@@ -21,6 +27,32 @@ pub struct EvalWeights {
     pub supply_penalty: f32,
     pub counter_threat: f32,
     pub campaign_income: f32,
+    #[serde(default = "default_capital_defense")]
+    pub capital_defense: f32,
+    #[serde(default = "default_chokepoint")]
+    pub chokepoint: f32,
+    #[serde(default = "default_contested_reach")]
+    pub contested_reach: f32,
+    #[serde(default = "default_border_pressure")]
+    pub border_pressure: f32,
+    #[serde(default = "default_weak_enemy_bonus")]
+    pub weak_enemy_bonus: f32,
+}
+
+fn default_capital_defense() -> f32 {
+    1.0
+}
+fn default_chokepoint() -> f32 {
+    0.08
+}
+fn default_contested_reach() -> f32 {
+    0.05
+}
+fn default_border_pressure() -> f32 {
+    0.04
+}
+fn default_weak_enemy_bonus() -> f32 {
+    0.08
 }
 
 fn hardcoded_default_weights() -> EvalWeights {
@@ -35,6 +67,11 @@ fn hardcoded_default_weights() -> EvalWeights {
         supply_penalty: 1.5,
         counter_threat: 0.35,
         campaign_income: 0.22,
+        capital_defense: default_capital_defense(),
+        chokepoint: default_chokepoint(),
+        contested_reach: default_contested_reach(),
+        border_pressure: default_border_pressure(),
+        weak_enemy_bonus: default_weak_enemy_bonus(),
     }
 }
 
@@ -53,10 +90,16 @@ impl Default for EvalWeights {
     }
 }
 
+fn default_weights_schema() -> u32 {
+    1
+}
+
 /// Small weights-only artifact written by `risk-ai train` and the owner-only `/train` command.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeightsArtifact {
+    #[serde(default = "default_weights_schema")]
+    pub schema_version: u32,
     pub engine_version: String,
     pub evaluator_version: u32,
     pub trained_at: u64,
@@ -71,6 +114,9 @@ pub struct WeightsArtifact {
     #[serde(default)]
     pub validation_loss: f32,
     pub weights: EvalWeights,
+    /// Optional tiny nonlinear network trained from the same consented replay positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nnue: Option<NnueNetwork>,
 }
 
 impl WeightsArtifact {
@@ -78,6 +124,12 @@ impl WeightsArtifact {
     pub fn validate(&self) -> Result<(), String> {
         if self.engine_version.trim().is_empty() {
             return Err("engineVersion must not be empty".to_owned());
+        }
+        if self.schema_version == 0 || self.schema_version > WEIGHTS_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported schemaVersion {} (max {})",
+                self.schema_version, WEIGHTS_SCHEMA_VERSION
+            ));
         }
         if self.evaluator_version == 0 {
             return Err("evaluatorVersion must be positive".to_owned());
@@ -94,6 +146,11 @@ impl WeightsArtifact {
             w.supply_penalty,
             w.counter_threat,
             w.campaign_income,
+            w.capital_defense,
+            w.chokepoint,
+            w.contested_reach,
+            w.border_pressure,
+            w.weak_enemy_bonus,
         ];
         if fields.iter().any(|v| !v.is_finite()) {
             return Err("weights must all be finite".to_owned());
@@ -102,6 +159,9 @@ impl WeightsArtifact {
             return Err(
                 "weights must be non-negative with positive territory/breakpoint".to_owned(),
             );
+        }
+        if let Some(net) = &self.nnue {
+            net.validate()?;
         }
         Ok(())
     }
@@ -113,6 +173,7 @@ pub fn embedded_weights_artifact() -> WeightsArtifact {
         "../../../res/config/riskgine/weights.json"
     ))
     .unwrap_or_else(|_| WeightsArtifact {
+        schema_version: WEIGHTS_SCHEMA_VERSION,
         engine_version: crate::RISKGINE_VERSION.to_owned(),
         evaluator_version: crate::EVALUATOR_VERSION,
         trained_at: 0,
@@ -122,10 +183,64 @@ pub fn embedded_weights_artifact() -> WeightsArtifact {
         train_loss: 0.0,
         validation_loss: 0.0,
         weights: hardcoded_default_weights(),
+        nnue: None,
     })
 }
 
-/// Result of a Riskgine v7 static + counter-threat evaluation across all surviving nations.
+#[cfg(feature = "nnue")]
+struct ActiveNnue {
+    weights: EvalWeights,
+    network: NnueNetwork,
+}
+
+#[cfg(feature = "nnue")]
+fn active_nnue() -> Option<&'static ActiveNnue> {
+    static ACTIVE: OnceLock<Option<ActiveNnue>> = OnceLock::new();
+    ACTIVE
+        .get_or_init(|| {
+            let artifact = embedded_weights_artifact();
+            artifact.validate().ok()?;
+            let network = artifact.nnue?;
+            if !network.enabled {
+                return None;
+            }
+            Some(ActiveNnue {
+                weights: artifact.weights,
+                network,
+            })
+        })
+        .as_ref()
+}
+
+#[cfg(not(feature = "nnue"))]
+fn active_nnue() -> Option<&'static ActiveNnue> {
+    None
+}
+
+#[cfg(not(feature = "nnue"))]
+struct ActiveNnue;
+
+#[cfg(not(feature = "nnue"))]
+impl ActiveNnue {
+    fn matches(&self, _weights: &EvalWeights) -> bool {
+        false
+    }
+    fn residual(&self, _features: &[f32; NNUE_FEATURE_COUNT]) -> f32 {
+        0.0
+    }
+}
+
+#[cfg(feature = "nnue")]
+impl ActiveNnue {
+    fn matches(&self, weights: &EvalWeights) -> bool {
+        self.weights == *weights
+    }
+    fn residual(&self, features: &[f32; NNUE_FEATURE_COUNT]) -> f32 {
+        self.network.forward(features)
+    }
+}
+
+/// Result of a Riskgine v7.1 static + counter-threat evaluation across all surviving nations.
 #[derive(Clone, Debug)]
 pub struct EvalResult {
     /// Raw heuristic score per nation (indexed matching `board.nation_ids`).
@@ -186,19 +301,23 @@ fn phase_multipliers(progress: f32) -> PhaseMultipliers {
     }
 }
 
-/// Fast incremental scorer reading O(1) maintained `EvalState` counters plus stack `Bitset`
-/// unique-expansion scan and optional integer-indexed `CampaignCache` (zero string hashing).
-pub fn score_nation_with_cache(
+struct NationTerms {
+    linear: f32,
+    features: [f32; NNUE_FEATURE_COUNT],
+}
+
+/// Shared feature/evaluator core used by both the linear scorer and the NNUE feature extractor.
+fn nation_terms(
     board: &FastBoard,
     game: Option<&Game>,
     unsupplied: &BTreeSet<String>,
     camp_cache: Option<&CampaignCache>,
     weights: &EvalWeights,
     nation_idx: usize,
-) -> f32 {
+) -> Option<NationTerms> {
     let owned = board.territory_count(nation_idx);
     if owned == 0 {
-        return -100.0;
+        return None;
     }
     let n_tiles = board.num_tiles();
     let threshold = board.constants.claim_increase_threshold.max(1) as f32;
@@ -212,24 +331,54 @@ pub fn score_nation_with_cache(
     } else {
         1.0
     };
-    let exposed_cap_penalty = cap_base * exposed_cap_edges * pm.capital_security;
+    let exposed_cap_penalty =
+        cap_base * exposed_cap_edges * weights.capital_defense * pm.capital_security;
 
     // Deduplicated free expansion reach via stack-allocated Bitset (zero heap alloc <= 320 tiles).
     let mut unique_free = Bitset::new(n_tiles);
+    let mut enemy_border_seen = Bitset::new(n_tiles);
+    let mut contested_seen = Bitset::new(n_tiles);
     let mut unsupplied_cnt = 0usize;
     let mut camp_bonus = 0.0f32;
     let mut visible_income = 0.0f32;
     let mut ammo_camps = 0usize;
     let mut silos = 0usize;
+    let mut chokepoints = 0usize;
+    let mut contested_tiles = 0usize;
+    let mut enemy_edges = 0usize;
 
     for ti in 0..n_tiles {
         if board.owner[ti] != Some(nation_idx) {
             continue;
         }
+        let mut friendly_nbs = 0usize;
+        let mut enemy_nbs = 0usize;
         for &nb in board.adj(ti) {
-            if board.owner[nb].is_none() {
-                unique_free.set(nb);
+            match board.owner[nb] {
+                None => {
+                    unique_free.set(nb);
+                }
+                Some(o) if o == nation_idx => {
+                    friendly_nbs += 1;
+                }
+                Some(o) => {
+                    if !board.are_allied(nation_idx, o) {
+                        enemy_nbs += 1;
+                        enemy_edges += 1;
+                        if enemy_border_seen.contains(nb) {
+                            if !contested_seen.contains(nb) {
+                                contested_seen.set(nb);
+                                contested_tiles += 1;
+                            }
+                        } else {
+                            enemy_border_seen.set(nb);
+                        }
+                    }
+                }
             }
+        }
+        if friendly_nbs >= 2 && enemy_nbs > 0 {
+            chokepoints += 1;
         }
         if let Some(cc) = camp_cache {
             if board.campaign_enabled {
@@ -280,6 +429,7 @@ pub fn score_nation_with_cache(
 
     let mut alive_enemies = 0usize;
     let mut max_enemy_tiles = 0usize;
+    let mut weak_enemies = 0usize;
     for ei in 0..board.nation_ids.len() {
         if ei == nation_idx || board.are_allied(nation_idx, ei) {
             continue;
@@ -289,6 +439,9 @@ pub fn score_nation_with_cache(
             alive_enemies += 1;
             if ec > max_enemy_tiles {
                 max_enemy_tiles = ec;
+            }
+            if owned_f >= ec as f32 * 1.25 {
+                weak_enemies += 1;
             }
         }
     }
@@ -309,16 +462,104 @@ pub fn score_nation_with_cache(
         * weights.counter_threat
         * pm.capital_security.min(1.3);
 
-    owned_f * weights.territory
+    // v7.1 extra state features beyond the original 10 weights.
+    let chokepoint_bonus = chokepoints as f32 * weights.chokepoint * pm.border_efficiency;
+    let contested_bonus = contested_tiles as f32 * weights.contested_reach * pm.expansion;
+    let weak_enemy_bonus = weak_enemies as f32 * weights.weak_enemy_bonus * pm.elimination;
+    let border_pressure_penalty =
+        enemy_edges as f32 * weights.border_pressure * pm.border_efficiency;
+
+    let linear = owned_f * weights.territory
         + claim_bonus
         + shape_bonus
         + expansion_bonus
         + rival_bonus
         + camp_bonus
+        + chokepoint_bonus
+        + contested_bonus
+        + weak_enemy_bonus
         - comp_penalty
         - exposed_cap_penalty
         - supply_penalty
         - counter_threat
+        - border_pressure_penalty;
+
+    let inv_owned = 1.0 / owned_f.max(1.0);
+    let inv_tiles = 1.0 / n_tiles.max(1) as f32;
+    let inv_enemies = 1.0 / alive_enemies.max(1) as f32;
+    let features = [
+        (owned_f * inv_tiles).clamp(0.0, 1.0),
+        (claims_now / 12.0).clamp(0.0, 1.0),
+        (owned_f / threshold).fract().clamp(0.0, 1.0),
+        (interior * inv_owned).clamp(0.0, 1.0),
+        (frontier * inv_owned).clamp(0.0, 1.0),
+        (unique_free.count_ones() as f32 * inv_tiles).clamp(0.0, 1.0),
+        (comps.saturating_sub(1) as f32 / 4.0).clamp(0.0, 1.0),
+        (unsupplied_cnt as f32 * inv_owned).clamp(0.0, 1.0),
+        (counter_threat * inv_owned / 5.0).clamp(0.0, 1.0),
+        (camp_bonus * inv_owned / 10.0).clamp(0.0, 1.0),
+        (exposed_cap_edges * inv_owned / 4.0).clamp(0.0, 1.0),
+        (chokepoints as f32 * inv_owned).clamp(0.0, 1.0),
+        (contested_tiles as f32 * inv_tiles).clamp(0.0, 1.0),
+        (enemy_edges as f32 * inv_owned / 4.0).clamp(0.0, 1.0),
+        (weak_enemies as f32 * inv_enemies).clamp(0.0, 1.0),
+        board.phase_progress().clamp(0.0, 1.0),
+    ];
+
+    Some(NationTerms { linear, features })
+}
+
+/// Fast incremental linear scorer (never applies the optional NNUE residual).
+pub fn score_nation_linear_with_cache(
+    board: &FastBoard,
+    game: Option<&Game>,
+    unsupplied: &BTreeSet<String>,
+    camp_cache: Option<&CampaignCache>,
+    weights: &EvalWeights,
+    nation_idx: usize,
+) -> f32 {
+    nation_terms(board, game, unsupplied, camp_cache, weights, nation_idx)
+        .map(|t| t.linear)
+        .unwrap_or(-100.0)
+}
+
+/// Fast incremental scorer reading O(1) maintained `EvalState` counters plus stack `Bitset`
+/// unique-expansion scan and optional integer-indexed `CampaignCache`. Applies the optional
+/// NNUE residual only when the `nnue` feature is enabled and the embedded artifact carries an
+/// enabled valid network matching the active weights; otherwise returns the linear score.
+pub fn score_nation_with_cache(
+    board: &FastBoard,
+    game: Option<&Game>,
+    unsupplied: &BTreeSet<String>,
+    camp_cache: Option<&CampaignCache>,
+    weights: &EvalWeights,
+    nation_idx: usize,
+) -> f32 {
+    let Some(terms) = nation_terms(board, game, unsupplied, camp_cache, weights, nation_idx) else {
+        return -100.0;
+    };
+    match active_nnue() {
+        Some(active) if active.matches(weights) => terms.linear + active.residual(&terms.features),
+        _ => terms.linear,
+    }
+}
+
+/// Extracts the normalized feature vector used by the NNUE-style residual evaluator.
+pub fn extract_nnue_features(
+    board: &FastBoard,
+    weights: &EvalWeights,
+    nation_idx: usize,
+) -> [f32; NNUE_FEATURE_COUNT] {
+    let empty = BTreeSet::new();
+    nation_terms(board, None, &empty, None, weights, nation_idx)
+        .map(|t| t.features)
+        .unwrap_or([0.0; NNUE_FEATURE_COUNT])
+}
+
+/// Linear-only score helper used by training/logging and as the universal fallback.
+pub fn linear_score_nation(board: &FastBoard, weights: &EvalWeights, nation_idx: usize) -> f32 {
+    let empty = BTreeSet::new();
+    score_nation_linear_with_cache(board, None, &empty, None, weights, nation_idx)
 }
 
 /// Unified core positional scorer kept for API compatibility.
@@ -349,6 +590,15 @@ pub fn evaluate_board(board: &FastBoard, game: &Game, adjacency: &AdjacencyTable
 pub fn evaluate_fast_board(board: &FastBoard, weights: &EvalWeights, nation_idx: usize) -> f32 {
     let empty = BTreeSet::new();
     score_nation_with_cache(board, None, &empty, None, weights, nation_idx)
+}
+
+/// Explicit linear-only fast board evaluation (used for deterministic training/TT baselines).
+pub fn evaluate_fast_board_linear(
+    board: &FastBoard,
+    weights: &EvalWeights,
+    nation_idx: usize,
+) -> f32 {
+    linear_score_nation(board, weights, nation_idx)
 }
 
 /// Campaign-aware fast rollout evaluation using integer-indexed `CampaignCache`.

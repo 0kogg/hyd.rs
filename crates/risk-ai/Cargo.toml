@@ -10,3 +10,9 @@ risk-map.workspace = true
 risk-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+default = []
+# Enables activation of a trained, enabled NNUE network embedded in weights.json.
+# Without this feature (or with a missing/disabled/invalid network) the linear evaluator is used.
+nnue = []

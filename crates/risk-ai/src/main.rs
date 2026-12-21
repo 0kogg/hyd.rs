@@ -137,6 +137,10 @@ fn main() {
                     outcome.improved,
                     outcome.applied
                 );
+                println!(
+                    "Optional tiny NNUE-style network: trained={} validation_loss={:?}",
+                    outcome.nnue_trained, outcome.nnue_validation_loss
+                );
                 if let Some(path) = outcome.artifact_path {
                     println!("Saved weights-only artifact: {}", path.display());
                 }
@@ -145,6 +149,31 @@ fn main() {
             Err(e) => {
                 println!("Riskgine train: {e}");
             }
+        }
+        return;
+    }
+
+    if mode == "calibrate" {
+        let paths = risk_storage::DataPaths::from_env();
+        let t0 = Instant::now();
+        match risk_ai::calibrate_and_save(&paths) {
+            Ok(profile) => {
+                println!(
+                    "Riskgine {} local RAC calibration in {:.2}s: {:.0} evals/s (speed {:.2}x, iteration scale {:.2}x, budget scale {:.2}x, ttEntries {})",
+                    risk_ai::RISKGINE_VERSION,
+                    t0.elapsed().as_secs_f64(),
+                    profile.evals_per_sec,
+                    profile.speed_factor,
+                    profile.iteration_scale,
+                    profile.budget_scale,
+                    profile.tt_entries
+                );
+                println!(
+                    "Cached locally at {} (no hardware, replay, or player data uploaded).",
+                    paths.riskgine_calibration_file().display()
+                );
+            }
+            Err(e) => println!("Riskgine calibrate: {e}"),
         }
         return;
     }
@@ -450,6 +479,7 @@ fn main() {
             max_iterations: 24,
             rollout_plies: 3,
             exploration: 1.15,
+            tt_entries: 2048,
         };
         for g_idx in 0..games {
             let (mut game, n1, n2) = new_match(6, GameMode::Blitzkrieg);
