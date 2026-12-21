@@ -1,8 +1,8 @@
 use poise::serenity_prelude as serenity;
 use rand::rngs::OsRng;
 use risk_core::{
-    compute_all_unsupplied_with_campaign, CampaignAttack, ClaimOverride, EndReason, Feature,
-    GamePhase, StandardAttack, TerritoryType,
+    compute_all_unsupplied_with_campaign, BlitzAttack, BlitzPocketEvent, CampaignAttack,
+    ClaimOverride, EndReason, Feature, Game, GameMode, GamePhase, StandardAttack, TerritoryType,
 };
 use risk_service::{
     build_turn_embed, parse_color, parse_territories, sanitize_error_message, to_title_case,
@@ -92,7 +92,16 @@ pub async fn claim(
     };
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let mut rng = OsRng;
-    let claim_res = if game.is_feature_enabled(Feature::Campaign) {
+    let claim_res = if game.mode == GameMode::Blitzkrieg {
+        game.claim(
+            &nation_id,
+            &parsed,
+            ov,
+            &bundle.adjacency,
+            &BlitzAttack,
+            &mut rng,
+        )
+    } else if game.is_feature_enabled(Feature::Campaign) {
         let unsupplied = compute_all_unsupplied_with_campaign(
             &game.claims,
             &bundle.adjacency,
@@ -138,6 +147,8 @@ pub async fn claim(
         }
     };
 
+    let blitz_pockets = game.resolve_blitzkrieg_pockets(&nation_id, &bundle.adjacency);
+    let blitz_notes = format_blitzkrieg_report(&blitz_pockets, &game);
     let camp_report = game.tick_nation_campaign_turn(&nation_id, &bundle.adjacency, &mut rng);
     let update_ev = game.update(true, &bundle.adjacency)?;
     let ended = game.phase == GamePhase::Ended;
@@ -149,6 +160,7 @@ pub async fn claim(
     }
 
     let mut summary = risk_service::format_claim_summary(&claim_ev, &update_ev, &game);
+    summary.push_str(&blitz_notes);
     append_campaign_report(&mut summary, &camp_report);
     let png = ctx.data().service.render_game(game.clone()).await?;
     let mut spec = build_turn_embed(
@@ -226,12 +238,18 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
 
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let mut rng = OsRng;
-    let camp_report = game
+    let skipped_nid = game
         .current_player()
         .and_then(|p| game.nation_by_leader(&p.identifier.id))
-        .map(|n| n.identifier.id.clone())
-        .map(|nid| game.tick_nation_campaign_turn(&nid, &bundle.adjacency, &mut rng))
-        .unwrap_or_default();
+        .map(|n| n.identifier.id.clone());
+    let (blitz_notes, camp_report) = if let Some(nid) = skipped_nid {
+        let pockets = game.resolve_blitzkrieg_pockets(&nid, &bundle.adjacency);
+        let notes = format_blitzkrieg_report(&pockets, &game);
+        let report = game.tick_nation_campaign_turn(&nid, &bundle.adjacency, &mut rng);
+        (notes, report)
+    } else {
+        (String::new(), risk_core::CampaignTurnReport::default())
+    };
     let update_ev = game.update(true, &bundle.adjacency)?;
     let ended = game.phase == GamePhase::Ended;
     if ended {
@@ -241,6 +259,7 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     }
 
     let mut summary = risk_service::format_skip_summary(&update_ev);
+    summary.push_str(&blitz_notes);
     append_campaign_report(&mut summary, &camp_report);
     let mut spec = build_turn_embed(
         &game,
@@ -277,6 +296,43 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     )
     .await?;
     Ok(())
+}
+
+fn format_blitzkrieg_report(pockets: &[BlitzPocketEvent], game: &Game) -> String {
+    let mut out = String::new();
+    for ev in pockets {
+        let from_name = game
+            .nation(&ev.from_nation_id)
+            .and_then(|n| game.player(&n.leader_identifier.id))
+            .map(|p| p.name.as_str())
+            .unwrap_or(ev.from_nation_id.as_str());
+        let tile_preview = if ev.tiles.len() <= 6 {
+            ev.tiles.join(", ")
+        } else {
+            format!(
+                "{} (+{} more)",
+                ev.tiles[..6].join(", "),
+                ev.tiles.len() - 6
+            )
+        };
+        let count = ev.tiles.len();
+        let noun = if count == 1 { "tile" } else { "tiles" };
+        if let Some(ref winner_id) = ev.to_nation_id {
+            let winner_name = game
+                .nation(winner_id)
+                .and_then(|n| game.player(&n.leader_identifier.id))
+                .map(|p| p.name.as_str())
+                .unwrap_or(winner_id.as_str());
+            out.push_str(&format!(
+                "\nPocket annexed: **{winner_name}** took {count} {noun} from **{from_name}** ({tile_preview})."
+            ));
+        } else {
+            out.push_str(&format!(
+                "\nPocket collapsed: {count} {noun} from **{from_name}** turned neutral ({tile_preview})."
+            ));
+        }
+    }
+    out
 }
 
 fn append_campaign_report(summary: &mut String, report: &risk_core::CampaignTurnReport) {

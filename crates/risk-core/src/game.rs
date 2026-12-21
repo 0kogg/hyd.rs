@@ -73,6 +73,13 @@ pub struct UpdateEvent {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlitzPocketEvent {
+    pub from_nation_id: String,
+    pub to_nation_id: Option<String>,
+    pub tiles: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AllianceEvent {
     pub ally_nation: LegacyNation,
     pub ally_leader: LegacyPlayer,
@@ -195,7 +202,29 @@ impl AttackResolver for StandardAttack {
     }
 }
 
-/// Core Discord-independent Riskrieg game state machine supporting Conquest, Regicide, and Brawl.
+/// Blitzkrieg attack resolver: every valid enemy attack captures immediately.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlitzAttack;
+
+impl AttackResolver for BlitzAttack {
+    fn success(
+        &self,
+        attacker_id: &str,
+        defender_id: &str,
+        territory_id: &str,
+        _adjacency: &AdjacencyTable,
+        claims: &[LegacyClaim],
+        _constants: GameConstants,
+        _rng: &mut impl Rng,
+    ) -> bool {
+        attacker_id != defender_id
+            && claims.iter().any(|c| {
+                c.identifier.id == defender_id && c.territory.identity.raw_value == territory_id
+            })
+    }
+}
+
+/// Core Discord-independent Riskrieg game state machine supporting Conquest, Regicide, Brawl, and Blitzkrieg.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Game {
     pub identifier: StringId,
@@ -366,6 +395,159 @@ impl Game {
             &mut self.campaign,
             adjacency,
         )
+    }
+
+    /// Resolves Blitzkrieg 1-turn pocket annexation for `nation_id`.
+    /// Each disconnected connected component is immediately annexed by the neighboring enemy
+    /// nation with strictly the most unique bordering tiles; ties or isolated pockets turn neutral.
+    /// Respects Campaign `Airport` supply hubs and `rails` when `Feature::Campaign` is enabled.
+    pub fn resolve_blitzkrieg_pockets(
+        &mut self,
+        nation_id: &str,
+        adjacency: &AdjacencyTable,
+    ) -> Vec<BlitzPocketEvent> {
+        if self.mode != GameMode::Blitzkrieg || self.phase != GamePhase::Active {
+            return Vec::new();
+        }
+        let campaign_enabled = self.is_feature_enabled(Feature::Campaign);
+        let status = crate::campaign::compute_supply_status_with_campaign(
+            nation_id,
+            &self.claims,
+            adjacency,
+            campaign_enabled.then_some(&self.campaign),
+        );
+        if status.unsupplied.is_empty() {
+            return Vec::new();
+        }
+
+        // Group unsupplied territories into connected components (using adjacency and rails).
+        let mut rail_links: HashMap<&str, Vec<&str>> = HashMap::new();
+        if campaign_enabled {
+            for (a, b) in &self.campaign.rails {
+                if status.unsupplied.contains(a) && status.unsupplied.contains(b) {
+                    rail_links.entry(a.as_str()).or_default().push(b.as_str());
+                    rail_links.entry(b.as_str()).or_default().push(a.as_str());
+                }
+            }
+        }
+
+        let mut remaining: BTreeSet<String> = status.unsupplied;
+        let mut components: Vec<Vec<String>> = Vec::new();
+        while let Some(seed) = remaining.iter().next().cloned() {
+            remaining.remove(&seed);
+            let mut queue = VecDeque::new();
+            queue.push_back(seed.clone());
+            let mut comp = vec![seed];
+            while let Some(cur) = queue.pop_front() {
+                if let Some(neighbors) = adjacency.neighbors(&cur) {
+                    for nb in neighbors {
+                        if remaining.remove(nb) {
+                            comp.push(nb.clone());
+                            queue.push_back(nb.clone());
+                        }
+                    }
+                }
+                if let Some(linked) = rail_links.get(cur.as_str()) {
+                    for &nb in linked {
+                        if remaining.remove(nb) {
+                            comp.push(nb.to_owned());
+                            queue.push_back(nb.to_owned());
+                        }
+                    }
+                }
+            }
+            comp.sort();
+            components.push(comp);
+        }
+
+        let owner_by_tid: HashMap<String, String> = self
+            .claims
+            .iter()
+            .map(|c| {
+                (
+                    c.territory.identity.raw_value.clone(),
+                    c.identifier.id.clone(),
+                )
+            })
+            .collect();
+
+        let mut events = Vec::new();
+        for comp in components {
+            let mut border_tiles_by_nation: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for tid in &comp {
+                if let Some(neighbors) = adjacency.neighbors(tid) {
+                    for nb in neighbors {
+                        if let Some(owner) = owner_by_tid.get(nb) {
+                            if owner != nation_id {
+                                border_tiles_by_nation
+                                    .entry(owner.clone())
+                                    .or_default()
+                                    .insert(nb.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let max_count = border_tiles_by_nation
+                .values()
+                .map(BTreeSet::len)
+                .max()
+                .unwrap_or(0);
+            let winner = if max_count > 0 {
+                let top: Vec<&String> = border_tiles_by_nation
+                    .iter()
+                    .filter(|(_, tiles)| tiles.len() == max_count)
+                    .map(|(nid, _)| nid)
+                    .collect();
+                if top.len() == 1 {
+                    Some(top[0].clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let dropped: HashSet<&str> = comp.iter().map(String::as_str).collect();
+            self.claims.retain(|c| {
+                !(c.identifier.id == nation_id
+                    && dropped.contains(c.territory.identity.raw_value.as_str()))
+            });
+
+            for tid in &comp {
+                self.campaign.disconnected_turns.remove(tid);
+                if let Some(ref winner_id) = winner {
+                    if campaign_enabled {
+                        crate::campaign::on_territory_captured(&mut self.campaign, tid);
+                    }
+                    self.claims.push(LegacyClaim {
+                        identifier: StringId::new(winner_id.as_str()),
+                        territory: LegacyClaimedTerritory {
+                            identity: LegacyTerritoryIdentity {
+                                raw_value: tid.clone(),
+                            },
+                            territory_type: TerritoryType::Plain,
+                        },
+                    });
+                } else if campaign_enabled {
+                    if let Some(s) = self.campaign.settlements.get_mut(tid) {
+                        s.tier = s.tier.degrade();
+                        s.turns_held = 0;
+                    }
+                    if let Some(b) = self.campaign.buildings.get_mut(tid) {
+                        b.damaged = true;
+                    }
+                }
+            }
+
+            events.push(BlitzPocketEvent {
+                from_nation_id: nation_id.to_owned(),
+                to_nation_id: winner,
+                tiles: comp,
+            });
+        }
+        events
     }
 
     pub fn is_feature_enabled(&self, feature: Feature) -> bool {
@@ -729,6 +911,56 @@ impl Game {
         out
     }
 
+    fn reachable_claimable_count(
+        &self,
+        nation_id: &str,
+        adjacency: &AdjacencyTable,
+        limit: usize,
+    ) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let allies = self.allied_nation_ids(nation_id);
+        let mut owned: HashSet<&str> = HashSet::new();
+        let mut blocked: HashSet<&str> = HashSet::new();
+        for c in &self.claims {
+            let tid = c.territory.identity.raw_value.as_str();
+            if c.identifier.id == nation_id {
+                owned.insert(tid);
+                blocked.insert(tid);
+            } else if allies.contains(&c.identifier.id) {
+                blocked.insert(tid);
+            }
+        }
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        for id in owned {
+            if let Some(neighbors) = adjacency.neighbors(id) {
+                for n in neighbors {
+                    if !blocked.contains(n.as_str()) && visited.insert(n.clone()) {
+                        if visited.len() >= limit {
+                            return limit;
+                        }
+                        queue.push_back(n.clone());
+                    }
+                }
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(neighbors) = adjacency.neighbors(&cur) {
+                for n in neighbors {
+                    if !blocked.contains(n.as_str()) && visited.insert(n.clone()) {
+                        if visited.len() >= limit {
+                            return limit;
+                        }
+                        queue.push_back(n.clone());
+                    }
+                }
+            }
+        }
+        visited.len()
+    }
+
     pub fn allowed_claim_amount(&self, nation_id: &str, adjacency: &AdjacencyTable) -> u32 {
         if self.mode == GameMode::Brawl && self.claims.len() != adjacency.len() {
             return 1;
@@ -753,7 +985,11 @@ impl Game {
         {
             max_allowance = max_allowance.saturating_sub(1).max(1);
         }
-        let claimable = self.claimable_territories(nation_id, adjacency).len() as u32;
+        let claimable = if self.mode == GameMode::Blitzkrieg {
+            self.reachable_claimable_count(nation_id, adjacency, max_allowance as usize) as u32
+        } else {
+            self.claimable_territories(nation_id, adjacency).len() as u32
+        };
         claimable.min(max_allowance)
     }
 
@@ -938,12 +1174,14 @@ impl Game {
                 }
 
                 let campaign_enabled = self.is_feature_enabled(Feature::Campaign);
+                let blitzkrieg = self.mode == GameMode::Blitzkrieg;
 
-                // In Campaign mode, allow repeating enemy-owned tiles for concentrated attacks;
-                // unclaimed duplicates are rejected and classic mode deduplicates as in Java.
+                // In Campaign mode (outside Blitzkrieg), allow repeating enemy-owned tiles for
+                // concentrated attacks; unclaimed duplicates are rejected and classic/Blitzkrieg
+                // deduplicates targets.
                 let mut seen = HashSet::new();
                 let mut targets: Vec<String> = Vec::with_capacity(territories.len());
-                if campaign_enabled {
+                if campaign_enabled && !blitzkrieg {
                     let mut dup_unclaimed = Vec::new();
                     for t in territories {
                         let is_new = seen.insert(t.clone());
@@ -1000,21 +1238,37 @@ impl Game {
                     )));
                 }
 
-                let owned_ids: HashSet<&str> = self
+                let mut owned_ids: HashSet<String> = self
                     .claims
                     .iter()
                     .filter(|c| c.identifier.id == nation_id)
-                    .map(|c| c.territory.identity.raw_value.as_str())
+                    .map(|c| c.territory.identity.raw_value.clone())
                     .collect();
-                let not_neighboring: Vec<&str> = targets
-                    .iter()
-                    .filter(|t| {
-                        !adjacency
+                let not_neighboring: Vec<&str> = if blitzkrieg {
+                    // Snaking: each target may neighbor an owned tile or an earlier target in this turn.
+                    let mut missing = Vec::new();
+                    for t in &targets {
+                        let touches_owned = adjacency
                             .neighbors(t)
-                            .is_some_and(|ns| ns.iter().any(|n| owned_ids.contains(n.as_str())))
-                    })
-                    .map(String::as_str)
-                    .collect();
+                            .is_some_and(|ns| ns.iter().any(|n| owned_ids.contains(n.as_str())));
+                        if touches_owned {
+                            owned_ids.insert(t.clone());
+                        } else {
+                            missing.push(t.as_str());
+                        }
+                    }
+                    missing
+                } else {
+                    targets
+                        .iter()
+                        .filter(|t| {
+                            !adjacency
+                                .neighbors(t)
+                                .is_some_and(|ns| ns.iter().any(|n| owned_ids.contains(n.as_str())))
+                        })
+                        .map(String::as_str)
+                        .collect()
+                };
                 if !not_neighboring.is_empty() {
                     return Err(GameError::InvalidState(format!(
                         "The following territories are not neighboring your nation: {}",
@@ -1094,15 +1348,49 @@ impl Game {
                             )));
                         }
                         if targets.len() < allowed {
-                            let mut claimable: Vec<String> = self
-                                .claimable_territories(nation_id, adjacency)
-                                .into_iter()
-                                .filter(|t| !seen.contains(t))
-                                .collect();
-                            claimable.shuffle(rng);
-                            for t in claimable.into_iter().take(allowed - targets.len()) {
-                                seen.insert(t.clone());
-                                targets.push(t);
+                            if blitzkrieg {
+                                let ally_tiles: HashSet<&str> = self
+                                    .claims
+                                    .iter()
+                                    .filter(|c| allies.contains(&c.identifier.id))
+                                    .map(|c| c.territory.identity.raw_value.as_str())
+                                    .collect();
+                                while targets.len() < allowed {
+                                    let mut frontier: BTreeSet<String> = BTreeSet::new();
+                                    for oid in &owned_ids {
+                                        if let Some(ns) = adjacency.neighbors(oid) {
+                                            for n in ns {
+                                                if !owned_ids.contains(n)
+                                                    && !seen.contains(n)
+                                                    && !ally_tiles.contains(n.as_str())
+                                                {
+                                                    frontier.insert(n.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let mut candidates: Vec<String> =
+                                        frontier.into_iter().collect();
+                                    if candidates.is_empty() {
+                                        break;
+                                    }
+                                    candidates.shuffle(rng);
+                                    let chosen = candidates.swap_remove(0);
+                                    owned_ids.insert(chosen.clone());
+                                    seen.insert(chosen.clone());
+                                    targets.push(chosen);
+                                }
+                            } else {
+                                let mut claimable: Vec<String> = self
+                                    .claimable_territories(nation_id, adjacency)
+                                    .into_iter()
+                                    .filter(|t| !seen.contains(t))
+                                    .collect();
+                                claimable.shuffle(rng);
+                                for t in claimable.into_iter().take(allowed - targets.len()) {
+                                    seen.insert(t.clone());
+                                    targets.push(t);
+                                }
                             }
                             if targets.len() != allowed {
                                 return Err(GameError::InvalidState(format!(
@@ -1177,15 +1465,17 @@ impl Game {
                             let econ = self.campaign.economy_mut(nation_id);
                             econ.ammo = econ.ammo.saturating_sub(1);
                         }
-                        if attack.success(
-                            nation_id,
-                            &defender_id,
-                            &territory_id,
-                            adjacency,
-                            &self.claims,
-                            self.constants,
-                            rng,
-                        ) {
+                        if blitzkrieg
+                            || attack.success(
+                                nation_id,
+                                &defender_id,
+                                &territory_id,
+                                adjacency,
+                                &self.claims,
+                                self.constants,
+                                rng,
+                            )
+                        {
                             if let Some(entry) = stack_runs.get_mut(&territory_id) {
                                 entry.1 = true;
                             }

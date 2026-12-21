@@ -102,6 +102,7 @@ pub async fn create(
         ModeChoice::Conquest => GameMode::Conquest,
         ModeChoice::Regicide => GameMode::Regicide,
         ModeChoice::Brawl => GameMode::Brawl,
+        ModeChoice::Blitzkrieg => GameMode::Blitzkrieg,
     };
 
     let attachment_bytes = if let Some(att) = file {

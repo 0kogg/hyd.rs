@@ -216,12 +216,14 @@ pub enum Feature {
 pub const MODE_TYPE_CONQUEST: &str = "com.riskrieg.core.api.game.mode.Conquest";
 pub const MODE_TYPE_REGICIDE: &str = "com.riskrieg.core.api.game.mode.Regicide";
 pub const MODE_TYPE_BRAWL: &str = "com.riskrieg.core.api.game.mode.Brawl";
+pub const MODE_TYPE_BLITZKRIEG: &str = "blitzkrieg";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum GameMode {
     Conquest,
     Regicide,
     Brawl,
+    Blitzkrieg,
 }
 
 impl GameMode {
@@ -230,6 +232,7 @@ impl GameMode {
             MODE_TYPE_CONQUEST | "Conquest" | "CONQUEST" | "conquest" => Some(Self::Conquest),
             MODE_TYPE_REGICIDE | "Regicide" | "REGICIDE" | "regicide" => Some(Self::Regicide),
             MODE_TYPE_BRAWL | "Brawl" | "BRAWL" | "brawl" => Some(Self::Brawl),
+            MODE_TYPE_BLITZKRIEG | "Blitzkrieg" | "BLITZKRIEG" => Some(Self::Blitzkrieg),
             _ => None,
         }
     }
@@ -239,6 +242,7 @@ impl GameMode {
             Self::Conquest => MODE_TYPE_CONQUEST,
             Self::Regicide => MODE_TYPE_REGICIDE,
             Self::Brawl => MODE_TYPE_BRAWL,
+            Self::Blitzkrieg => MODE_TYPE_BLITZKRIEG,
         }
     }
 
@@ -247,6 +251,7 @@ impl GameMode {
             Self::Conquest => "Conquest",
             Self::Regicide => "Regicide",
             Self::Brawl => "Brawl",
+            Self::Blitzkrieg => "Blitzkrieg",
         }
     }
 }

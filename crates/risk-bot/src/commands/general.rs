@@ -17,6 +17,8 @@ pub enum ModeChoice {
     Regicide,
     #[name = "Brawl"]
     Brawl,
+    #[name = "Blitzkrieg"]
+    Blitzkrieg,
 }
 
 #[derive(poise::ChoiceParameter)]
@@ -112,6 +114,9 @@ pub async fn help(
             }
             ModeChoice::Brawl => {
                 "**Brawl**: players claim one territory per turn until the board is full, then fight for control."
+            }
+            ModeChoice::Blitzkrieg => {
+                "**Blitzkrieg**: every attack captures immediately and you can snake chains of tiles in a single `/claim`. Losing your capital relocates it. Cut-off pockets are annexed after 1 turn by the faction surrounding them most (ties turn neutral)."
             }
         };
         embed = embed.field("Game mode", details, false);

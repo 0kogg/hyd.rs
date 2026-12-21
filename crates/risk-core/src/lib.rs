@@ -26,14 +26,14 @@ pub use campaign::{
 };
 
 pub use game::{
-    AllianceEvent, AllianceStatus, AttackResolver, ClaimEvent, ClaimOverride, Dice, EndReason,
-    Game, GameError, StandardAttack, TurnOrder, UpdateEvent,
+    AllianceEvent, AllianceStatus, AttackResolver, BlitzAttack, BlitzPocketEvent, ClaimEvent,
+    ClaimOverride, Dice, EndReason, Game, GameError, StandardAttack, TurnOrder, UpdateEvent,
 };
 pub use legacy::{
     Feature, GameConstants, GameMode, GamePhase, LegacyAlliance, LegacyClaim,
     LegacyClaimedTerritory, LegacyColor, LegacyFeatureFlag, LegacyInstant, LegacyNation,
     LegacyPalette, LegacyPlayer, LegacySave, LegacyTerritoryIdentity, StringId, TerritoryType,
-    MODE_TYPE_BRAWL, MODE_TYPE_CONQUEST, MODE_TYPE_REGICIDE,
+    MODE_TYPE_BLITZKRIEG, MODE_TYPE_BRAWL, MODE_TYPE_CONQUEST, MODE_TYPE_REGICIDE,
 };
 pub use palettes::{
     decode_any_palette_bytes, decode_rkp_bytes, decode_rsp_bytes, default_border_color,
@@ -1033,5 +1033,259 @@ mod tests {
         .unwrap();
         assert!(matches!(stealth, NukeOutcome::Detonated { .. }));
         assert_eq!(game.campaign.tech_of(&n2).industry, 1);
+    }
+
+    struct AlwaysLose;
+    impl AttackResolver for AlwaysLose {
+        fn success(
+            &self,
+            _a: &str,
+            _d: &str,
+            _t: &str,
+            _adj: &AdjacencyTable,
+            _c: &[LegacyClaim],
+            _k: GameConstants,
+            _rng: &mut impl rand::Rng,
+        ) -> bool {
+            false
+        }
+    }
+
+    fn test_graph(names: &[&str], pair_edges: &[(&str, &str)]) -> AdjacencyTable {
+        use risk_map::{Border, RkmMap, Territory};
+        let vertices = names
+            .iter()
+            .map(|id| Territory {
+                id: (*id).to_owned(),
+                nuclei: vec![],
+            })
+            .collect();
+        let edges = pair_edges
+            .iter()
+            .map(|(a, b)| Border {
+                from: (*a).to_owned(),
+                to: (*b).to_owned(),
+            })
+            .collect();
+        let map = RkmMap {
+            codename: "blitz-test".to_owned(),
+            display_name: "Blitz Test".to_owned(),
+            author: "test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        };
+        AdjacencyTable::from_map(&map)
+    }
+
+    fn make_claim(nation_id: &str, territory_id: &str, kind: TerritoryType) -> LegacyClaim {
+        LegacyClaim {
+            identifier: StringId::new(nation_id),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: territory_id.to_owned(),
+                },
+                territory_type: kind,
+            },
+        }
+    }
+
+    #[test]
+    fn blitzkrieg_save_snaking_capture_and_relocation() {
+        let adj = test_graph(
+            &["A", "B", "C", "D", "E"],
+            &[("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")],
+        );
+        let constants = GameConstants {
+            initial_claim_amount: 3,
+            claim_increase_threshold: 5,
+            ..Default::default()
+        };
+        let mut game = Game::new(
+            "g-blitz",
+            GameMode::Blitzkrieg,
+            constants,
+            palette_preset(None),
+            vec![],
+        )
+        .unwrap();
+        game.map_codename = "blitz-test".to_owned();
+        let pal = game.palette.clone();
+        game.add_player("p1", "Red").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Blue").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        let n1 = game.nations[0].identifier.id.clone();
+        let n2 = game.nations[1].identifier.id.clone();
+
+        game.claims = vec![
+            make_claim(&n1, "A", TerritoryType::Capital),
+            make_claim(&n2, "B", TerritoryType::Capital),
+            make_claim(&n2, "C", TerritoryType::Plain),
+            make_claim(&n2, "D", TerritoryType::Plain),
+            make_claim(&n2, "E", TerritoryType::Plain),
+        ];
+        game.phase = GamePhase::Active;
+
+        // Round-trip save preserves Blitzkrieg mode.
+        let json = serde_json::to_string(&game.to_legacy_save()).unwrap();
+        let restored = Game::from_legacy_save(serde_json::from_str(&json).unwrap()).unwrap();
+        assert_eq!(restored.mode, GameMode::Blitzkrieg);
+
+        // Allowed claim count counts reachable chain via snaking (3 instead of 1).
+        assert_eq!(game.allowed_claim_amount(&n1, &adj), 3);
+
+        // Non-contiguous jump (B, D without C) is rejected.
+        let mut rng = StdRng::seed_from_u64(42);
+        let jump_err = game.claim(
+            &n1,
+            &["B".to_owned(), "D".to_owned()],
+            ClaimOverride::Exact,
+            &adj,
+            &AlwaysLose,
+            &mut rng,
+        );
+        assert!(jump_err.is_err());
+
+        // Snaking B -> C -> D succeeds even with AlwaysLose resolver.
+        let ev = game
+            .claim(
+                &n1,
+                &["B".to_owned(), "C".to_owned(), "D".to_owned()],
+                ClaimOverride::None,
+                &adj,
+                &AlwaysLose,
+                &mut rng,
+            )
+            .unwrap();
+        assert_eq!(ev.won_claims.len(), 3);
+        assert!(ev.defended_claims.is_empty());
+
+        // Blue's capital relocated to E (the only remaining tile), so Blue survives.
+        let blue_e = game.claim_by_territory("E").unwrap();
+        assert_eq!(blue_e.identifier.id, n2);
+        assert_eq!(blue_e.territory.territory_type, TerritoryType::Capital);
+
+        // Auto override also snakes forward along a corridor.
+        let auto_adj = test_graph(&["X", "Y", "Z"], &[("X", "Y"), ("Y", "Z")]);
+        let mut auto_game = Game::new(
+            "g-auto",
+            GameMode::Blitzkrieg,
+            GameConstants {
+                initial_claim_amount: 2,
+                ..Default::default()
+            },
+            palette_preset(None),
+            vec![],
+        )
+        .unwrap();
+        auto_game.map_codename = "blitz-test".to_owned();
+        auto_game.add_player("p1", "Red").unwrap();
+        auto_game
+            .create_nation(&pal.sorted_color_set[0], "p1")
+            .unwrap();
+        auto_game.add_player("p2", "Blue").unwrap();
+        auto_game
+            .create_nation(&pal.sorted_color_set[1], "p2")
+            .unwrap();
+        let an1 = auto_game.nations[0].identifier.id.clone();
+        auto_game.claims = vec![make_claim(&an1, "X", TerritoryType::Capital)];
+        auto_game.phase = GamePhase::Active;
+        let auto_ev = auto_game
+            .claim(
+                &an1,
+                &[],
+                ClaimOverride::Auto,
+                &auto_adj,
+                &BlitzAttack,
+                &mut rng,
+            )
+            .unwrap();
+        assert_eq!(auto_ev.free_claims.len(), 2);
+    }
+
+    #[test]
+    fn blitzkrieg_pocket_annexation_majority_tie_and_airport() {
+        // Pocket P1 is surrounded by 2 Red tiles (R1, R2) and 1 Green tile (G1) -> Red annexes.
+        // Pocket P2 is surrounded by 1 Red tile (R3) and 1 Green tile (G2) -> tie -> neutral.
+        // Pocket P3 is disconnected but has an undamaged Airport -> protected in Campaign.
+        let adj = test_graph(
+            &["BCAP", "P1", "R1", "R2", "G1", "P2", "R3", "G2", "P3", "R4"],
+            &[
+                ("P1", "R1"),
+                ("P1", "R2"),
+                ("P1", "G1"),
+                ("P2", "R3"),
+                ("P2", "G2"),
+                ("P3", "R4"),
+            ],
+        );
+        let mut game = Game::new(
+            "g-pocket",
+            GameMode::Blitzkrieg,
+            GameConstants::default(),
+            palette_preset(None),
+            vec![LegacyFeatureFlag {
+                feature: Feature::Campaign,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        game.map_codename = "blitz-test".to_owned();
+        let pal = game.palette.clone();
+        game.add_player("p1", "Blue").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Red").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        game.add_player("p3", "Green").unwrap();
+        game.create_nation(&pal.sorted_color_set[2], "p3").unwrap();
+        let n_blue = game.nations[0].identifier.id.clone();
+        let n_red = game.nations[1].identifier.id.clone();
+        let n_green = game.nations[2].identifier.id.clone();
+
+        game.claims = vec![
+            make_claim(&n_blue, "BCAP", TerritoryType::Capital),
+            make_claim(&n_blue, "P1", TerritoryType::Plain),
+            make_claim(&n_blue, "P2", TerritoryType::Plain),
+            make_claim(&n_blue, "P3", TerritoryType::Plain),
+            make_claim(&n_red, "R1", TerritoryType::Capital),
+            make_claim(&n_red, "R2", TerritoryType::Plain),
+            make_claim(&n_red, "R3", TerritoryType::Plain),
+            make_claim(&n_red, "R4", TerritoryType::Plain),
+            make_claim(&n_green, "G1", TerritoryType::Capital),
+            make_claim(&n_green, "G2", TerritoryType::Plain),
+        ];
+        game.campaign.buildings.insert(
+            "P1".to_owned(),
+            BuildingState {
+                kind: BuildingKind::Factory,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.campaign.buildings.insert(
+            "P3".to_owned(),
+            BuildingState {
+                kind: BuildingKind::Airport,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.phase = GamePhase::Active;
+
+        let events = game.resolve_blitzkrieg_pockets(&n_blue, &adj);
+        assert_eq!(events.len(), 2);
+
+        // P1 annexed by Red (2 > 1); Factory transfers damaged via on_territory_captured.
+        assert_eq!(game.claim_by_territory("P1").unwrap().identifier.id, n_red);
+        assert!(game.campaign.buildings["P1"].damaged);
+
+        // P2 tied (1 == 1); drops to neutral.
+        assert!(game.claim_by_territory("P2").is_none());
+
+        // P3 has an undamaged Airport; stays Blue.
+        assert_eq!(game.claim_by_territory("P3").unwrap().identifier.id, n_blue);
     }
 }
