@@ -1,9 +1,37 @@
-use risk_core::{Game, GameMode};
+use risk_core::{BuildingKind, Game, GameMode, SettlementTier};
 use risk_map::AdjacencyTable;
 
 use crate::board::FastBoard;
 
-/// Result of a Riskgine v1.2 static + counter-threat evaluation across all surviving nations.
+/// Tunable linear evaluation weights (optimized offline via `risk-ai tune`).
+#[derive(Clone, Copy, Debug)]
+pub struct EvalWeights {
+    pub territory: f32,
+    pub claim_breakpoint: f32,
+    pub interior: f32,
+    pub frontier: f32,
+    pub growth_reach: f32,
+    pub supply_penalty: f32,
+    pub counter_threat: f32,
+    pub campaign_income: f32,
+}
+
+impl Default for EvalWeights {
+    fn default() -> Self {
+        Self {
+            territory: 1.0,
+            claim_breakpoint: 2.4,
+            interior: 0.45,
+            frontier: 0.10,
+            growth_reach: 0.08,
+            supply_penalty: 1.5,
+            counter_threat: 0.35,
+            campaign_income: 0.22,
+        }
+    }
+}
+
+/// Result of a Riskgine v4 static + counter-threat evaluation across all surviving nations.
 #[derive(Clone, Debug)]
 pub struct EvalResult {
     /// Raw heuristic score per nation (indexed matching `board.nation_ids`).
@@ -30,9 +58,70 @@ impl EvalResult {
     }
 }
 
-/// Evaluates public board state for all nations (standalone modes + public Campaign signals
-/// + 1-step enemy counter-threat risk). Never reads hidden spy operations or private intel.
+/// Evaluates public board state for all nations using default tuned weights.
+/// Never reads hidden spy operations or private intel.
 pub fn evaluate_board(board: &FastBoard, game: &Game, adjacency: &AdjacencyTable) -> EvalResult {
+    evaluate_board_with_weights(board, game, adjacency, &EvalWeights::default())
+}
+
+/// Fast clone-free board-only evaluation for MCTS rollouts (no `Game` clone required).
+pub fn evaluate_fast_board(board: &FastBoard, weights: &EvalWeights, nation_idx: usize) -> f32 {
+    let threshold = board.constants.claim_increase_threshold.max(1) as f32;
+    let mut owned = 0usize;
+    let mut interior = 0usize;
+    let mut frontier = 0usize;
+    let mut exposed_cap_penalty = 0.0f32;
+    let mut free_reach = 0usize;
+
+    for (ti, &o) in board.owner.iter().enumerate() {
+        if o != Some(nation_idx) {
+            continue;
+        }
+        owned += 1;
+        let mut touches_enemy = false;
+        let mut enemy_nbs = 0usize;
+        for &nb in &board.adj[ti] {
+            match board.owner[nb] {
+                Some(other) if other != nation_idx => {
+                    touches_enemy = true;
+                    enemy_nbs += 1;
+                }
+                None => free_reach += 1,
+                _ => {}
+            }
+        }
+        if touches_enemy {
+            frontier += 1;
+        } else {
+            interior += 1;
+        }
+        if board.is_capital[ti] && touches_enemy {
+            exposed_cap_penalty += if board.mode == GameMode::Regicide {
+                6.5 * enemy_nbs as f32
+            } else {
+                1.0 * enemy_nbs as f32
+            };
+        }
+    }
+    if owned == 0 {
+        return -100.0;
+    }
+    let owned_f = owned as f32;
+    let claim_bonus = (owned_f / threshold).floor() * weights.claim_breakpoint
+        + (owned_f / threshold).fract() * 0.6;
+    let shape_bonus = (interior as f32 * weights.interior) - (frontier as f32 * weights.frontier);
+    let growth_bonus = (free_reach as f32 * weights.growth_reach).min(1.6);
+    owned_f * weights.territory + claim_bonus + shape_bonus + growth_bonus - exposed_cap_penalty
+}
+
+/// Evaluates public board state with explicit `EvalWeights`, including visible Campaign economy,
+/// tech pressure, AmmoCamp/ammo status, and live Nuclear Silo pressure.
+pub fn evaluate_board_with_weights(
+    board: &FastBoard,
+    game: &Game,
+    adjacency: &AdjacencyTable,
+    weights: &EvalWeights,
+) -> EvalResult {
     let n = board.nation_ids.len();
     let mut scores = vec![0.0f32; n];
     if n == 0 {
@@ -95,23 +184,25 @@ pub fn evaluate_board(board: &FastBoard, game: &Game, adjacency: &AdjacencyTable
         }
 
         let owned_f = owned as f32;
-        // Full claim-rate breakpoint bonus plus smooth fractional progress toward next breakpoint.
-        let claim_bonus = (owned_f / threshold).floor() * 2.4 + (owned_f / threshold).fract() * 0.6;
-        let shape_bonus = (interior as f32 * 0.45) - (frontier as f32 * 0.10);
-        let growth_bonus = (free_expansion_reach as f32 * 0.08).min(1.6);
-        let supply_penalty = if board.mode == GameMode::Blitzkrieg {
-            // Blitzkrieg pockets annex in 1 turn instead of 3.
-            unsupplied_cnt as f32 * 2.6
+        let claim_bonus = (owned_f / threshold).floor() * weights.claim_breakpoint
+            + (owned_f / threshold).fract() * 0.6;
+        let shape_bonus =
+            (interior as f32 * weights.interior) - (frontier as f32 * weights.frontier);
+        let growth_bonus = (free_expansion_reach as f32 * weights.growth_reach).min(1.6);
+        let supply_weight = if board.mode == GameMode::Blitzkrieg {
+            weights.supply_penalty * 1.75
         } else {
-            unsupplied_cnt as f32 * 1.5
+            weights.supply_penalty
         };
-
-        // 2-ply risk term: expected value of best enemy counter-attacks next turn.
-        let counter_threat = board.counter_threat_penalty(game, ni, &unsupplied) * 0.35;
+        let supply_penalty = unsupplied_cnt as f32 * supply_weight;
+        let counter_threat =
+            board.counter_threat_penalty(game, ni, &unsupplied) * weights.counter_threat;
 
         let mut camp_bonus = 0.0f32;
         if board.campaign_enabled {
-            // Only count publicly visible map assets (settlements + buildings + rails).
+            let mut visible_income = 0.0f32;
+            let mut ammo_camps = 0usize;
+            let mut silos = 0usize;
             for (ti, &o) in board.owner.iter().enumerate() {
                 if o != Some(ni) {
                     continue;
@@ -119,23 +210,54 @@ pub fn evaluate_board(board: &FastBoard, game: &Game, adjacency: &AdjacencyTable
                 let tid = &board.ids[ti];
                 if let Some(s) = game.campaign.settlements.get(tid) {
                     camp_bonus += match s.tier {
-                        risk_core::SettlementTier::Town => 1.0,
-                        risk_core::SettlementTier::City => 2.2,
-                        risk_core::SettlementTier::Metropolis => 3.6,
+                        SettlementTier::Town => {
+                            visible_income += 2.0;
+                            1.0
+                        }
+                        SettlementTier::City => {
+                            visible_income += 4.0;
+                            2.2
+                        }
+                        SettlementTier::Metropolis => {
+                            visible_income += 7.0;
+                            3.6
+                        }
                     };
                 }
                 if let Some(b) = game.campaign.buildings.get(tid) {
                     let level_mult = 1.0 + 0.25 * f32::from(b.level.saturating_sub(1));
                     let base = if b.damaged { 0.4 } else { 1.4 };
                     camp_bonus += base * level_mult;
+                    if !b.damaged {
+                        match b.kind {
+                            BuildingKind::Factory => {
+                                visible_income += 5.0 * f32::from(b.level.max(1))
+                            }
+                            BuildingKind::AmmoCamp => ammo_camps += 1,
+                            BuildingKind::ResearchCenter if b.level >= 3 => silos += 1,
+                            _ => {}
+                        }
+                    }
                 }
+            }
+            camp_bonus += visible_income * weights.campaign_income;
+            camp_bonus += ammo_camps as f32 * 0.9;
+            camp_bonus += silos as f32 * 3.5;
+
+            if let Some(econ) = game.campaign.economy.get(&board.nation_ids[ni]) {
+                if econ.ammo == 0 {
+                    camp_bonus -= 1.2;
+                }
+                let tech_sum = econ.tech.military + econ.tech.industry + econ.tech.defense;
+                camp_bonus += f32::from(tech_sum) * 0.55;
             }
         }
 
-        *score_slot = owned_f + claim_bonus + shape_bonus + growth_bonus + camp_bonus
-            - exposed_cap_penalty
-            - supply_penalty
-            - counter_threat;
+        *score_slot =
+            owned_f * weights.territory + claim_bonus + shape_bonus + growth_bonus + camp_bonus
+                - exposed_cap_penalty
+                - supply_penalty
+                - counter_threat;
     }
 
     // Map-size-aware softmax so win % is calibrated on both malta (31) and europe (303).

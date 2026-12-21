@@ -226,6 +226,7 @@ pub async fn claim(
                 base_embed,
                 before_game,
                 game.clone(),
+                std::sync::Arc::clone(&bundle.topology),
                 bundle.adjacency.clone(),
                 nation_id,
                 actor_display,

@@ -1,5 +1,6 @@
 pub mod campaign_icons;
 pub mod encode;
+pub mod eval_graph;
 pub mod graph;
 pub mod template;
 pub mod typography;
@@ -14,6 +15,7 @@ use risk_map::{Biome, RkmMetadata};
 pub use campaign_icons::{draw_campaign_icons, draw_campaign_rails, draw_campaign_rails_masked};
 
 pub use encode::{downscale, encode_png, golden_pixel_hash, MAP_TARGET_WIDTH};
+pub use eval_graph::{render_eval_graph_png, EvalMarker};
 pub use graph::render_alliance_graph_png;
 pub use template::{
     adjust_capital_brightness_rgba, blend_src_over, CapitalMask, MapRenderTemplate, RenderError,

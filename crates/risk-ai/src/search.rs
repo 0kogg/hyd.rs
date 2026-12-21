@@ -295,8 +295,27 @@ pub fn analyze_transition(
     display_label: &str,
 ) -> MoveAnalysis {
     let topo = FastTopology::from_adjacency(adjacency);
-    let before_board = FastBoard::from_game_with_topology(before, &topo);
-    let after_board = FastBoard::from_game_with_topology(after, &topo);
+    analyze_transition_with_topology(
+        before,
+        after,
+        &topo,
+        adjacency,
+        actor_nation_id,
+        display_label,
+    )
+}
+
+/// Same as `analyze_transition`, reusing a precomputed `FastTopology` cached on `MapBundle`.
+pub fn analyze_transition_with_topology(
+    before: &Game,
+    after: &Game,
+    topo: &FastTopology,
+    adjacency: &AdjacencyTable,
+    actor_nation_id: &str,
+    display_label: &str,
+) -> MoveAnalysis {
+    let before_board = FastBoard::from_game_with_topology(before, topo);
+    let after_board = FastBoard::from_game_with_topology(after, topo);
     let before_eval = evaluate_board(&before_board, before, adjacency);
     let after_eval = evaluate_board(&after_board, after, adjacency);
 
@@ -318,7 +337,7 @@ pub fn analyze_transition(
     let reply_drop = enemy_best_response_loss(
         after,
         &after_board,
-        &topo,
+        topo,
         adjacency,
         actor_nation_id,
         &mut tt,
@@ -342,7 +361,7 @@ pub fn analyze_transition(
     let best_expected_delta = expected_delta_for_targets(
         before,
         &before_board,
-        &topo,
+        topo,
         adjacency,
         actor_nation_id,
         &suggested_targets,

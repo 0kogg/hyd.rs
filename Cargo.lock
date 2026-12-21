@@ -1614,6 +1614,7 @@ version = "0.1.0"
 dependencies = [
  "lru",
  "rand",
+ "risk-ai",
  "risk-core",
  "risk-map",
  "risk-render",

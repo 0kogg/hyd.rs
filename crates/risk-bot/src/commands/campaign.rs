@@ -17,7 +17,7 @@ use risk_service::{build_turn_embed, DEFAULT_BORDER_RGB};
 use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, format_player_bold, send_public_followup,
-    send_public_followup_returning, spawn_riskgine_action_edit, turn_spec_to_embed,
+    send_public_followup_returning, spawn_riskgine_card_edit, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -433,6 +433,7 @@ pub async fn build(
         .await?;
         return Ok(());
     }
+    let before_game = game.clone();
     let Some(nid) = game.nation_by_leader(&uid).map(|n| n.identifier.id.clone()) else {
         ctx.send(
             poise::CreateReply::default()
@@ -721,14 +722,15 @@ pub async fn build(
     .await?;
     if analysis_on {
         if let Some(msg) = sent_msg {
-            spawn_riskgine_action_edit(
+            spawn_riskgine_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
                 base_embed,
+                before_game,
                 game,
+                std::sync::Arc::clone(&bundle.topology),
                 bundle.adjacency.clone(),
                 nid,
-                "Build".to_owned(),
                 actor,
             );
         }
@@ -785,6 +787,7 @@ pub async fn strike(
         .await?;
         return Ok(());
     }
+    let before_game = game.clone();
     let Some(attacker_nid) = game.nation_by_leader(&uid).map(|n| n.identifier.id.clone()) else {
         ctx.send(
             poise::CreateReply::default()
@@ -880,14 +883,15 @@ pub async fn strike(
     .await?;
     if analysis_on {
         if let Some(msg) = sent_msg {
-            spawn_riskgine_action_edit(
+            spawn_riskgine_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
                 base_embed,
+                before_game,
                 game,
+                std::sync::Arc::clone(&bundle.topology),
                 bundle.adjacency.clone(),
                 attacker_nid,
-                "Strike".to_owned(),
                 actor,
             );
         }
@@ -943,6 +947,7 @@ pub async fn research(
         .await?;
         return Ok(());
     }
+    let before_game = game.clone();
     let Some(nid) = game.nation_by_leader(&uid).map(|n| n.identifier.id.clone()) else {
         ctx.send(
             poise::CreateReply::default()
@@ -1012,14 +1017,15 @@ pub async fn research(
     .await?;
     if analysis_on {
         if let Some(msg) = sent_msg {
-            spawn_riskgine_action_edit(
+            spawn_riskgine_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
                 base_embed,
+                before_game,
                 game,
+                std::sync::Arc::clone(&bundle.topology),
                 bundle.adjacency.clone(),
                 nid,
-                "Research".to_owned(),
                 actor,
             );
         }
@@ -1074,6 +1080,7 @@ pub async fn nuke(
         .await?;
         return Ok(());
     }
+    let before_game = game.clone();
     let Some(attacker_nid) = game.nation_by_leader(&uid).map(|n| n.identifier.id.clone()) else {
         ctx.send(
             poise::CreateReply::default()
@@ -1189,14 +1196,15 @@ pub async fn nuke(
     .await?;
     if analysis_on {
         if let Some(msg) = sent_msg {
-            spawn_riskgine_action_edit(
+            spawn_riskgine_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
                 base_embed,
+                before_game,
                 game,
+                std::sync::Arc::clone(&bundle.topology),
                 bundle.adjacency.clone(),
                 attacker_nid,
-                "Nuclear Strike".to_owned(),
                 actor,
             );
         }

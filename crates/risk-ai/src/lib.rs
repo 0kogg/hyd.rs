@@ -4,13 +4,19 @@ pub mod eval;
 pub mod mcts;
 pub mod search;
 
-pub use board::{FastBoard, FastTopology};
+pub use board::{tt_get, tt_insert, FastBoard, FastTopology};
 pub use dice_lut::win_probability;
-pub use eval::{evaluate_board, EvalResult};
-pub use mcts::{search_best_move_mcts, MctsConfig, MctsResult};
+pub use eval::{
+    evaluate_board, evaluate_board_with_weights, evaluate_fast_board, EvalResult, EvalWeights,
+};
+pub use mcts::{
+    search_best_move_mcts, search_best_move_mcts_with_topology, solve_endgame_if_small, MctsConfig,
+    MctsResult,
+};
 pub use search::{
-    accuracy_from_avg_loss, analyze_transition, enemy_best_response_loss, format_eval_badge,
-    format_win_bar, recommend_move, recommend_move_with_board, MoveAnalysis, MoveGrade,
+    accuracy_from_avg_loss, analyze_transition, analyze_transition_with_topology,
+    enemy_best_response_loss, format_eval_badge, format_win_bar, recommend_move,
+    recommend_move_with_board, MoveAnalysis, MoveGrade,
 };
 
 #[cfg(test)]

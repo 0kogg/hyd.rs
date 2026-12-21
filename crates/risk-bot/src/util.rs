@@ -358,11 +358,11 @@ pub fn build_riskgine_embed(analysis: &risk_ai::MoveAnalysis) -> serenity::Creat
         .title(title)
         .description(desc)
         .footer(serenity::CreateEmbedFooter::new(
-            "Riskgine v3 (Beta, Experimental)",
+            "Riskgine v4 (Beta, Experimental)",
         ))
 }
 
-/// Runs Riskgine v3 evaluation in the background and edits the sent turn message in place
+/// Runs Riskgine v4 evaluation in the background and edits the sent turn message in place
 /// to attach the clean 2nd Riskgine card (zero extra messages, zero delay on the move).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_riskgine_card_edit(
@@ -371,13 +371,21 @@ pub fn spawn_riskgine_card_edit(
     base_embed: serenity::CreateEmbed,
     before_game: risk_core::Game,
     after_game: risk_core::Game,
+    topo: std::sync::Arc<risk_ai::FastTopology>,
     adj: risk_map::AdjacencyTable,
     nation_id: String,
     actor_label: String,
 ) {
     tokio::spawn(async move {
         let Ok(analysis) = tokio::task::spawn_blocking(move || {
-            risk_ai::analyze_transition(&before_game, &after_game, &adj, &nation_id, &actor_label)
+            risk_ai::analyze_transition_with_topology(
+                &before_game,
+                &after_game,
+                &topo,
+                &adj,
+                &nation_id,
+                &actor_label,
+            )
         })
         .await
         else {
@@ -392,54 +400,6 @@ pub fn spawn_riskgine_card_edit(
             .await
         {
             tracing::warn!("Failed to edit embed with Riskgine analysis: {e}");
-        }
-    });
-}
-
-/// Same as `spawn_riskgine_card_edit`, for non-`/claim` Campaign actions (`/build`, `/strike`,
-/// `/research`, `/nuke`) whose impact may not change territory counts directly.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_riskgine_action_edit(
-    http: std::sync::Arc<serenity::Http>,
-    mut msg: serenity::Message,
-    base_embed: serenity::CreateEmbed,
-    game: risk_core::Game,
-    adj: risk_map::AdjacencyTable,
-    nation_id: String,
-    action_label: String,
-    actor_label: String,
-) {
-    tokio::spawn(async move {
-        let Ok((wp, score)) = tokio::task::spawn_blocking(move || {
-            let board = risk_ai::FastBoard::from_game(&game, &adj);
-            let eval = risk_ai::evaluate_board(&board, &game, &adj);
-            (
-                eval.win_prob_for(&board, &nation_id),
-                eval.score_for(&board, &nation_id),
-            )
-        })
-        .await
-        else {
-            return;
-        };
-        let pct = (wp * 100.0).round().clamp(0.0, 100.0) as i32;
-        let card = serenity::CreateEmbed::new()
-            .color(0x78909C)
-            .title(format!("{action_label} · {pct}% win"))
-            .description(format!(
-                "{actor_label} updated the board (eval `{score:+.1}`)."
-            ))
-            .footer(serenity::CreateEmbedFooter::new(
-                "Riskgine v3 (Beta, Experimental)",
-            ));
-        if let Err(e) = msg
-            .edit(
-                &http,
-                serenity::EditMessage::new().embeds(vec![base_embed, card]),
-            )
-            .await
-        {
-            tracing::warn!("Failed to edit Campaign embed with Riskgine card: {e}");
         }
     });
 }

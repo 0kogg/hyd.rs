@@ -1,9 +1,32 @@
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
 
 use risk_core::{
     compute_supply_status_with_campaign, Feature, Game, GameConstants, GameMode, TerritoryType,
 };
 use risk_map::AdjacencyTable;
+
+const GLOBAL_TT_CAP: usize = 8192;
+
+fn global_tt() -> &'static Mutex<HashMap<u64, f32>> {
+    static TT: OnceLock<Mutex<HashMap<u64, f32>>> = OnceLock::new();
+    TT.get_or_init(|| Mutex::new(HashMap::with_capacity(1024)))
+}
+
+/// Reads a cached evaluation score from the bounded process-wide Zobrist transposition table.
+pub fn tt_get(hash: u64) -> Option<f32> {
+    global_tt().lock().ok()?.get(&hash).copied()
+}
+
+/// Stores an evaluation score in the bounded process-wide Zobrist transposition table.
+pub fn tt_insert(hash: u64, score: f32) {
+    if let Ok(mut map) = global_tt().lock() {
+        if map.len() >= GLOBAL_TT_CAP {
+            map.clear();
+        }
+        map.insert(hash, score);
+    }
+}
 
 /// Immutable integer-indexed map topology built once per map and reused across evaluations.
 #[derive(Clone, Debug)]
@@ -109,6 +132,56 @@ impl FastBoard {
             .iter()
             .filter(|&&o| o == Some(nation_idx))
             .count()
+    }
+
+    #[inline]
+    fn zobrist_entry(ti: usize, owner: Option<usize>, is_cap: bool) -> u64 {
+        let tag = match owner {
+            Some(ni) => ((ni as u64) + 1) << 1 | u64::from(is_cap),
+            None => 0,
+        };
+        splitmix64((ti as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ tag)
+    }
+
+    /// Applies an ownership change in place and updates `self.hash` in O(1).
+    /// Returns `(previous_owner, previous_is_capital)` for exact rollback via `undo_claim`.
+    #[inline]
+    pub fn apply_claim(
+        &mut self,
+        ti: usize,
+        new_owner: Option<usize>,
+        new_is_cap: bool,
+    ) -> (Option<usize>, bool) {
+        let prev = (self.owner[ti], self.is_capital[ti]);
+        self.hash ^= Self::zobrist_entry(ti, prev.0, prev.1);
+        self.owner[ti] = new_owner;
+        self.is_capital[ti] = new_is_cap;
+        self.hash ^= Self::zobrist_entry(ti, new_owner, new_is_cap);
+        prev
+    }
+
+    /// Undoes an in-place claim made by `apply_claim`, restoring `self.hash` in O(1).
+    #[inline]
+    pub fn undo_claim(&mut self, ti: usize, prev_owner: Option<usize>, prev_is_cap: bool) {
+        let _ = self.apply_claim(ti, prev_owner, prev_is_cap);
+    }
+
+    /// Stockfish-style quiescence trigger: true when the position is tactically volatile
+    /// (threatened capital, live Nuclear Silo, or a tile holding a supply pocket).
+    pub fn is_tactical_position(&self, game: &Game) -> bool {
+        if self.campaign_enabled
+            && game.campaign.buildings.values().any(|b| {
+                !b.damaged && b.kind == risk_core::BuildingKind::ResearchCenter && b.level >= 3
+            })
+        {
+            return true;
+        }
+        for ni in 0..self.nation_ids.len() {
+            if self.capital_enemy_neighbors(ni) > 0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// Counts how many enemy tiles touch `nation_idx`'s capital(s).

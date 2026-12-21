@@ -22,6 +22,7 @@ const MAX_CONCURRENT_DECODES: usize = 4;
 pub struct MapBundle {
     pub rkm: RkmMap,
     pub adjacency: AdjacencyTable,
+    pub topology: Arc<risk_ai::FastTopology>,
     pub metadata: RkmMetadata,
     pub biomes: HashMap<String, Biome>,
     pub template: Arc<MapRenderTemplate>,
@@ -136,6 +137,7 @@ impl GameService {
             };
             let rkm = decoded.to_rkm_map();
             let adjacency = AdjacencyTable::from_map(&rkm);
+            let topology = Arc::new(risk_ai::FastTopology::from_adjacency(&adjacency));
             let metadata: RkmMetadata = read_json(&meta_path)
                 .ok()
                 .or(embedded_meta)
@@ -144,6 +146,7 @@ impl GameService {
             Ok(MapBundle {
                 rkm,
                 adjacency,
+                topology,
                 metadata,
                 biomes,
                 template,
