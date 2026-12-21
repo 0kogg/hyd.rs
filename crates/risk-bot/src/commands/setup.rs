@@ -3,15 +3,18 @@ use rand::rngs::OsRng;
 use risk_core::{Game, GameConstants, GameMode, TurnOrder};
 use risk_render::{encode_png, render_palette_display, TypographyEngine};
 use risk_service::{
-    build_turn_embed, parse_color, parse_features, DEFAULT_BORDER_RGB, MAX_PALETTE_BYTES,
+    build_turn_embed, parse_color, resolve_features, DEFAULT_BORDER_RGB, MAX_PALETTE_BYTES,
 };
 
-use crate::commands::general::ModeChoice;
+use rand::seq::SliceRandom;
+
 use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, download_trusted_attachment, format_player_bold_direct,
     parse_rkp_or_preset, send_public_followup, turn_mention_for, turn_spec_to_embed,
 };
+
+pub const PALETTE_PRESETS: &[&str] = &["default", "original", "desatur", "pollen", "gothic"];
 
 #[derive(poise::ChoiceParameter)]
 pub enum PaletteChoice {
@@ -25,18 +28,35 @@ pub enum PaletteChoice {
     Pollen,
     #[name = "Gothic-6"]
     Gothic,
+    #[name = "Random"]
+    Random,
 }
 
 impl PaletteChoice {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> Option<&'static str> {
         match self {
-            Self::Default => "default",
-            Self::Original => "original",
-            Self::Desatur => "desatur",
-            Self::Pollen => "pollen",
-            Self::Gothic => "gothic",
+            Self::Default => Some("default"),
+            Self::Original => Some("original"),
+            Self::Desatur => Some("desatur"),
+            Self::Pollen => Some("pollen"),
+            Self::Gothic => Some("gothic"),
+            Self::Random => None,
         }
     }
+}
+
+#[derive(poise::ChoiceParameter)]
+pub enum CreateModeChoice {
+    #[name = "Conquest"]
+    Conquest,
+    #[name = "Regicide"]
+    Regicide,
+    #[name = "Brawl"]
+    Brawl,
+    #[name = "Blitzkrieg"]
+    Blitzkrieg,
+    #[name = "Random"]
+    Random,
 }
 
 #[derive(poise::ChoiceParameter)]
@@ -56,6 +76,8 @@ async fn autocomplete_features<'a>(
         ("Alliances", "alliances"),
         ("Campaign", "campaign"),
         ("Alliances + Campaign", "alliances,campaign"),
+        ("All", "all"),
+        ("Random", "random"),
     ];
     choices
         .into_iter()
@@ -89,21 +111,45 @@ async fn autocomplete_maps<'a>(
 #[poise::command(slash_command, guild_only)]
 pub async fn create(
     ctx: Context<'_>,
-    #[description = "Game mode"] mode: ModeChoice,
+    #[description = "Game mode"] mode: CreateModeChoice,
     #[description = "Color palette preset"] palette: Option<PaletteChoice>,
     #[description = "Custom palette JSON file"] file: Option<serenity::Attachment>,
-    #[description = "Optional features (alliances, campaign)"]
+    #[description = "Optional features (alliances, campaign, all, random)"]
     #[autocomplete = "autocomplete_features"]
     features: Option<String>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let (gid, cid) = guild_and_channel(ctx)?;
-    let game_mode = match mode {
-        ModeChoice::Conquest => GameMode::Conquest,
-        ModeChoice::Regicide => GameMode::Regicide,
-        ModeChoice::Brawl => GameMode::Brawl,
-        ModeChoice::Blitzkrieg => GameMode::Blitzkrieg,
+    let mut rng = OsRng;
+    const ALL_MODES: &[GameMode] = &[
+        GameMode::Conquest,
+        GameMode::Regicide,
+        GameMode::Brawl,
+        GameMode::Blitzkrieg,
+    ];
+    let (game_mode, mode_random) = match mode {
+        CreateModeChoice::Conquest => (GameMode::Conquest, false),
+        CreateModeChoice::Regicide => (GameMode::Regicide, false),
+        CreateModeChoice::Brawl => (GameMode::Brawl, false),
+        CreateModeChoice::Blitzkrieg => (GameMode::Blitzkrieg, false),
+        CreateModeChoice::Random => (
+            *ALL_MODES.choose(&mut rng).unwrap_or(&GameMode::Conquest),
+            true,
+        ),
     };
+
+    if matches!(palette, Some(PaletteChoice::Random)) && file.is_some() {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "create",
+                    "Do not use both random and a custom file at once.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
 
     let attachment_bytes = if let Some(att) = file {
         Some(
@@ -114,9 +160,15 @@ pub async fn create(
         None
     };
 
+    let (resolved_palette, palette_random) = match palette.as_ref() {
+        Some(PaletteChoice::Random) => (PALETTE_PRESETS.choose(&mut rng).copied(), true),
+        Some(other) => (other.as_str(), false),
+        None => (None, false),
+    };
+
     let pal = match parse_rkp_or_preset(
         &ctx.data().service.paths,
-        palette.as_ref().map(PaletteChoice::as_str),
+        resolved_palette,
         attachment_bytes.as_deref(),
     ) {
         Ok(p) => p,
@@ -131,7 +183,10 @@ pub async fn create(
         }
     };
 
-    let flags = features.as_deref().map(parse_features).unwrap_or_default();
+    let (flags, features_random) = match features.as_deref() {
+        Some(text) => resolve_features(text, &mut rng),
+        None => (Vec::new(), false),
+    };
     let constants = GameConstants {
         maximum_players: pal.sorted_color_set.len() as u32,
         ..Default::default()
@@ -195,11 +250,14 @@ pub async fn create(
         .color(DEFAULT_BORDER_RGB)
         .title("Join Game")
         .description(format!(
-            "**Creator:** <@{}>\n**Mode:** {}\n**Palette:** {}\n**Features:** {}",
+            "**Creator:** <@{}>\n**Mode:** {}{}\n**Palette:** {}{}\n**Features:** {}{}",
             ctx.author().id.get(),
             game_mode.display_name(),
+            if mode_random { " (random)" } else { "" },
             pal.name,
-            feature_desc
+            if palette_random { " (random)" } else { "" },
+            feature_desc,
+            if features_random { " (random)" } else { "" },
         ))
         .image("attachment://palette-display.png")
         .footer(serenity::CreateEmbedFooter::new(

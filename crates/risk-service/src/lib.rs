@@ -12,9 +12,9 @@ pub use messages::{
 };
 pub use metrics::Metrics;
 pub use parse::{
-    is_trusted_attachment_url, levenshtein, parse_color, parse_enable, parse_features,
-    parse_game_mode, parse_hex_color, parse_territories, to_title_case, MAX_MAP_BYTES,
-    MAX_PALETTE_BYTES, MAX_PARSED_TERRITORIES,
+    is_trusted_attachment_url, levenshtein, parse_color, parse_enable, parse_feature_selection,
+    parse_features, parse_game_mode, parse_hex_color, parse_territories, resolve_features,
+    to_title_case, FeatureSelection, MAX_MAP_BYTES, MAX_PALETTE_BYTES, MAX_PARSED_TERRITORIES,
 };
 pub use service::{GameService, MapBundle};
 
@@ -71,6 +71,52 @@ mod tests {
         let only_camp = parse_features("campaign");
         assert_eq!(only_camp.len(), 1);
         assert_eq!(only_camp[0].feature, risk_core::Feature::Campaign);
+    }
+
+    #[test]
+    fn resolves_all_and_random_features() {
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let sel = parse_feature_selection("alliances, random, unknown");
+        assert_eq!(
+            sel,
+            FeatureSelection {
+                alliances: true,
+                campaign: false,
+                all: false,
+                random: true,
+            }
+        );
+
+        let mut rng = StdRng::seed_from_u64(7);
+
+        // "all" always enables every feature and reports was_random = false.
+        let (all_flags, was_random) = resolve_features("all, random", &mut rng);
+        assert!(!was_random);
+        assert_eq!(all_flags.len(), 2);
+
+        // Both explicitly selected + random reports was_random = false.
+        let (both_flags, was_random) = resolve_features("alliances, campaign, random", &mut rng);
+        assert!(!was_random);
+        assert_eq!(both_flags.len(), 2);
+
+        // Pure random always returns at least 1 feature and reports was_random = true.
+        let (rand_flags, was_random) = resolve_features("random", &mut rng);
+        assert!(was_random);
+        assert!(!rand_flags.is_empty());
+
+        // Partial selection + random always keeps explicit feature.
+        let (partial_flags, was_random) = resolve_features("alliances, random", &mut rng);
+        assert!(was_random);
+        assert!(partial_flags
+            .iter()
+            .any(|f| f.feature == risk_core::Feature::Alliances && f.enabled));
+
+        // Unknown token yields no features.
+        let (none_flags, was_random) = resolve_features("unknown", &mut rng);
+        assert!(!was_random);
+        assert!(none_flags.is_empty());
     }
 
     #[tokio::test]
