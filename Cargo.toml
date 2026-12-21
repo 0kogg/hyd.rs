@@ -20,7 +20,7 @@ version = "0.1.0"
 chrono = { version = "0.4", features = ["serde"] }
 cosmic-text = "0.12"
 image = { version = "0.25", default-features = false, features = ["png"] }
-lru = "0.12"
+lru = "0.16"
 png = "0.17"
 rand = "0.8"
 risk-ai = { path = "crates/risk-ai" }
