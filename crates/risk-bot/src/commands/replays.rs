@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use poise::serenity_prelude as serenity;
-use risk_ai::{analyze_transition, format_eval_badge, MoveGrade};
+use risk_ai::{accuracy_from_avg_loss, analyze_transition, format_eval_badge, MoveGrade};
 use risk_service::GENERIC_CMD_RGB;
 use risk_storage::{list_replays, load_replay, reconstruct_game_at};
 
-use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
+use crate::state::{guild_and_channel, make_error_embed, BotError, BotState, Context};
 
 #[derive(poise::ChoiceParameter)]
 pub enum ReplayViewChoice {
@@ -11,6 +14,50 @@ pub enum ReplayViewChoice {
     Summary,
     #[name = "Turn snapshot"]
     Turn,
+}
+
+/// Builds the clickable `Analysis` and `Replay` buttons attached to Victory embeds.
+pub fn victory_buttons(guild_id: &str, replay_id: &str) -> Vec<serenity::CreateActionRow> {
+    vec![serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new(format!("replay:summary:{guild_id}:{replay_id}"))
+            .label("Analysis")
+            .style(serenity::ButtonStyle::Primary),
+        serenity::CreateButton::new(format!("replay:end:{guild_id}:{replay_id}"))
+            .label("Replay")
+            .style(serenity::ButtonStyle::Secondary),
+    ])]
+}
+
+/// Builds the interactive `Start / Prev / Next / End / Summary` button scrubber for `/replay`.
+pub fn replay_scrubber_buttons(
+    guild_id: &str,
+    replay_id: &str,
+    idx: usize,
+    max_turn: usize,
+) -> Vec<serenity::CreateActionRow> {
+    let prev_idx = idx.saturating_sub(1);
+    let next_idx = (idx + 1).min(max_turn);
+    vec![serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new(format!("replay:turn:{guild_id}:{replay_id}:0"))
+            .label("⏮ Start")
+            .disabled(idx == 0)
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new(format!("replay:turn:{guild_id}:{replay_id}:{prev_idx}"))
+            .label("◀ Prev")
+            .disabled(idx == 0)
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new(format!("replay:turn:{guild_id}:{replay_id}:{next_idx}"))
+            .label("Next ▶")
+            .disabled(idx >= max_turn)
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new(format!("replay:turn:{guild_id}:{replay_id}:{max_turn}"))
+            .label("⏭ End")
+            .disabled(idx >= max_turn)
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new(format!("replay:summary:{guild_id}:{replay_id}"))
+            .label("Analysis")
+            .style(serenity::ButtonStyle::Primary),
+    ])]
 }
 
 async fn autocomplete_replays<'a>(
@@ -38,6 +85,265 @@ async fn autocomplete_replays<'a>(
             serenity::AutocompleteChoice::new(truncated, r.id)
         })
         .collect()
+}
+
+/// Computes the Riskgine v3 match summary embed with per-player Accuracy %.
+pub async fn build_summary_embed(
+    state: &BotState,
+    gid: &str,
+    replay_id: &str,
+) -> Result<(serenity::CreateEmbed, Vec<serenity::CreateActionRow>), String> {
+    let replay = load_replay(&state.service.paths, gid, replay_id)
+        .map_err(|_| "Replay not found (it may have expired after 7 days).".to_owned())?;
+    let bundle = state
+        .service
+        .load_map(&replay.map_codename)
+        .await
+        .map_err(|e| format!("Failed to load map: {e}"))?;
+
+    let mut brilliant = 0usize;
+    let mut best = 0usize;
+    let mut good = 0usize;
+    let mut inaccuracy = 0usize;
+    let mut blunder = 0usize;
+    let mut biggest_swing: Option<(u32, String, f32)> = None;
+    let mut loss_by_player: BTreeMap<String, (f32, usize)> = BTreeMap::new();
+
+    let total_frames = replay.frames.len();
+    for i in 0..total_frames {
+        let frame = &replay.frames[i];
+        let (Ok(before), Ok(after)) = (
+            reconstruct_game_at(&replay, i),
+            reconstruct_game_at(&replay, i + 1),
+        ) else {
+            continue;
+        };
+        let Some(nation_id) = before
+            .nation_by_leader(&frame.actor_id)
+            .map(|n| n.identifier.id.clone())
+        else {
+            continue;
+        };
+        let label = if let Some(handle) = before.player_handle(&frame.actor_id) {
+            format!("{} (@{handle})", frame.actor_name)
+        } else {
+            frame.actor_name.clone()
+        };
+        let analysis = analyze_transition(&before, &after, &bundle.adjacency, &nation_id, &label);
+        let entry = loss_by_player.entry(label.clone()).or_insert((0.0, 0));
+        entry.0 += analysis.ev_loss;
+        entry.1 += 1;
+
+        match analysis.grade {
+            MoveGrade::Brilliant => brilliant += 1,
+            MoveGrade::Best => best += 1,
+            MoveGrade::Good => good += 1,
+            MoveGrade::Inaccuracy => inaccuracy += 1,
+            MoveGrade::Blunder => blunder += 1,
+        }
+        if biggest_swing
+            .as_ref()
+            .is_none_or(|(_, _, prev)| analysis.eval_delta.abs() > prev.abs())
+        {
+            biggest_swing = Some((frame.turn, label, analysis.eval_delta));
+        }
+    }
+
+    let mut acc_lines: Vec<String> = loss_by_player
+        .into_iter()
+        .map(|(name, (sum_loss, cnt))| {
+            let avg = if cnt > 0 { sum_loss / cnt as f32 } else { 0.0 };
+            let acc = accuracy_from_avg_loss(avg);
+            format!("**{name}:** `{acc:.1}%` ({cnt} moves)")
+        })
+        .collect();
+    if acc_lines.is_empty() {
+        acc_lines.push("No graded turns recorded.".to_owned());
+    }
+
+    let swing_line = biggest_swing
+        .map(|(t, who, d)| format!("Turn **{t}** ({who}, `{d:+.1}` eval)"))
+        .unwrap_or_else(|| "n/a".to_owned());
+    let winner = replay.winner_name.as_deref().unwrap_or("n/a");
+    let desc = format!(
+        "**Map:** {} · **Mode:** {}\n**Winner:** **{}** · **Turns:** {}\n\n**Accuracy**\n{}\n\n**Move Breakdown**\nBrilliant!! `{brilliant}` · Best `{best}` · Good `{good}` · Inaccuracy `{inaccuracy}` · Blunder `{blunder}`\n**Biggest Swing:** {swing_line}",
+        replay.map_display_name,
+        replay.mode,
+        winner,
+        total_frames,
+        acc_lines.join("\n"),
+    );
+    let embed = serenity::CreateEmbed::new()
+        .color(GENERIC_CMD_RGB)
+        .title("Match Analysis (Riskgine v3 Beta)")
+        .description(desc)
+        .footer(serenity::CreateEmbedFooter::new(format!(
+            "Replay ID: {} · Riskgine v3 (Beta, Experimental)",
+            replay.id
+        )));
+    let rows = vec![serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new(format!("replay:turn:{gid}:{}:0", replay.id))
+            .label("Open Replay (Start)")
+            .style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new(format!("replay:turn:{gid}:{}:{total_frames}", replay.id))
+            .label("Jump to End")
+            .style(serenity::ButtonStyle::Secondary),
+    ])];
+    Ok((embed, rows))
+}
+
+/// Renders a single turn snapshot + Riskgine v3 badge + interactive scrubber buttons.
+pub async fn build_turn_payload(
+    state: &BotState,
+    gid: &str,
+    replay_id: &str,
+    turn_opt: Option<usize>,
+) -> Result<
+    (
+        serenity::CreateEmbed,
+        Vec<u8>,
+        String,
+        Vec<serenity::CreateActionRow>,
+    ),
+    String,
+> {
+    let replay = load_replay(&state.service.paths, gid, replay_id)
+        .map_err(|_| "Replay not found (it may have expired after 7 days).".to_owned())?;
+    let max_turn = replay.frames.len();
+    let idx = turn_opt.unwrap_or(max_turn).min(max_turn);
+    let game = reconstruct_game_at(&replay, idx)?;
+    let bundle = state
+        .service
+        .load_map(&replay.map_codename)
+        .await
+        .map_err(|e| format!("Failed to load map: {e}"))?;
+    let png = state
+        .service
+        .render_game(game)
+        .await
+        .map_err(|e| format!("Render failed: {e}"))?;
+    let filename = format!("replay-{}-{idx}.png", replay.map_codename);
+    let mut desc = format!(
+        "**Turn {idx} / {max_turn}** · {} · {}",
+        replay.map_display_name, replay.mode
+    );
+    if idx > 0 {
+        let frame = &replay.frames[idx - 1];
+        desc.push_str(&format!("\n\n{}", frame.summary));
+        if let (Ok(before), Ok(after)) = (
+            reconstruct_game_at(&replay, idx - 1),
+            reconstruct_game_at(&replay, idx),
+        ) {
+            if let Some(nid) = before
+                .nation_by_leader(&frame.actor_id)
+                .map(|n| n.identifier.id.clone())
+            {
+                let analysis =
+                    analyze_transition(&before, &after, &bundle.adjacency, &nid, &frame.actor_name);
+                desc.push_str(&format!(
+                    "\n\n**Riskgine (Beta):** {}",
+                    format_eval_badge(&analysis)
+                ));
+                if !analysis.tags.is_empty() {
+                    desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
+                }
+            }
+        }
+    }
+    let embed = serenity::CreateEmbed::new()
+        .color(GENERIC_CMD_RGB)
+        .title(format!("Replay: {}", replay.map_display_name))
+        .description(desc)
+        .image(format!("attachment://{filename}"))
+        .footer(serenity::CreateEmbedFooter::new(format!(
+            "Replay ID: {} · Riskgine v3 (Beta, Experimental)",
+            replay.id
+        )));
+    let rows = replay_scrubber_buttons(gid, &replay.id, idx, max_turn);
+    Ok((embed, (*png).clone(), filename, rows))
+}
+
+/// Handles `replay:*` button interactions for both Victory embeds and `/replay` scrubbers.
+pub async fn handle_replay_component(
+    ctx: &serenity::Context,
+    state: &Arc<BotState>,
+    interaction: &serenity::ComponentInteraction,
+) -> Result<bool, BotError> {
+    let cid = interaction.data.custom_id.as_str();
+    if !cid.starts_with("replay:") {
+        return Ok(false);
+    }
+    let parts: Vec<&str> = cid.split(':').collect();
+    if parts.len() < 4 {
+        return Ok(true);
+    }
+    let action = parts[1];
+    let gid = parts[2];
+    let replay_id = parts[3];
+
+    let _ = interaction
+        .create_response(
+            &ctx.http,
+            serenity::CreateInteractionResponse::Defer(
+                serenity::CreateInteractionResponseMessage::new().ephemeral(true),
+            ),
+        )
+        .await;
+
+    match action {
+        "summary" => match build_summary_embed(state, gid, replay_id).await {
+            Ok((embed, rows)) => {
+                let _ = interaction
+                    .edit_response(
+                        &ctx.http,
+                        serenity::EditInteractionResponse::new()
+                            .embed(embed)
+                            .components(rows),
+                    )
+                    .await;
+            }
+            Err(e) => {
+                let _ = interaction
+                    .edit_response(
+                        &ctx.http,
+                        serenity::EditInteractionResponse::new()
+                            .embed(make_error_embed("replay", &e)),
+                    )
+                    .await;
+            }
+        },
+        "end" | "turn" => {
+            let turn_opt = if action == "end" {
+                None
+            } else {
+                parts.get(4).and_then(|s| s.parse::<usize>().ok())
+            };
+            match build_turn_payload(state, gid, replay_id, turn_opt).await {
+                Ok((embed, png, filename, rows)) => {
+                    let _ = interaction
+                        .edit_response(
+                            &ctx.http,
+                            serenity::EditInteractionResponse::new()
+                                .embed(embed)
+                                .components(rows)
+                                .new_attachment(serenity::CreateAttachment::bytes(png, filename)),
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    let _ = interaction
+                        .edit_response(
+                            &ctx.http,
+                            serenity::EditInteractionResponse::new()
+                                .embed(make_error_embed("replay", &e)),
+                        )
+                        .await;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
 }
 
 /// List finished matches from the last 7 days in this server.
@@ -79,7 +385,7 @@ pub async fn replays(ctx: Context<'_>) -> Result<(), BotError> {
         .title("Recent Match Replays (7 days)")
         .description(lines.join("\n\n"))
         .footer(serenity::CreateEmbedFooter::new(
-            "Use /replay id:<id> to view analysis or any turn · Riskgine (Beta, Experimental)",
+            "Use /replay id:<id> to view analysis or any turn · Riskgine v3 (Beta, Experimental)",
         ));
 
     ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
@@ -119,136 +425,49 @@ pub async fn replay(
         }
     };
 
-    let Ok(replay) = load_replay(&ctx.data().service.paths, &gid, &chosen_id) else {
-        ctx.send(
-            poise::CreateReply::default()
-                .embed(make_error_embed(
-                    "replay",
-                    "Replay not found (it may have expired after 7 days).",
-                ))
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    };
-
-    let bundle = ctx.data().service.load_map(&replay.map_codename).await?;
     match view.unwrap_or(ReplayViewChoice::Summary) {
         ReplayViewChoice::Summary => {
-            let mut brilliant = 0usize;
-            let mut best = 0usize;
-            let mut good = 0usize;
-            let mut inaccuracy = 0usize;
-            let mut blunder = 0usize;
-            let mut biggest_swing: Option<(u32, String, f32)> = None;
-
-            let total_frames = replay.frames.len();
-            for i in 0..total_frames {
-                let frame = &replay.frames[i];
-                let (Ok(before), Ok(after)) = (
-                    reconstruct_game_at(&replay, i),
-                    reconstruct_game_at(&replay, i + 1),
-                ) else {
-                    continue;
-                };
-                let Some(nation_id) = before
-                    .nation_by_leader(&frame.actor_id)
-                    .map(|n| n.identifier.id.clone())
-                else {
-                    continue;
-                };
-                let label = if let Some(handle) = before.player_handle(&frame.actor_id) {
-                    format!("{} (@{handle})", frame.actor_name)
-                } else {
-                    frame.actor_name.clone()
-                };
-                let analysis =
-                    analyze_transition(&before, &after, &bundle.adjacency, &nation_id, &label);
-                match analysis.grade {
-                    MoveGrade::Brilliant => brilliant += 1,
-                    MoveGrade::Best => best += 1,
-                    MoveGrade::Good => good += 1,
-                    MoveGrade::Inaccuracy => inaccuracy += 1,
-                    MoveGrade::Blunder => blunder += 1,
+            match build_summary_embed(ctx.data(), &gid, &chosen_id).await {
+                Ok((embed, rows)) => {
+                    ctx.send(
+                        poise::CreateReply::default()
+                            .embed(embed)
+                            .components(rows)
+                            .ephemeral(true),
+                    )
+                    .await?;
                 }
-                if biggest_swing
-                    .as_ref()
-                    .is_none_or(|(_, _, prev)| analysis.eval_delta.abs() > prev.abs())
-                {
-                    biggest_swing = Some((frame.turn, label, analysis.eval_delta));
+                Err(e) => {
+                    ctx.send(
+                        poise::CreateReply::default()
+                            .embed(make_error_embed("replay", &e))
+                            .ephemeral(true),
+                    )
+                    .await?;
                 }
             }
-
-            let swing_line = biggest_swing
-                .map(|(t, who, d)| format!("Turn **{t}** ({who}, `{d:+.1}` eval)"))
-                .unwrap_or_else(|| "n/a".to_owned());
-            let winner = replay.winner_name.as_deref().unwrap_or("n/a");
-            let desc = format!(
-                "**Map:** {} · **Mode:** {}\n**Winner:** **{}** · **Turns:** {}\n\n**Move Breakdown (Riskgine Beta, Experimental)**\nBrilliant!! `{brilliant}` · Best `{best}` · Good `{good}` · Inaccuracy `{inaccuracy}` · Blunder `{blunder}`\n**Biggest Swing:** {swing_line}",
-                replay.map_display_name, replay.mode, winner, total_frames,
-            );
-            let embed = serenity::CreateEmbed::new()
-                .color(GENERIC_CMD_RGB)
-                .title("Match Analysis (Riskgine Beta)")
-                .description(desc)
-                .footer(serenity::CreateEmbedFooter::new(format!(
-                    "Replay ID: {} · Use /replay view:Turn snapshot turn:<n> to inspect any board",
-                    replay.id
-                )));
-            ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
-                .await?;
         }
         ReplayViewChoice::Turn => {
-            let max_turn = replay.frames.len();
-            let idx = turn.unwrap_or(max_turn).min(max_turn);
-            let game = reconstruct_game_at(&replay, idx)?;
-            let png = ctx.data().service.render_game(game).await?;
-            let filename = format!("replay-{}-{idx}.png", replay.map_codename);
-            let mut desc = format!(
-                "**Turn {idx} / {max_turn}** · {} · {}",
-                replay.map_display_name, replay.mode
-            );
-            if idx > 0 {
-                let frame = &replay.frames[idx - 1];
-                desc.push_str(&format!("\n\n{}", frame.summary));
-                if let (Ok(before), Ok(after)) = (
-                    reconstruct_game_at(&replay, idx - 1),
-                    reconstruct_game_at(&replay, idx),
-                ) {
-                    if let Some(nid) = before
-                        .nation_by_leader(&frame.actor_id)
-                        .map(|n| n.identifier.id.clone())
-                    {
-                        let analysis = analyze_transition(
-                            &before,
-                            &after,
-                            &bundle.adjacency,
-                            &nid,
-                            &frame.actor_name,
-                        );
-                        desc.push_str(&format!(
-                            "\n\n**Riskgine (Beta):** {}",
-                            format_eval_badge(&analysis)
-                        ));
-                    }
+            match build_turn_payload(ctx.data(), &gid, &chosen_id, turn).await {
+                Ok((embed, png, filename, rows)) => {
+                    ctx.send(
+                        poise::CreateReply::default()
+                            .embed(embed)
+                            .components(rows)
+                            .attachment(serenity::CreateAttachment::bytes(png, filename))
+                            .ephemeral(true),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    ctx.send(
+                        poise::CreateReply::default()
+                            .embed(make_error_embed("replay", &e))
+                            .ephemeral(true),
+                    )
+                    .await?;
                 }
             }
-            let embed = serenity::CreateEmbed::new()
-                .color(GENERIC_CMD_RGB)
-                .title(format!("Replay: {}", replay.map_display_name))
-                .description(desc)
-                .image(format!("attachment://{filename}"))
-                .footer(serenity::CreateEmbedFooter::new(format!(
-                    "Replay ID: {} · Riskgine (Beta, Experimental)",
-                    replay.id
-                )));
-            ctx.send(
-                poise::CreateReply::default()
-                    .embed(embed)
-                    .attachment(serenity::CreateAttachment::bytes((*png).clone(), filename))
-                    .ephemeral(true),
-            )
-            .await?;
         }
     }
     Ok(())

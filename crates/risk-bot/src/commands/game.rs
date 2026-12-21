@@ -14,8 +14,9 @@ use crate::commands::setup::{PaletteChoice, PALETTE_PRESETS};
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
-    format_player_name, parse_rkp_or_preset, send_public_followup, send_public_followup_returning,
-    turn_mention_for, turn_spec_to_embed,
+    format_player_name, parse_rkp_or_preset, send_public_followup,
+    send_public_followup_with_components, spawn_riskgine_card_edit, turn_mention_for,
+    turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -177,6 +178,7 @@ pub async fn claim(
         &claim_ev.leader.name,
         &summary,
     );
+    let mut final_components = Vec::new();
     if ended {
         let winner_name = game.players.front().map(|p| p.name.clone());
         if let Some(rid) =
@@ -185,6 +187,7 @@ pub async fn claim(
             summary.push_str(&format!(
                 "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
             ));
+            final_components = crate::commands::replays::victory_buttons(&gid, &rid);
         }
     }
 
@@ -204,67 +207,40 @@ pub async fn claim(
         .clone()
         .unwrap_or_else(|| "map.png".to_owned());
     let base_embed = turn_spec_to_embed(&spec);
-    let sent_msg = send_public_followup_returning(
+    let sent_msg = send_public_followup_with_components(
         ctx,
         Some("Claim successfully processed."),
         mention,
         base_embed.clone(),
         Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
+        final_components,
     )
     .await?;
 
     let actor_display = format_player_name(&game, ctx.cache(), &uid, &claim_ev.leader.name);
     if analysis_enabled && !ended {
-        if let Some(mut msg) = sent_msg {
-            let http = std::sync::Arc::clone(&ctx.serenity_context().http);
-            let adj = bundle.adjacency.clone();
-            let after_game = game;
-            let nid = nation_id;
-            let label = actor_display;
-            tokio::spawn(async move {
-                let Ok(analysis) = tokio::task::spawn_blocking(move || {
-                    risk_ai::analyze_transition(&before_game, &after_game, &adj, &nid, &label)
-                })
-                .await
-                else {
-                    return;
-                };
-                let color = match analysis.grade {
-                    risk_ai::MoveGrade::Brilliant => 0x26C6DA,
-                    risk_ai::MoveGrade::Best => 0x43A047,
-                    risk_ai::MoveGrade::Good => 0x78909C,
-                    risk_ai::MoveGrade::Inaccuracy => 0xFBC02D,
-                    risk_ai::MoveGrade::Blunder => 0xE53935,
-                };
-                let pct = (analysis.after_win_prob * 100.0).round().clamp(0.0, 100.0) as i32;
-                let title = format!(
-                    "{} · {:+.1} · {}% win",
-                    analysis.grade.label(),
-                    analysis.eval_delta,
-                    pct
-                );
-                let mut desc = analysis.commentary;
-                if !analysis.tags.is_empty() {
-                    desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
-                }
-                let riskgine_embed = serenity::CreateEmbed::new()
-                    .color(color)
-                    .title(title)
-                    .description(desc)
-                    .footer(serenity::CreateEmbedFooter::new(
-                        "Riskgine v2.1 (Beta, Experimental)",
-                    ));
-                if let Err(e) = msg
-                    .edit(
-                        &http,
-                        serenity::EditMessage::new().embeds(vec![base_embed, riskgine_embed]),
-                    )
-                    .await
-                {
-                    tracing::warn!("Failed to edit turn embed with Riskgine analysis: {e}");
-                }
-            });
+        if let Some(msg) = sent_msg {
+            spawn_riskgine_card_edit(
+                std::sync::Arc::clone(&ctx.serenity_context().http),
+                msg,
+                base_embed,
+                before_game,
+                game.clone(),
+                bundle.adjacency.clone(),
+                nation_id,
+                actor_display,
+            );
         }
+    }
+    if !ended {
+        crate::commands::bot_ai::advance_bot_turns(
+            ctx.serenity_context().http.clone(),
+            ctx.channel_id(),
+            ctx.data().clone(),
+            &gid,
+            &cid,
+        )
+        .await;
     }
     Ok(())
 }
@@ -348,6 +324,7 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
             &summary,
         );
     }
+    let mut final_components = Vec::new();
     if ended {
         let winner_name = game.players.front().map(|p| p.name.clone());
         if let Some(rid) =
@@ -356,6 +333,7 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
             summary.push_str(&format!(
                 "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
             ));
+            final_components = crate::commands::replays::victory_buttons(&gid, &rid);
         }
     }
     let mut spec = build_turn_embed(
@@ -377,14 +355,25 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
         attachment = Some(serenity::CreateAttachment::bytes((*png).clone(), filename));
     }
     let mention = turn_mention_for(ctx.data(), &gid, &spec, ended);
-    send_public_followup(
+    let _ = send_public_followup_with_components(
         ctx,
         Some("Player successfully skipped."),
         mention,
         turn_spec_to_embed(&spec),
         attachment,
+        final_components,
     )
     .await?;
+    if !ended {
+        crate::commands::bot_ai::advance_bot_turns(
+            ctx.serenity_context().http.clone(),
+            ctx.channel_id(),
+            ctx.data().clone(),
+            &gid,
+            &cid,
+        )
+        .await;
+    }
     Ok(())
 }
 

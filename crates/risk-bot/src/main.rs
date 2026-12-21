@@ -119,7 +119,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 commands::campaign::spy(),
                 commands::replays::replays(),
                 commands::replays::replay(),
+                commands::bot_ai::addbot(),
             ],
+            event_handler: |ctx, event, _framework, data| {
+                Box::pin(async move {
+                    if let serenity::FullEvent::InteractionCreate {
+                        interaction: serenity::Interaction::Component(comp),
+                    } = event
+                    {
+                        let _ = commands::replays::handle_replay_component(ctx, data, comp).await;
+                    }
+                    Ok(())
+                })
+            },
             ..Default::default()
         })
         .setup(move |ctx, ready, framework| {

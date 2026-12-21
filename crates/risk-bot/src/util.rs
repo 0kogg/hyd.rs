@@ -264,6 +264,18 @@ pub async fn send_public_followup_returning(
     embed: serenity::CreateEmbed,
     file: Option<serenity::CreateAttachment>,
 ) -> Result<Option<serenity::Message>, crate::state::BotError> {
+    send_public_followup_with_components(ctx, ack_text, content, embed, file, Vec::new()).await
+}
+
+/// Same as `send_public_followup_returning`, with optional interactive Discord button rows.
+pub async fn send_public_followup_with_components(
+    ctx: crate::state::Context<'_>,
+    ack_text: Option<&str>,
+    content: Option<String>,
+    embed: serenity::CreateEmbed,
+    file: Option<serenity::CreateAttachment>,
+    components: Vec<serenity::CreateActionRow>,
+) -> Result<Option<serenity::Message>, crate::state::BotError> {
     if let poise::Context::Application(app_ctx) = ctx {
         if let Some(ack) = ack_text {
             let ack_embed = crate::state::make_success_embed(&ctx.command().name, ack);
@@ -278,6 +290,9 @@ pub async fn send_public_followup_returning(
         let mut followup = serenity::CreateInteractionResponseFollowup::new()
             .ephemeral(false)
             .embed(embed.clone());
+        if !components.is_empty() {
+            followup = followup.components(components.clone());
+        }
         if let Some(ref text) = content {
             followup = followup
                 .content(text)
@@ -303,6 +318,9 @@ pub async fn send_public_followup_returning(
     }
 
     let mut msg = serenity::CreateMessage::new().embed(embed);
+    if !components.is_empty() {
+        msg = msg.components(components);
+    }
     if let Some(text) = content {
         msg = msg
             .content(text)
@@ -313,4 +331,115 @@ pub async fn send_public_followup_returning(
     }
     let sent = ctx.channel_id().send_message(ctx.http(), msg).await?;
     Ok(Some(sent))
+}
+
+/// Builds the dedicated color-coded Riskgine v3 evaluation card embed.
+pub fn build_riskgine_embed(analysis: &risk_ai::MoveAnalysis) -> serenity::CreateEmbed {
+    let color = match analysis.grade {
+        risk_ai::MoveGrade::Brilliant => 0x26C6DA,
+        risk_ai::MoveGrade::Best => 0x43A047,
+        risk_ai::MoveGrade::Good => 0x78909C,
+        risk_ai::MoveGrade::Inaccuracy => 0xFBC02D,
+        risk_ai::MoveGrade::Blunder => 0xE53935,
+    };
+    let pct = (analysis.after_win_prob * 100.0).round().clamp(0.0, 100.0) as i32;
+    let title = format!(
+        "{} · {:+.1} · {}% win",
+        analysis.grade.label(),
+        analysis.eval_delta,
+        pct
+    );
+    let mut desc = analysis.commentary.clone();
+    if !analysis.tags.is_empty() {
+        desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
+    }
+    serenity::CreateEmbed::new()
+        .color(color)
+        .title(title)
+        .description(desc)
+        .footer(serenity::CreateEmbedFooter::new(
+            "Riskgine v3 (Beta, Experimental)",
+        ))
+}
+
+/// Runs Riskgine v3 evaluation in the background and edits the sent turn message in place
+/// to attach the clean 2nd Riskgine card (zero extra messages, zero delay on the move).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_riskgine_card_edit(
+    http: std::sync::Arc<serenity::Http>,
+    mut msg: serenity::Message,
+    base_embed: serenity::CreateEmbed,
+    before_game: risk_core::Game,
+    after_game: risk_core::Game,
+    adj: risk_map::AdjacencyTable,
+    nation_id: String,
+    actor_label: String,
+) {
+    tokio::spawn(async move {
+        let Ok(analysis) = tokio::task::spawn_blocking(move || {
+            risk_ai::analyze_transition(&before_game, &after_game, &adj, &nation_id, &actor_label)
+        })
+        .await
+        else {
+            return;
+        };
+        let riskgine_embed = build_riskgine_embed(&analysis);
+        if let Err(e) = msg
+            .edit(
+                &http,
+                serenity::EditMessage::new().embeds(vec![base_embed, riskgine_embed]),
+            )
+            .await
+        {
+            tracing::warn!("Failed to edit embed with Riskgine analysis: {e}");
+        }
+    });
+}
+
+/// Same as `spawn_riskgine_card_edit`, for non-`/claim` Campaign actions (`/build`, `/strike`,
+/// `/research`, `/nuke`) whose impact may not change territory counts directly.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_riskgine_action_edit(
+    http: std::sync::Arc<serenity::Http>,
+    mut msg: serenity::Message,
+    base_embed: serenity::CreateEmbed,
+    game: risk_core::Game,
+    adj: risk_map::AdjacencyTable,
+    nation_id: String,
+    action_label: String,
+    actor_label: String,
+) {
+    tokio::spawn(async move {
+        let Ok((wp, score)) = tokio::task::spawn_blocking(move || {
+            let board = risk_ai::FastBoard::from_game(&game, &adj);
+            let eval = risk_ai::evaluate_board(&board, &game, &adj);
+            (
+                eval.win_prob_for(&board, &nation_id),
+                eval.score_for(&board, &nation_id),
+            )
+        })
+        .await
+        else {
+            return;
+        };
+        let pct = (wp * 100.0).round().clamp(0.0, 100.0) as i32;
+        let card = serenity::CreateEmbed::new()
+            .color(0x78909C)
+            .title(format!("{action_label} · {pct}% win"))
+            .description(format!(
+                "{actor_label} updated the board (eval `{score:+.1}`)."
+            ))
+            .footer(serenity::CreateEmbedFooter::new(
+                "Riskgine v3 (Beta, Experimental)",
+            ));
+        if let Err(e) = msg
+            .edit(
+                &http,
+                serenity::EditMessage::new().embeds(vec![base_embed, card]),
+            )
+            .await
+        {
+            tracing::warn!("Failed to edit Campaign embed with Riskgine card: {e}");
+        }
+    });
 }

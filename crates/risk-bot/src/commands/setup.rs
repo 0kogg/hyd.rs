@@ -532,5 +532,13 @@ pub async fn start(
         Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
     )
     .await?;
+    crate::commands::bot_ai::advance_bot_turns(
+        ctx.serenity_context().http.clone(),
+        ctx.channel_id(),
+        ctx.data().clone(),
+        &gid,
+        &cid,
+    )
+    .await;
     Ok(())
 }

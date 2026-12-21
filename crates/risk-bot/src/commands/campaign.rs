@@ -16,7 +16,8 @@ use risk_service::{build_turn_embed, DEFAULT_BORDER_RGB};
 
 use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
 use crate::util::{
-    annotate_turn_spec_handles, format_player_bold, send_public_followup, turn_spec_to_embed,
+    annotate_turn_spec_handles, format_player_bold, send_public_followup,
+    send_public_followup_returning, spawn_riskgine_action_edit, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -703,19 +704,35 @@ pub async fn build(
         Some(&bundle.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
-    let png = ctx.data().service.render_game(game).await?;
+    let analysis_on = game.is_feature_enabled(Feature::Analysis);
+    let base_embed = turn_spec_to_embed(&spec);
+    let png = ctx.data().service.render_game(game.clone()).await?;
     let filename = spec
         .image_filename
         .clone()
         .unwrap_or_else(|| "map.png".to_owned());
-    send_public_followup(
+    let sent_msg = send_public_followup_returning(
         ctx,
         Some("Build successfully processed."),
         None,
-        turn_spec_to_embed(&spec),
+        base_embed.clone(),
         Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
     )
     .await?;
+    if analysis_on {
+        if let Some(msg) = sent_msg {
+            spawn_riskgine_action_edit(
+                std::sync::Arc::clone(&ctx.serenity_context().http),
+                msg,
+                base_embed,
+                game,
+                bundle.adjacency.clone(),
+                nid,
+                "Build".to_owned(),
+                actor,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -846,19 +863,35 @@ pub async fn strike(
         Some(&bundle.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
-    let png = ctx.data().service.render_game(game).await?;
+    let analysis_on = game.is_feature_enabled(Feature::Analysis);
+    let base_embed = turn_spec_to_embed(&spec);
+    let png = ctx.data().service.render_game(game.clone()).await?;
     let filename = spec
         .image_filename
         .clone()
         .unwrap_or_else(|| "map.png".to_owned());
-    send_public_followup(
+    let sent_msg = send_public_followup_returning(
         ctx,
         Some("Strike successfully processed."),
         None,
-        turn_spec_to_embed(&spec),
+        base_embed.clone(),
         Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
     )
     .await?;
+    if analysis_on {
+        if let Some(msg) = sent_msg {
+            spawn_riskgine_action_edit(
+                std::sync::Arc::clone(&ctx.serenity_context().http),
+                msg,
+                base_embed,
+                game,
+                bundle.adjacency.clone(),
+                attacker_nid,
+                "Strike".to_owned(),
+                actor,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -962,19 +995,35 @@ pub async fn research(
         Some(&bundle.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
-    let png = ctx.data().service.render_game(game).await?;
+    let analysis_on = game.is_feature_enabled(Feature::Analysis);
+    let base_embed = turn_spec_to_embed(&spec);
+    let png = ctx.data().service.render_game(game.clone()).await?;
     let filename = spec
         .image_filename
         .clone()
         .unwrap_or_else(|| "map.png".to_owned());
-    send_public_followup(
+    let sent_msg = send_public_followup_returning(
         ctx,
         Some("Research successfully processed."),
         None,
-        turn_spec_to_embed(&spec),
+        base_embed.clone(),
         Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
     )
     .await?;
+    if analysis_on {
+        if let Some(msg) = sent_msg {
+            spawn_riskgine_action_edit(
+                std::sync::Arc::clone(&ctx.serenity_context().http),
+                msg,
+                base_embed,
+                game,
+                bundle.adjacency.clone(),
+                nid,
+                "Research".to_owned(),
+                actor,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1123,19 +1172,35 @@ pub async fn nuke(
         Some(&bundle.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
-    let png = ctx.data().service.render_game(game).await?;
+    let analysis_on = game.is_feature_enabled(Feature::Analysis);
+    let base_embed = turn_spec_to_embed(&spec);
+    let png = ctx.data().service.render_game(game.clone()).await?;
     let filename = spec
         .image_filename
         .clone()
         .unwrap_or_else(|| "map.png".to_owned());
-    send_public_followup(
+    let sent_msg = send_public_followup_returning(
         ctx,
         Some("Nuclear strike successfully processed."),
         None,
-        turn_spec_to_embed(&spec),
+        base_embed.clone(),
         Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
     )
     .await?;
+    if analysis_on {
+        if let Some(msg) = sent_msg {
+            spawn_riskgine_action_edit(
+                std::sync::Arc::clone(&ctx.serenity_context().http),
+                msg,
+                base_embed,
+                game,
+                bundle.adjacency.clone(),
+                attacker_nid,
+                "Nuclear Strike".to_owned(),
+                actor,
+            );
+        }
+    }
     Ok(())
 }
 
