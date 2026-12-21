@@ -132,6 +132,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Ok(())
                 })
             },
+            on_error: |error| {
+                Box::pin(async move {
+                    match error {
+                        poise::FrameworkError::Command { error, ctx, .. } => {
+                            let cmd = ctx.command().name.clone();
+                            warn!(command = %cmd, error = %error, "Slash command failed");
+                            let _ = ctx
+                                .send(
+                                    poise::CreateReply::default()
+                                        .embed(state::make_error_embed(&cmd, &error.to_string()))
+                                        .ephemeral(true),
+                                )
+                                .await;
+                        }
+                        other => {
+                            let _ = poise::builtins::on_error(other).await;
+                        }
+                    }
+                })
+            },
             ..Default::default()
         })
         .setup(move |ctx, ready, framework| {

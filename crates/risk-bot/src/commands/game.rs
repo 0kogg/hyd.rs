@@ -233,7 +233,12 @@ pub async fn claim(
             );
         }
     }
-    if !ended {
+    drop(_guard);
+    if !ended
+        && game
+            .current_player()
+            .is_some_and(|p| crate::commands::bot_ai::is_riskgine_bot_id(&p.identifier.id))
+    {
         crate::commands::bot_ai::advance_bot_turns(
             ctx.serenity_context().http.clone(),
             ctx.channel_id(),
@@ -346,6 +351,10 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
+    let next_is_bot = !ended
+        && game
+            .current_player()
+            .is_some_and(|p| crate::commands::bot_ai::is_riskgine_bot_id(&p.identifier.id));
     let mut attachment = None;
     if !ended {
         let png = ctx.data().service.render_game(game).await?;
@@ -365,7 +374,8 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
         final_components,
     )
     .await?;
-    if !ended {
+    drop(_guard);
+    if next_is_bot {
         crate::commands::bot_ai::advance_bot_turns(
             ctx.serenity_context().http.clone(),
             ctx.channel_id(),
