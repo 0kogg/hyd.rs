@@ -10,7 +10,7 @@ use crate::commands::general::ModeChoice;
 use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, download_trusted_attachment, format_player_bold_direct,
-    parse_rkp_or_preset, send_public_followup, should_mention_on_turn, turn_spec_to_embed,
+    parse_rkp_or_preset, send_public_followup, turn_mention_for, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -459,14 +459,7 @@ pub async fn start(
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
-    let mut mention = None;
-    if let Some(ref active_id) = spec.active_player_id {
-        if let Ok(gid_num) = gid.parse::<u64>() {
-            if should_mention_on_turn(ctx.data(), gid_num) {
-                mention = Some(format!("<@{active_id}> it is your turn."));
-            }
-        }
-    }
+    let mention = turn_mention_for(ctx.data(), &gid, &spec, false);
     let filename = spec
         .image_filename
         .clone()

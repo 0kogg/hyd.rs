@@ -31,6 +31,26 @@ pub fn should_mention_on_turn(state: &BotState, guild_id: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns the `<@id> it is your turn.` ping text when `mentionOnTurn` is enabled for the guild
+/// and the game is still active with a current player.
+pub fn turn_mention_for(
+    state: &BotState,
+    guild_id: &str,
+    spec: &TurnEmbedSpec,
+    ended: bool,
+) -> Option<String> {
+    if ended {
+        return None;
+    }
+    let active_id = spec.active_player_id.as_deref()?;
+    let gid_num = guild_id.parse::<u64>().ok()?;
+    if should_mention_on_turn(state, gid_num) {
+        Some(format!("<@{active_id}> it is your turn."))
+    } else {
+        None
+    }
+}
+
 pub async fn download_trusted_attachment(
     client: &reqwest::Client,
     url: &str,
@@ -246,7 +266,9 @@ pub async fn send_public_followup(
             .ephemeral(false)
             .embed(embed.clone());
         if let Some(ref text) = content {
-            followup = followup.content(text);
+            followup = followup
+                .content(text)
+                .allowed_mentions(serenity::CreateAllowedMentions::new().all_users(true));
         }
         if let Some(ref att) = file {
             followup = followup.add_file(att.clone());
@@ -269,7 +291,9 @@ pub async fn send_public_followup(
 
     let mut msg = serenity::CreateMessage::new().embed(embed);
     if let Some(text) = content {
-        msg = msg.content(text);
+        msg = msg
+            .content(text)
+            .allowed_mentions(serenity::CreateAllowedMentions::new().all_users(true));
     }
     if let Some(att) = file {
         msg = msg.add_file(att);

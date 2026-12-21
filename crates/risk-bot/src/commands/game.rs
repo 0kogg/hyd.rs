@@ -13,7 +13,7 @@ use crate::commands::setup::PaletteChoice;
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
-    format_player_name, parse_rkp_or_preset, send_public_followup, should_mention_on_turn,
+    format_player_name, parse_rkp_or_preset, send_public_followup, turn_mention_for,
     turn_spec_to_embed,
 };
 
@@ -172,16 +172,7 @@ pub async fn claim(
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
-    let mut mention = None;
-    if !ended {
-        if let Some(ref active_id) = spec.active_player_id {
-            if let Ok(gid_num) = gid.parse::<u64>() {
-                if should_mention_on_turn(ctx.data(), gid_num) {
-                    mention = Some(format!("<@{active_id}> it is your turn."));
-                }
-            }
-        }
-    }
+    let mention = turn_mention_for(ctx.data(), &gid, &spec, ended);
     let filename = spec
         .image_filename
         .clone()
@@ -270,7 +261,6 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
 
-    let mut mention = None;
     let mut attachment = None;
     if !ended {
         let png = ctx.data().service.render_game(game).await?;
@@ -279,14 +269,8 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
             .clone()
             .unwrap_or_else(|| "map.png".to_owned());
         attachment = Some(serenity::CreateAttachment::bytes((*png).clone(), filename));
-        if let Some(ref active_id) = spec.active_player_id {
-            if let Ok(gid_num) = gid.parse::<u64>() {
-                if should_mention_on_turn(ctx.data(), gid_num) {
-                    mention = Some(format!("<@{active_id}> it is your turn."));
-                }
-            }
-        }
     }
+    let mention = turn_mention_for(ctx.data(), &gid, &spec, ended);
     send_public_followup(
         ctx,
         Some("Player successfully skipped."),
@@ -944,6 +928,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
         bundle.as_ref().map(|b| &b.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
+    let mention = turn_mention_for(ctx.data(), &gid, &spec, ended);
     let mut attachment = None;
     if !ended && !game.map_codename.is_empty() {
         let png = ctx.data().service.render_game(game).await?;
@@ -956,7 +941,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     send_public_followup(
         ctx,
         Some("You have left the game."),
-        None,
+        mention,
         turn_spec_to_embed(&spec),
         attachment,
     )

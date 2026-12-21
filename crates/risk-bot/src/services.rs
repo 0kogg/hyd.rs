@@ -263,6 +263,7 @@ pub fn build_reminder_message(game: &Game) -> Option<serenity::CreateMessage> {
         return Some(
             serenity::CreateMessage::new()
                 .content(format!("<@{}>", player.identifier.id))
+                .allowed_mentions(serenity::CreateAllowedMentions::new().all_users(true))
                 .embed(embed),
         );
     }
@@ -321,6 +322,7 @@ pub fn build_reminder_message(game: &Game) -> Option<serenity::CreateMessage> {
         return Some(
             serenity::CreateMessage::new()
                 .content(mention_text)
+                .allowed_mentions(serenity::CreateAllowedMentions::new().all_users(true))
                 .embed(embed),
         );
     }
@@ -357,6 +359,7 @@ pub fn build_reminder_message(game: &Game) -> Option<serenity::CreateMessage> {
     Some(
         serenity::CreateMessage::new()
             .content(mention_text)
+            .allowed_mentions(serenity::CreateAllowedMentions::new().all_users(true))
             .embed(embed),
     )
 }
@@ -426,8 +429,12 @@ async fn scan_due_pings(state: &BotState, http: &serenity::Http) {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(mut cfg) = read_json::<AutomaticPingConfig>(&path) else {
-                continue;
+            let mut cfg = match read_json::<AutomaticPingConfig>(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(path = %path.display(), error = %e, "Failed to read automatic ping config");
+                    continue;
+                }
             };
             if !cfg.enabled {
                 continue;
@@ -442,6 +449,9 @@ async fn scan_due_pings(state: &BotState, http: &serenity::Http) {
                 let _ = write_json_atomic(&path, &cfg);
                 continue;
             };
+            if now_s < game.updated_time.seconds + interval_s {
+                continue;
+            }
             let Ok(channel_id) = cfg.identifier.id.parse::<u64>() else {
                 continue;
             };

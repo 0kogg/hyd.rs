@@ -14,7 +14,7 @@ use risk_storage::{
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
-    send_public_followup, turn_spec_to_embed,
+    send_public_followup, turn_mention_for, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -172,10 +172,11 @@ pub async fn kick(
         bundle.as_ref().map(|b| &b.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
+    let mention = turn_mention_for(ctx.data(), &gid, &spec, ended);
     send_public_followup(
         ctx,
         Some("You have kicked a player from the game."),
-        None,
+        mention,
         turn_spec_to_embed(&spec),
         None,
     )
@@ -267,14 +268,25 @@ pub async fn services(
                 Interval::DEFAULT
             };
             let cfg = AutomaticPingConfig {
-                group_id: gid,
+                group_id: gid.clone(),
                 identifier: risk_core::StringId::new(target_cid),
                 enabled: true,
                 interval: iv,
                 last_ping: Some(risk_core::LegacyInstant::now()),
             };
+            let mention_note = gid
+                .parse::<u64>()
+                .ok()
+                .filter(|g| crate::util::should_mention_on_turn(ctx.data(), *g))
+                .map(|_| "")
+                .unwrap_or(
+                    "\nTip: instant per-turn pings are off (`mentionOnTurn: false`). Enable with `/config server item:\"Mention the next player on their turn\" enabled:True`.",
+                );
             write_json_atomic(&cfg_path, &cfg)?;
-            format!("Automatic reminders enabled (**{}m**).", iv.as_minutes())
+            format!(
+                "Automatic reminders enabled (**{}m**).{mention_note}",
+                iv.as_minutes()
+            )
         }
     };
 
@@ -323,20 +335,58 @@ pub async fn server(
     let path = ctx.data().service.paths.server_config_file(gid);
     let mut cfg =
         read_json::<ServerConfig>(&path).unwrap_or_else(|_| ServerConfig::default_for(gid));
-    match item {
-        ServerConfigItem::KickOnServerExit => cfg.kick_on_server_exit = enabled.unwrap_or(false),
-        ServerConfigItem::MentionOnTurn => cfg.mention_on_turn = enabled.unwrap_or(false),
+    let status_msg = match item {
+        ServerConfigItem::KickOnServerExit => {
+            let Some(val) = enabled else {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .embed(make_error_embed(
+                            "config",
+                            "Please set `enabled` to `True` or `False`.",
+                        ))
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            };
+            cfg.kick_on_server_exit = val;
+            format!(
+                "**kickOnServerExit** is now `{}`.",
+                if val { "enabled" } else { "disabled" }
+            )
+        }
+        ServerConfigItem::MentionOnTurn => {
+            let Some(val) = enabled else {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .embed(make_error_embed(
+                            "config",
+                            "Please set `enabled` to `True` or `False`.",
+                        ))
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            };
+            cfg.mention_on_turn = val;
+            format!(
+                "**mentionOnTurn** is now `{}`.",
+                if val { "enabled" } else { "disabled" }
+            )
+        }
         ServerConfigItem::UpstreamInvite => {
             cfg.upstream_invite = invite.unwrap_or_default().trim().to_owned();
+            if cfg.upstream_invite.is_empty() {
+                "**upstreamInvite** reset to default.".to_owned()
+            } else {
+                format!("**upstreamInvite** updated to `{}`.", cfg.upstream_invite)
+            }
         }
-    }
+    };
     write_json_atomic(&path, &cfg)?;
     ctx.send(
         poise::CreateReply::default()
-            .embed(make_success_embed(
-                "config",
-                "Server configuration updated.",
-            ))
+            .embed(make_success_embed("config", &status_msg))
             .ephemeral(true),
     )
     .await?;
