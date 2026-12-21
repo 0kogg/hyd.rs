@@ -11,7 +11,7 @@ use image::RgbaImage;
 use risk_core::{Feature, Game, TerritoryType};
 use risk_map::{Biome, RkmMetadata};
 
-pub use campaign_icons::{draw_campaign_icons, draw_campaign_rails};
+pub use campaign_icons::{draw_campaign_icons, draw_campaign_rails, draw_campaign_rails_masked};
 
 pub use encode::{downscale, encode_png, golden_pixel_hash, MAP_TARGET_WIDTH};
 pub use graph::render_alliance_graph_png;
@@ -143,45 +143,46 @@ pub fn render_game_png_with_campaign(
             capital_mask,
         );
     } else {
-        let mut nation_colors: HashMap<&str, ([u8; 4], [u8; 4])> =
-            HashMap::with_capacity(game.nations.len());
+        let mut nation_idx_map: HashMap<&str, usize> = HashMap::with_capacity(game.nations.len());
+        let mut nation_palette: Vec<([u8; 4], [u8; 4])> = Vec::with_capacity(game.nations.len());
         for nation in &game.nations {
             let Some(color) = game.palette.color_by_id(nation.color_id) else {
                 continue;
             };
             let fill = color.rgba();
             let mask_fill = adjust_capital_brightness_rgba(fill);
-            nation_colors.insert(nation.identifier.id.as_str(), (fill, mask_fill));
+            let idx = nation_palette.len();
+            nation_palette.push((fill, mask_fill));
+            nation_idx_map.insert(nation.identifier.id.as_str(), idx);
         }
 
+        let mut claim_entries: Vec<(&str, usize, bool, bool)> =
+            Vec::with_capacity(game.claims.len());
         for claim in &game.claims {
             let tid = claim.territory.identity.raw_value.as_str();
-            let Some(&(fill, mask_fill)) = nation_colors.get(claim.identifier.id.as_str()) else {
+            let Some(&n_idx) = nation_idx_map.get(claim.identifier.id.as_str()) else {
                 continue;
             };
             if !template.has_territory(tid) {
                 continue;
             }
-            if claim.territory.territory_type == TerritoryType::Capital {
-                if let Some(mask) = capital_mask {
-                    template.fill_capital_territory(&mut rgba, tid, fill, mask_fill, mask);
-                } else {
-                    template.fill_territory(&mut rgba, tid, fill);
-                }
-            } else {
-                template.fill_territory(&mut rgba, tid, fill);
-            }
+            let is_capital = claim.territory.territory_type == TerritoryType::Capital;
+            claim_entries.push((tid, n_idx, is_capital, false));
         }
+
+        template.fill_classic_territories(&mut rgba, &claim_entries, &nation_palette, capital_mask);
     }
 
     if game.is_feature_enabled(Feature::Campaign) && !game.campaign.is_empty() {
         let centroids = template.territory_centroids();
-        draw_campaign_rails(
+        let text_mask = template.padded_text_mask(4);
+        draw_campaign_rails_masked(
             &mut rgba,
             template.width,
             template.height,
             &game.campaign,
             &centroids,
+            Some(&text_mask),
         );
         template.draw_text_layer(&mut rgba);
         draw_campaign_icons(
@@ -269,6 +270,9 @@ mod tests {
             .expect("decode rendered png")
             .into_rgba8();
         assert_eq!(decoded.width(), MAP_TARGET_WIDTH);
+        let preview_dir = root.join("heydan-rs/spike-out");
+        let _ = std::fs::create_dir_all(&preview_dir);
+        let _ = std::fs::write(preview_dir.join("classic-borders-europe.png"), &png);
 
         // Verify typography spike renders cleanly with label caching.
         let (sw, sh, s_rgba) = typo.render_typography_spike();

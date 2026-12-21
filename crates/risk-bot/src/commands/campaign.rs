@@ -69,10 +69,58 @@ pub enum NukeTierChoice {
     Missile,
 }
 
-/// Show Campaign economy, settlements, buildings, rails, and unsupplied tile warnings.
+#[derive(poise::ChoiceParameter)]
+pub enum CampaignViewChoice {
+    #[name = "Status (funds, ammo, civilians, buildings, supply)"]
+    Status,
+    #[name = "Guide (all rules, buildings, strikes, nukes)"]
+    Guide,
+    #[name = "Tech (3-branch research tree and costs)"]
+    Tech,
+}
+
+/// Show Campaign status, full rules guide, or the 3-branch tech tree.
 #[poise::command(slash_command, guild_only)]
-pub async fn campaign(ctx: Context<'_>) -> Result<(), BotError> {
+pub async fn campaign(
+    ctx: Context<'_>,
+    #[description = "What to view (defaults to Status)"] view: Option<CampaignViewChoice>,
+) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
+    let chosen_view = view.unwrap_or(CampaignViewChoice::Status);
+
+    if matches!(chosen_view, CampaignViewChoice::Guide) {
+        let embed = serenity::CreateEmbed::new()
+            .color(risk_service::GENERIC_CMD_RGB)
+            .title("Campaign (Beta, unfinished) · Guide")
+            .description("Opt in with `/create features:campaign`. Classic Riskrieg stays unchanged.")
+            .field(
+                "Supply & Combat",
+                "• **Supply BFS:** spreads from your capital + undamaged `Airport` + `rails`.\n• **Unsupplied:** `-2` atk sides (floor `d6`), `-1` def side (floor `d4`), collapses in `3` turns (`4` w/ Def Lv3).\n• **Terrain def (cap d10):** plains `+0`, desert `+0`, forest `+1`, urban `+1`, hills `+2`, mountain `+3`.\n• **Concentrated attacks:** repeat enemy tiles in `/claim` (e.g. `B2, B2, B2`). Stops early on capture.",
+                false,
+            )
+            .field(
+                "Economy, Civilians & Ammo",
+                "• **Funds:** `max(2, tiles/2) + settlements + factories + pop/20 (cap +6) + Ind Lv1 (+2)`.\n• **Civilians:** `10 + tiles/3 + Town(+8)/City(+16)/Metro(+26)`. Raises manpower cap.\n• **Ammo (non-blocking):** start `12`, `+6` base + `Factory(+4)` + `AmmoCamp(+8)` (cap `60`). Free claims = `0` ammo; enemy attack = `1` ammo; `0` ammo = only `-1` atk side.",
+                false,
+            )
+            .field(
+                "Buildings (1 slot/tile, 50% repair & demolish)",
+                "`Factory` 12f/10mp (+5f, +4a, +1d) · `Fort` 10f/15mp (+1d self+adj)\n`Airport` 16f/10mp (enclave supply) · `Anti-Air` 12f/10mp (80%->35% hit)\n`Command Post` 8f/8mp (+1a self+adj) · `Repair Depot` 10f/8mp (auto-repair 1/turn)\n`Ammo Camp` 8f/6mp (+8a/turn) · `Research Center` 14f/12mp (Lv2 14f, Silo Lv3 18f, -3f upkeep)",
+                false,
+            )
+            .field(
+                "Strikes & Nukes",
+                "`/strike` 14f/10mp/4a · `/nuke Bomber` 22f/15mp/8a (RC Lv2+ or Airport, target+2 adj, -1 claim)\n`/nuke Missile` 34f/20mp/12a (Lv3 Silo, 85% thru AA, target+all adj, -2 claims)",
+                false,
+            )
+            .footer(serenity::CreateEmbedFooter::new(
+                "Use /campaign view:Tech to see the full research tree.",
+            ));
+        ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
     let (gid, cid) = guild_and_channel(ctx)?;
     let uid = ctx.author().id.get().to_string();
     let lock = ctx.data().service.game_lock(&gid, &cid);
@@ -99,6 +147,40 @@ pub async fn campaign(ctx: Context<'_>) -> Result<(), BotError> {
                 .ephemeral(true),
         )
         .await?;
+        return Ok(());
+    }
+
+    if matches!(chosen_view, CampaignViewChoice::Tech) {
+        let tech = game
+            .nation_by_leader(&uid)
+            .map(|n| game.campaign.tech_of(&n.identifier.id))
+            .unwrap_or_default();
+        let embed = serenity::CreateEmbed::new()
+            .color(risk_service::GENERIC_CMD_RGB)
+            .title("Campaign (Beta, unfinished) · Tech Tree")
+            .description(
+                "Unlock with `/research <branch>`. Costs: `Lv1 = 10f`, `Lv2 = 14f`, `Lv3 = 18f`.\nRequires an undamaged `Research Center` of at least the target level.",
+            )
+            .field(
+                format!("Military (Your Lv{})", tech.military),
+                "**Lv1:** `-2f` Command Post, Ammo Camp, `/strike`\n**Lv2:** `-4f` Nuclear Bomber & Missile\n**Lv3:** Attack die side cap `d9 -> d10`",
+                false,
+            )
+            .field(
+                format!("Industry (Your Lv{})", tech.industry),
+                "**Lv1:** `+2` passive funds/turn\n**Lv2:** `-2f` Factory, Repair Depot, Rail\n**Lv3:** Settlements auto-upgrade in `3` turns instead of `4`",
+                false,
+            )
+            .field(
+                format!("Defense (Your Lv{})", tech.defense),
+                "**Lv1:** `-2f` Fort & Anti-Air\n**Lv2:** AA/Silo cuts Bomber & Nuke Bomber hit chance `35% -> 20%`\n**Lv3:** Unsupplied collapse timer `3 -> 4` turns",
+                false,
+            )
+            .footer(serenity::CreateEmbedFooter::new(
+                "Upgrade your Research Center via /build item:Upgrade Building.",
+            ));
+        ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+            .await?;
         return Ok(());
     }
     if game.phase != GamePhase::Active {

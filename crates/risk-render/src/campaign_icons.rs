@@ -26,7 +26,8 @@ const SLASH_RED: [u8; 4] = [235, 58, 58, 255];
 const RAIL_CASING: [u8; 4] = [32, 24, 16, 240];
 const RAIL_CORE: [u8; 4] = [250, 194, 52, 255];
 
-/// Draws bold player-built rail lines beneath territory labels and icons.
+/// Draws bold player-built rail lines beneath territory labels and icons, skipping pixels inside
+/// the padded label mask so rails never obscure territory IDs.
 pub fn draw_campaign_rails(
     rgba: &mut [u8],
     width: u32,
@@ -34,12 +35,38 @@ pub fn draw_campaign_rails(
     state: &CampaignState,
     centroids: &HashMap<String, (i32, i32)>,
 ) {
+    draw_campaign_rails_masked(rgba, width, height, state, centroids, None);
+}
+
+pub fn draw_campaign_rails_masked(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    state: &CampaignState,
+    centroids: &HashMap<String, (i32, i32)>,
+    text_mask: Option<&[bool]>,
+) {
     for (a, b) in &state.rails {
         let (Some(&(x0, y0)), Some(&(x1, y1))) = (centroids.get(a), centroids.get(b)) else {
             continue;
         };
-        draw_dashed_line(rgba, width, height, x0, y0, x1, y1, 16, 8, 7, RAIL_CASING);
-        draw_dashed_line(rgba, width, height, x0, y0, x1, y1, 16, 8, 3, RAIL_CORE);
+        draw_dashed_line(
+            rgba,
+            width,
+            height,
+            x0,
+            y0,
+            x1,
+            y1,
+            16,
+            8,
+            7,
+            RAIL_CASING,
+            text_mask,
+        );
+        draw_dashed_line(
+            rgba, width, height, x0, y0, x1, y1, 16, 8, 3, RAIL_CORE, text_mask,
+        );
     }
 }
 
@@ -247,6 +274,7 @@ fn draw_dashed_line(
     gap: i32,
     thickness: i32,
     color: [u8; 4],
+    text_mask: Option<&[bool]>,
 ) {
     let dx = (x1 - x0) as f32;
     let dy = (y1 - y0) as f32;
@@ -266,7 +294,19 @@ fn draw_dashed_line(
         let py = (y0 as f32 + dy * t).round() as i32;
         for oy in -r..=r {
             for ox in -r..=r {
-                put_px(rgba, w, h, px + ox, py + oy, color);
+                let tx = px + ox;
+                let ty = py + oy;
+                if let Some(mask) = text_mask {
+                    if tx >= 0
+                        && ty >= 0
+                        && tx < w as i32
+                        && ty < h as i32
+                        && mask[ty as usize * w as usize + tx as usize]
+                    {
+                        continue;
+                    }
+                }
+                put_px(rgba, w, h, tx, ty, color);
             }
         }
     }

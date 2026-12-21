@@ -59,6 +59,9 @@ pub struct ClaimEvent {
     pub free_claims: Vec<LegacyClaim>,
     pub won_claims: Vec<LegacyClaim>,
     pub defended_claims: Vec<LegacyClaim>,
+    /// Concentrated attack stacks `(territory_id, attempts_used_of_total, captured)` for any
+    /// enemy territory targeted more than once in the same claim command.
+    pub stacked_attempts: Vec<(String, usize, usize, bool)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -909,6 +912,7 @@ impl Game {
                     free_claims: vec![free_claim],
                     won_claims: Vec::new(),
                     defended_claims: Vec::new(),
+                    stacked_attempts: Vec::new(),
                 })
             }
             GamePhase::Active => {
@@ -1149,6 +1153,11 @@ impl Game {
                 let mut free_claims = Vec::new();
                 let mut won_claims = Vec::new();
                 let mut defended_claims = Vec::new();
+                let mut stack_counts: BTreeMap<String, usize> = BTreeMap::new();
+                for t in &targets {
+                    *stack_counts.entry(t.clone()).or_insert(0) += 1;
+                }
+                let mut stack_runs: BTreeMap<String, (usize, bool)> = BTreeMap::new();
 
                 for territory_id in targets {
                     let defender_id = self
@@ -1158,6 +1167,11 @@ impl Game {
                         if defender_id == nation_id {
                             // Remaining stacked claim on a tile already captured earlier this turn.
                             continue;
+                        }
+                        if stack_counts.get(&territory_id).copied().unwrap_or(0) > 1 {
+                            let entry =
+                                stack_runs.entry(territory_id.clone()).or_insert((0, false));
+                            entry.0 += 1;
                         }
                         if self.is_feature_enabled(Feature::Campaign) {
                             let econ = self.campaign.economy_mut(nation_id);
@@ -1172,6 +1186,9 @@ impl Game {
                             self.constants,
                             rng,
                         ) {
+                            if let Some(entry) = stack_runs.get_mut(&territory_id) {
+                                entry.1 = true;
+                            }
                             let mut was_capital = false;
                             self.claims.retain(|c| {
                                 if c.identifier.id == defender_id
@@ -1234,12 +1251,21 @@ impl Game {
                     }
                 }
 
+                let stacked_attempts: Vec<(String, usize, usize, bool)> = stack_runs
+                    .into_iter()
+                    .map(|(tid, (used, won))| {
+                        let total = stack_counts.get(&tid).copied().unwrap_or(used);
+                        (tid, used, total, won)
+                    })
+                    .collect();
+
                 Ok(ClaimEvent {
                     attacker,
                     leader,
                     free_claims,
                     won_claims,
                     defended_claims,
+                    stacked_attempts,
                 })
             }
         }

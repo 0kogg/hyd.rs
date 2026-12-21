@@ -401,6 +401,43 @@ impl MapRenderTemplate {
         }
     }
 
+    /// Builds a boolean mask covering all territory label pixels plus a `pad`-pixel halo so
+    /// rail lines skip cleanly around text labels without obscuring them.
+    pub fn padded_text_mask(&self, pad: i32) -> Vec<bool> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut mask = vec![false; w * h];
+        if self.text_pixels.is_empty() {
+            return mask;
+        }
+        let wi = w as i32;
+        let hi = h as i32;
+        let r2 = pad * pad;
+        for tp in &self.text_pixels {
+            if tp.rgba[3] < 96 {
+                continue;
+            }
+            let cx = (tp.index % w) as i32;
+            let cy = (tp.index / w) as i32;
+            for dy in -pad..=pad {
+                let ny = cy + dy;
+                if ny < 0 || ny >= hi {
+                    continue;
+                }
+                for dx in -pad..=pad {
+                    if dx * dx + dy * dy > r2 {
+                        continue;
+                    }
+                    let nx = cx + dx;
+                    if nx >= 0 && nx < wi {
+                        mask[ny as usize * w + nx as usize] = true;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
     /// Paints Campaign-mode occupied territories in an Unciv / WorldBox style:
     /// tinted interiors over the underlying biome terrain, diagonal hatch on unsupplied
     /// tiles, capital mask blending, and thick nation-colored borders strictly along
@@ -412,6 +449,31 @@ impl MapRenderTemplate {
         claims: &[(&str, usize, bool, bool)], // (territory_id, nation_idx, is_capital, is_unsupplied)
         nation_colors: &[([u8; 4], [u8; 4])], // (fill, capital_mask_fill)
         capital_mask: Option<&CapitalMask>,
+    ) {
+        self.fill_territories_with_borders(rgba, claims, nation_colors, capital_mask, false);
+    }
+
+    /// Paints classic non-Campaign territories with solid opaque fills and crisp darkened outer
+    /// nation frontier borders (same-nation internal seams stay clean).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_classic_territories(
+        &self,
+        rgba: &mut [u8],
+        claims: &[(&str, usize, bool, bool)],
+        nation_colors: &[([u8; 4], [u8; 4])],
+        capital_mask: Option<&CapitalMask>,
+    ) {
+        self.fill_territories_with_borders(rgba, claims, nation_colors, capital_mask, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_territories_with_borders(
+        &self,
+        rgba: &mut [u8],
+        claims: &[(&str, usize, bool, bool)],
+        nation_colors: &[([u8; 4], [u8; 4])],
+        capital_mask: Option<&CapitalMask>,
+        solid_fill: bool,
     ) {
         if claims.is_empty() || nation_colors.is_empty() {
             return;
@@ -657,7 +719,23 @@ impl MapRenderTemplate {
 
         let border_color_for = |fill: [u8; 4]| -> [u8; 4] {
             let lum = 0.299 * fill[0] as f32 + 0.587 * fill[1] as f32 + 0.114 * fill[2] as f32;
-            if lum > 195.0 {
+            if solid_fill {
+                if lum < 45.0 {
+                    [
+                        (fill[0] as f32 + 52.0).min(255.0).round() as u8,
+                        (fill[1] as f32 + 52.0).min(255.0).round() as u8,
+                        (fill[2] as f32 + 52.0).min(255.0).round() as u8,
+                        255,
+                    ]
+                } else {
+                    [
+                        (fill[0] as f32 * 0.68).round() as u8,
+                        (fill[1] as f32 * 0.68).round() as u8,
+                        (fill[2] as f32 * 0.68).round() as u8,
+                        255,
+                    ]
+                }
+            } else if lum > 195.0 {
                 [
                     (fill[0] as f32 * 0.76).round() as u8,
                     (fill[1] as f32 * 0.76).round() as u8,
@@ -703,6 +781,17 @@ impl MapRenderTemplate {
 
                         if dist[idx] <= max_cost {
                             rgba[off..off + 4].copy_from_slice(&border_col);
+                        } else if solid_fill {
+                            let mut col = fill;
+                            if is_capital && has_mask {
+                                if let Some(mask) = capital_mask {
+                                    let mw = mask.width as usize;
+                                    if mask.opaque[y * mw + x] {
+                                        col = mask_fill;
+                                    }
+                                }
+                            }
+                            rgba[off..off + 4].copy_from_slice(&col);
                         } else {
                             let base = [rgba[off], rgba[off + 1], rgba[off + 2], 255];
                             let mut col = blend(base, fill, tint_alpha);

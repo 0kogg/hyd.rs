@@ -317,6 +317,20 @@ pub fn format_claim_summary(
             join_claim_ids(&claim_event.defended_claims)
         ));
     }
+    if !claim_event.stacked_attempts.is_empty() {
+        let details: Vec<String> = claim_event
+            .stacked_attempts
+            .iter()
+            .map(|(tid, used, total, won)| {
+                if *won {
+                    format!("{total}x `{tid}` (captured on attempt {used})")
+                } else {
+                    format!("{total}x `{tid}` (repelled x{used})")
+                }
+            })
+            .collect();
+        claim_lines.push(format!("Concentrated attacks: {}", details.join(", ")));
+    }
 
     let mut defeated = update_event.defeated.clone();
     defeated.sort_by(|a, b| {
