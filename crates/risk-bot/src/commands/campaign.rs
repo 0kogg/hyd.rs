@@ -20,7 +20,7 @@ use crate::util::{
     send_public_followup_returning, spawn_riskgine_campaign_card_edit, turn_spec_to_embed,
 };
 
-#[derive(poise::ChoiceParameter)]
+#[derive(Debug, poise::ChoiceParameter)]
 pub enum BuildChoice {
     #[name = "Town (6 funds)"]
     Town,
@@ -632,7 +632,7 @@ pub async fn build(
             ))
         }
         BuildChoice::Rail => {
-            let Some(raw_to) = to_territory else {
+            let Some(raw_to) = to_territory.as_deref() else {
                 return Err("Provide `to_territory` for a rail link.".to_owned());
             };
             let to_id = raw_to.trim().to_ascii_uppercase();
@@ -687,7 +687,15 @@ pub async fn build(
         }
     };
 
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "build").with_detail(serde_json::json!({"item": format!("{item:?}"), "territory": tid, "to_territory": to_territory})),
+            None,
+        )
+        .await?;
     let actor = format_player_bold(
         &game,
         ctx.cache(),
@@ -840,7 +848,16 @@ pub async fn strike(
         }
     };
 
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "strike")
+                .with_detail(serde_json::json!({"territory": tid, "outcome": outcome})),
+            None,
+        )
+        .await?;
     let actor = format_player_bold(
         &game,
         ctx.cache(),
@@ -978,7 +995,16 @@ pub async fn research(
         }
     };
 
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "research")
+                .with_detail(serde_json::json!({"branch": tb})),
+            None,
+        )
+        .await?;
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let actor = format_player_bold(
         &game,
@@ -1139,7 +1165,18 @@ pub async fn nuke(
         }
     };
 
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "nuke")
+                .with_detail(
+                    serde_json::json!({"territory": tid, "tier": format!("{nuke_tier:?}"), "outcome": outcome}),
+                ),
+            None,
+        )
+        .await?;
     let actor = format_player_bold(
         &game,
         ctx.cache(),
@@ -1419,7 +1456,15 @@ pub async fn spy(
         }
     };
 
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "spy").with_detail(serde_json::json!({"target_nation": target_nid, "target_territory": tid_opt, "action": format!("{spy_action:?}"), "outcome": outcome})),
+            None,
+        )
+        .await?;
     let ops_used = game
         .campaign
         .economy

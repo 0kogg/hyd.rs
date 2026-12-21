@@ -4,7 +4,7 @@ use rand::Rng;
 use risk_map::{AdjacencyTable, Biome};
 use serde::{Deserialize, Serialize};
 
-use crate::game::{AttackResolver, Dice};
+use crate::game::{roll_combat, AttackResolver, CombatDice, Dice};
 use crate::legacy::{GameConstants, LegacyClaim, TerritoryType};
 
 /// Consecutive disconnected turns before an unsupplied territory collapses to unclaimed.
@@ -673,7 +673,7 @@ pub fn compute_all_unsupplied_with_campaign(
 }
 
 /// Summary returned when ticking a nation's `Campaign` turn state.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct CampaignTurnReport {
     pub collapsed: Vec<String>,
     pub upgraded_settlements: Vec<(String, SettlementTier)>,
@@ -1111,7 +1111,7 @@ impl NukeTier {
 }
 
 /// Result of launching a nuclear strike against an enemy territory.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum NukeOutcome {
     Intercepted,
     Detonated {
@@ -1390,7 +1390,7 @@ pub enum SpyAction {
 }
 
 /// Outcome of executing a covert espionage operation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum SpyOutcome {
     IntelSuccess,
     SabotageTileSuccess { target: String, note: String },
@@ -1560,7 +1560,7 @@ pub fn execute_spy_op(
 }
 
 /// Result of launching a bombing strike against an enemy territory.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum StrikeOutcome {
     Intercepted,
     Hit {
@@ -1684,6 +1684,55 @@ impl AttackResolver for CampaignAttack<'_> {
         claims: &[LegacyClaim],
         constants: GameConstants,
         rng: &mut impl Rng,
+    ) -> bool {
+        self.resolve(
+            attacker_id,
+            defender_id,
+            territory_id,
+            adjacency,
+            claims,
+            constants,
+            rng,
+            None,
+        )
+    }
+
+    fn success_with_dice(
+        &self,
+        attacker_id: &str,
+        defender_id: &str,
+        territory_id: &str,
+        adjacency: &AdjacencyTable,
+        claims: &[LegacyClaim],
+        constants: GameConstants,
+        rng: &mut impl Rng,
+        dice: &mut Option<CombatDice>,
+    ) -> bool {
+        self.resolve(
+            attacker_id,
+            defender_id,
+            territory_id,
+            adjacency,
+            claims,
+            constants,
+            rng,
+            Some(dice),
+        )
+    }
+}
+
+impl CampaignAttack<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &self,
+        attacker_id: &str,
+        defender_id: &str,
+        territory_id: &str,
+        adjacency: &AdjacencyTable,
+        claims: &[LegacyClaim],
+        constants: GameConstants,
+        rng: &mut impl Rng,
+        dice: Option<&mut Option<CombatDice>>,
     ) -> bool {
         if attacker_id == defender_id {
             return false;
@@ -1830,16 +1879,17 @@ impl AttackResolver for CampaignAttack<'_> {
             defense_sides = defense_sides.saturating_sub(1).max(4);
         }
 
-        let attacker_max = Dice {
-            sides: attack_sides,
-            amount: attack_rolls,
-        }
-        .roll_max(rng);
-        let defender_max = Dice {
-            sides: defense_sides,
-            amount: defense_rolls,
-        }
-        .roll_max(rng);
-        attacker_max > defender_max
+        roll_combat(
+            Dice {
+                sides: attack_sides,
+                amount: attack_rolls,
+            },
+            Dice {
+                sides: defense_sides,
+                amount: defense_rolls,
+            },
+            rng,
+            dice,
+        )
     }
 }

@@ -11,3 +11,5 @@
 /res/config/riskgine/*
 !/res/config/riskgine/weights.json
 /data/
+/res/training/
+/res/replays/

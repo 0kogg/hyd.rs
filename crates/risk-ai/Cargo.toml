@@ -5,6 +5,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+rand.workspace = true
 risk-core.workspace = true
 risk-map.workspace = true
 risk-storage.workspace = true

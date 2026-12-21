@@ -199,7 +199,7 @@ pub async fn create(
     if let Some(existing) = ctx.data().service.load_game(&gid, &cid)? {
         let now_s = risk_core::LegacyInstant::now().seconds;
         if let Some(expired_msg) = existing.setup_expiry_message(now_s) {
-            ctx.data().service.delete_game(&gid, &cid)?;
+            ctx.data().service.delete_game(&gid, &cid).await?;
             let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
             let _ = ctx.channel_id().say(ctx.http(), expired_msg).await;
         } else {
@@ -227,7 +227,15 @@ pub async fn create(
         }
     }
     let game = Game::new(&cid, game_mode, constants, pal.clone(), flags)?;
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "create"),
+            None,
+        )
+        .await?;
 
     let fonts_dir = ctx.data().service.paths.fonts_dir();
     let pal_clone = pal.clone();
@@ -337,7 +345,15 @@ pub async fn join(
         .await?;
         return Ok(());
     }
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "join"),
+            None,
+        )
+        .await?;
 
     let embed = serenity::CreateEmbed::new()
         .color(chosen.argb() & 0x00FF_FFFF)
@@ -424,7 +440,15 @@ pub async fn map_select(
         .await?;
         return Ok(());
     }
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "map_select"),
+            None,
+        )
+        .await?;
     let png = ctx.data().service.render_game(game).await?;
 
     let filename = format!("{codename}.png");
@@ -507,7 +531,15 @@ pub async fn start(
         return Ok(());
     }
 
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "start"),
+            None,
+        )
+        .await?;
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let png = ctx.data().service.render_game(game.clone()).await?;
     let mut spec = build_turn_embed(

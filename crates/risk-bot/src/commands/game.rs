@@ -95,15 +95,18 @@ pub async fn claim(
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let before_game = game.clone();
     let analysis_enabled = game.is_feature_enabled(Feature::Analysis);
+    let trace =
+        risk_storage::expert::Channel::new(&ctx.data().service.paths, &gid, &cid)?.has_active();
     let mut rng = OsRng;
     let claim_res = if game.mode == GameMode::Blitzkrieg {
-        game.claim(
+        game.claim_traced(
             &nation_id,
             &parsed,
             ov,
             &bundle.adjacency,
             &BlitzAttack,
             &mut rng,
+            trace,
         )
     } else if game.is_feature_enabled(Feature::Campaign) {
         let unsupplied = compute_all_unsupplied_with_campaign(
@@ -117,22 +120,24 @@ pub async fn claim(
             unsupplied: &unsupplied,
             state: &camp_snapshot,
         };
-        game.claim(
+        game.claim_traced(
             &nation_id,
             &parsed,
             ov,
             &bundle.adjacency,
             &resolver,
             &mut rng,
+            trace,
         )
     } else {
-        game.claim(
+        game.claim_traced(
             &nation_id,
             &parsed,
             ov,
             &bundle.adjacency,
             &StandardAttack,
             &mut rng,
+            trace,
         )
     };
     let claim_ev = match claim_res {
@@ -156,11 +161,24 @@ pub async fn claim(
     let camp_report = game.tick_nation_campaign_turn(&nation_id, &bundle.adjacency, &mut rng);
     let update_ev = game.update(true, &bundle.adjacency)?;
     let ended = game.phase == GamePhase::Ended;
+    ctx.data().service.commit_game(&gid, &game, {
+        let mut action = risk_storage::expert::Action::new(&uid, "claim");
+        action.replay_turn = Some(0);
+        if trace {
+            action.detail = serde_json::json!({
+                "submitted": parsed, "override": format!("{ov:?}"),
+                "steps": claim_ev.steps, "stacked_attempts": claim_ev.stacked_attempts,
+                "initial_legal_frontier": before_game.claimable_territories(&nation_id, &bundle.adjacency),
+                "claim_allowance": before_game.allowed_claim_amount(&nation_id, &bundle.adjacency),
+                "blitz_pockets": blitz_pockets,
+                "campaign_resolution": camp_report,
+                "defeated": update_ev.defeated,
+            });
+        }
+        action
+    }, ended.then_some(update_ev.end_reason)).await?;
     if ended {
-        ctx.data().service.delete_game(&gid, &cid)?;
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
-    } else {
-        ctx.data().service.save_game(&gid, &game)?;
     }
 
     let mut summary = risk_service::format_claim_summary(&claim_ev, &update_ev, &game);
@@ -318,11 +336,20 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     };
     let update_ev = game.update(true, &bundle.adjacency)?;
     let ended = game.phase == GamePhase::Ended;
-    if ended {
-        ctx.data().service.delete_game(&gid, &cid)?;
-    } else {
-        ctx.data().service.save_game(&gid, &game)?;
-    }
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            {
+                let mut action =
+                    risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "skip");
+                action.replay_turn = Some(0);
+                action
+            },
+            ended.then_some(update_ev.end_reason),
+        )
+        .await?;
 
     let mut summary = risk_service::format_skip_summary(&update_ev);
     summary.push_str(&blitz_notes);
@@ -655,7 +682,15 @@ pub async fn palette(
         .await?;
         return Ok(());
     }
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "palette"),
+            None,
+        )
+        .await?;
 
     let fonts_dir = ctx.data().service.paths.fonts_dir();
     let pal_clone = next_pal.clone();
@@ -1108,11 +1143,17 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
         || update_ev
             .as_ref()
             .is_some_and(|e| e.end_reason != EndReason::None);
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "leave"),
+            ended.then_some(update_ev.as_ref().map_or(EndReason::None, |e| e.end_reason)),
+        )
+        .await?;
     if ended {
-        ctx.data().service.delete_game(&gid, &cid)?;
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
-    } else {
-        ctx.data().service.save_game(&gid, &game)?;
     }
 
     let mut spec = build_turn_embed(

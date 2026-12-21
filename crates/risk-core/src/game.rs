@@ -62,6 +62,24 @@ pub struct ClaimEvent {
     /// Concentrated attack stacks `(territory_id, attempts_used_of_total, captured)` for any
     /// enemy territory targeted more than once in the same claim command.
     pub stacked_attempts: Vec<(String, usize, usize, bool)>,
+    pub steps: Vec<ClaimStep>,
+}
+
+/// Ordered ownership effects of one resolved claim within a submitted plan.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ClaimStep {
+    pub territory: String,
+    pub outcome: &'static str,
+    pub relocated_capital: Option<String>,
+    pub dice: Option<CombatDice>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct CombatDice {
+    pub attack: Vec<u32>,
+    pub defense: Vec<u32>,
+    pub attack_sides: u32,
+    pub defense_sides: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -72,7 +90,7 @@ pub struct UpdateEvent {
     pub end_reason: EndReason,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct BlitzPocketEvent {
     pub from_nation_id: String,
     pub to_nation_id: Option<String>,
@@ -109,6 +127,32 @@ impl Dice {
     }
 }
 
+/// Resolve combat and optionally retain each die without changing the RNG stream.
+pub(crate) fn roll_combat(
+    attack: Dice,
+    defense: Dice,
+    rng: &mut impl Rng,
+    trace: Option<&mut Option<CombatDice>>,
+) -> bool {
+    let Some(trace) = trace else {
+        return attack.roll_max(rng) > defense.roll_max(rng);
+    };
+    let attack_rolls: Vec<_> = (0..attack.amount)
+        .map(|_| rng.gen_range(1..=attack.sides))
+        .collect();
+    let defense_rolls: Vec<_> = (0..defense.amount)
+        .map(|_| rng.gen_range(1..=defense.sides))
+        .collect();
+    let won = attack_rolls.iter().max() > defense_rolls.iter().max();
+    *trace = Some(CombatDice {
+        attack: attack_rolls,
+        defense: defense_rolls,
+        attack_sides: attack.sides,
+        defense_sides: defense.sides,
+    });
+    won
+}
+
 #[derive(Clone, Debug)]
 pub struct GiveEvent {
     pub from_leader: LegacyPlayer,
@@ -129,6 +173,29 @@ pub trait AttackResolver {
         constants: GameConstants,
         rng: &mut impl Rng,
     ) -> bool;
+
+    #[allow(clippy::too_many_arguments)]
+    fn success_with_dice(
+        &self,
+        attacker_id: &str,
+        defender_id: &str,
+        territory_id: &str,
+        adjacency: &AdjacencyTable,
+        claims: &[LegacyClaim],
+        constants: GameConstants,
+        rng: &mut impl Rng,
+        _dice: &mut Option<CombatDice>,
+    ) -> bool {
+        self.success(
+            attacker_id,
+            defender_id,
+            territory_id,
+            adjacency,
+            claims,
+            constants,
+            rng,
+        )
+    }
 }
 
 /// Standard attack rules matching `com.riskrieg.bot.game.StandardAttack`.
@@ -145,6 +212,55 @@ impl AttackResolver for StandardAttack {
         claims: &[LegacyClaim],
         constants: GameConstants,
         rng: &mut impl Rng,
+    ) -> bool {
+        self.resolve(
+            attacker_id,
+            defender_id,
+            territory_id,
+            adjacency,
+            claims,
+            constants,
+            rng,
+            None,
+        )
+    }
+
+    fn success_with_dice(
+        &self,
+        attacker_id: &str,
+        defender_id: &str,
+        territory_id: &str,
+        adjacency: &AdjacencyTable,
+        claims: &[LegacyClaim],
+        constants: GameConstants,
+        rng: &mut impl Rng,
+        dice: &mut Option<CombatDice>,
+    ) -> bool {
+        self.resolve(
+            attacker_id,
+            defender_id,
+            territory_id,
+            adjacency,
+            claims,
+            constants,
+            rng,
+            Some(dice),
+        )
+    }
+}
+
+impl StandardAttack {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &self,
+        attacker_id: &str,
+        defender_id: &str,
+        territory_id: &str,
+        adjacency: &AdjacencyTable,
+        claims: &[LegacyClaim],
+        constants: GameConstants,
+        rng: &mut impl Rng,
+        dice: Option<&mut Option<CombatDice>>,
     ) -> bool {
         if attacker_id == defender_id {
             return false;
@@ -195,17 +311,18 @@ impl AttackResolver for StandardAttack {
             }
         }
 
-        let attacker_max = Dice {
-            sides: attack_sides,
-            amount: attack_rolls,
-        }
-        .roll_max(rng);
-        let defender_max = Dice {
-            sides: defense_sides,
-            amount: defense_rolls,
-        }
-        .roll_max(rng);
-        attacker_max > defender_max
+        roll_combat(
+            Dice {
+                sides: attack_sides,
+                amount: attack_rolls,
+            },
+            Dice {
+                sides: defense_sides,
+                amount: defense_rolls,
+            },
+            rng,
+            dice,
+        )
     }
 }
 
@@ -1131,6 +1248,28 @@ impl Game {
         attack: &impl AttackResolver,
         rng: &mut impl Rng,
     ) -> Result<ClaimEvent, GameError> {
+        self.claim_traced(
+            nation_id,
+            territories,
+            override_mode,
+            adjacency,
+            attack,
+            rng,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_traced(
+        &mut self,
+        nation_id: &str,
+        territories: &[String],
+        override_mode: ClaimOverride,
+        adjacency: &AdjacencyTable,
+        attack: &impl AttackResolver,
+        rng: &mut impl Rng,
+        trace: bool,
+    ) -> Result<ClaimEvent, GameError> {
         self.updated_time = LegacyInstant::now();
         match self.phase {
             GamePhase::Ended => Err(GameError::InvalidState(
@@ -1191,6 +1330,16 @@ impl Game {
                     won_claims: Vec::new(),
                     defended_claims: Vec::new(),
                     stacked_attempts: Vec::new(),
+                    steps: if trace {
+                        vec![ClaimStep {
+                            territory: territory.clone(),
+                            outcome: "capital",
+                            relocated_capital: None,
+                            dice: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
                 })
             }
             GamePhase::Active => {
@@ -1484,13 +1633,28 @@ impl Game {
                 }
                 let mut stack_runs: BTreeMap<String, (usize, bool)> = BTreeMap::new();
 
+                let mut steps = Vec::new();
                 for territory_id in targets {
+                    let mut step = ClaimStep {
+                        territory: if trace {
+                            territory_id.clone()
+                        } else {
+                            String::new()
+                        },
+                        outcome: "free",
+                        relocated_capital: None,
+                        dice: None,
+                    };
                     let defender_id = self
                         .claim_by_territory(&territory_id)
                         .map(|c| c.identifier.id.clone());
                     if let Some(defender_id) = defender_id {
                         if defender_id == nation_id {
                             // Remaining stacked claim on a tile already captured earlier this turn.
+                            if trace {
+                                step.outcome = "already_captured";
+                                steps.push(step);
+                            }
                             continue;
                         }
                         if stack_counts.get(&territory_id).copied().unwrap_or(0) > 1 {
@@ -1502,17 +1666,31 @@ impl Game {
                             let econ = self.campaign.economy_mut(nation_id);
                             econ.ammo = econ.ammo.saturating_sub(1);
                         }
-                        if blitzkrieg
-                            || attack.success(
-                                nation_id,
-                                &defender_id,
-                                &territory_id,
-                                adjacency,
-                                &self.claims,
-                                self.constants,
-                                rng,
-                            )
-                        {
+                        let captured = blitzkrieg
+                            || if trace {
+                                attack.success_with_dice(
+                                    nation_id,
+                                    &defender_id,
+                                    &territory_id,
+                                    adjacency,
+                                    &self.claims,
+                                    self.constants,
+                                    rng,
+                                    &mut step.dice,
+                                )
+                            } else {
+                                attack.success(
+                                    nation_id,
+                                    &defender_id,
+                                    &territory_id,
+                                    adjacency,
+                                    &self.claims,
+                                    self.constants,
+                                    rng,
+                                )
+                            };
+                        step.outcome = if captured { "captured" } else { "defended" };
+                        if captured {
                             if let Some(entry) = stack_runs.get_mut(&territory_id) {
                                 entry.1 = true;
                             }
@@ -1539,6 +1717,15 @@ impl Game {
                                 if !defender_indices.is_empty() {
                                     let chosen =
                                         defender_indices[rng.gen_range(0..defender_indices.len())];
+                                    if trace {
+                                        step.relocated_capital = Some(
+                                            self.claims[chosen]
+                                                .territory
+                                                .identity
+                                                .raw_value
+                                                .clone(),
+                                        );
+                                    }
                                     self.claims[chosen].territory.territory_type =
                                         TerritoryType::Capital;
                                 }
@@ -1576,6 +1763,9 @@ impl Game {
                         self.claims.push(free.clone());
                         free_claims.push(free);
                     }
+                    if trace {
+                        steps.push(step);
+                    }
                 }
 
                 let stacked_attempts: Vec<(String, usize, usize, bool)> = stack_runs
@@ -1593,6 +1783,7 @@ impl Game {
                     won_claims,
                     defended_claims,
                     stacked_attempts,
+                    steps,
                 })
             }
         }
@@ -1996,5 +2187,38 @@ impl Game {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn combat_trace_keeps_the_outcome_and_rng_sequence() {
+        let attack = Dice {
+            amount: 3,
+            sides: 8,
+        };
+        let defense = Dice {
+            amount: 2,
+            sides: 6,
+        };
+        for seed in 0..64 {
+            let mut normal_rng = StdRng::seed_from_u64(seed);
+            let mut traced_rng = normal_rng.clone();
+            let mut dice = None;
+            assert_eq!(
+                roll_combat(attack, defense, &mut normal_rng, None),
+                roll_combat(attack, defense, &mut traced_rng, Some(&mut dice))
+            );
+            let dice = dice.unwrap();
+            assert_eq!(dice.attack.len(), 3);
+            assert_eq!(dice.defense.len(), 2);
+            assert!(dice.attack.iter().all(|&roll| (1..=8).contains(&roll)));
+            assert!(dice.defense.iter().all(|&roll| (1..=6).contains(&roll)));
+            assert_eq!(normal_rng.gen::<u64>(), traced_rng.gen::<u64>());
+        }
     }
 }

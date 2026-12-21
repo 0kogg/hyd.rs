@@ -178,7 +178,15 @@ pub async fn addbot(
         );
     }
 
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "addbot"),
+            None,
+        )
+        .await?;
     let embed = serenity::CreateEmbed::new()
         .color(DEFAULT_BORDER_RGB)
         .title("Bot Added (Beta)")
@@ -240,7 +248,7 @@ pub async fn advance_bot_turns(
             .read()
             .map(|c| c.clone())
             .unwrap_or_else(|_| risk_ai::calibrate_local());
-        let chosen = tokio::task::spawn_blocking(move || {
+        let (chosen, search) = tokio::task::spawn_blocking(move || {
             if is_hard {
                 let base_cfg = MctsConfig {
                     budget_ms: 150,
@@ -250,31 +258,54 @@ pub async fn advance_bot_turns(
                     tt_entries: 4096,
                 };
                 let cfg = calibration.adjust_mcts_config(base_cfg);
-                search_best_move_mcts_with_arc(
+                let result = search_best_move_mcts_with_arc(
                     &game_for_ai,
                     topo_for_ai,
                     &adj_for_ai,
                     &nid_for_ai,
                     limit,
                     cfg,
+                );
+                (
+                    result.best_targets,
+                    Some((
+                        cfg,
+                        result.expected_score,
+                        result.iterations,
+                        result.tt_hits,
+                        result.extended_quiescence,
+                    )),
                 )
-                .best_targets
             } else {
-                recommend_move(&game_for_ai, &adj_for_ai, &nid_for_ai, limit)
+                (
+                    recommend_move(&game_for_ai, &adj_for_ai, &nid_for_ai, limit),
+                    None,
+                )
             }
         })
         .await
         .unwrap_or_default();
 
+        let lock = state.service.game_lock(gid, cid);
+        let guard = lock.lock().await;
+        if !matches!(state.service.load_game(gid, cid), Ok(Some(current)) if current == before_game)
+        {
+            return;
+        }
+        let trace = risk_storage::expert::Channel::new(&state.service.paths, gid, cid)
+            .is_ok_and(|store| store.has_active());
+        let mut action = risk_storage::expert::Action::new(&bot_id, "bot_claim");
+        action.replay_turn = Some(0);
         let mut rng = OsRng;
         let claim_res = if game.mode == GameMode::Blitzkrieg {
-            game.claim(
+            game.claim_traced(
                 &nation_id,
                 &chosen,
                 ClaimOverride::Auto,
                 &bundle.adjacency,
                 &BlitzAttack,
                 &mut rng,
+                trace,
             )
         } else if game.is_feature_enabled(Feature::Campaign) {
             let unsupplied = compute_all_unsupplied_with_campaign(
@@ -288,25 +319,42 @@ pub async fn advance_bot_turns(
                 unsupplied: &unsupplied,
                 state: &camp_snapshot,
             };
-            game.claim(
+            game.claim_traced(
                 &nation_id,
                 &chosen,
                 ClaimOverride::Auto,
                 &bundle.adjacency,
                 &resolver,
                 &mut rng,
+                trace,
             )
         } else {
-            game.claim(
+            game.claim_traced(
                 &nation_id,
                 &chosen,
                 ClaimOverride::Auto,
                 &bundle.adjacency,
                 &StandardAttack,
                 &mut rng,
+                trace,
             )
         };
 
+        if trace {
+            action.detail = serde_json::json!({
+                "recommended": chosen,
+                "algorithm": if is_hard { "mcts" } else { "default" },
+                "claim_limit": limit,
+                "search": search.map(|(cfg, score, iterations, hits, quiescence)| serde_json::json!({
+                    "budget_ms": cfg.budget_ms, "max_iterations": cfg.max_iterations,
+                    "rollout_plies": cfg.rollout_plies, "exploration": cfg.exploration,
+                    "tt_entries": cfg.tt_entries, "expected_score": score, "iterations": iterations,
+                    "tt_hits": hits, "extended_quiescence": quiescence,
+                })),
+                "steps": claim_res.as_ref().ok().map(|e| &e.steps),
+                "failure": claim_res.as_ref().err().map(ToString::to_string),
+            });
+        }
         let summary = match claim_res {
             Ok(ev) => {
                 let _ = game.resolve_blitzkrieg_pockets(&nation_id, &bundle.adjacency);
@@ -334,8 +382,24 @@ pub async fn advance_bot_turns(
         let mut final_components = Vec::new();
         let mut text = summary.0;
         {
-            let lock = state.service.game_lock(gid, cid);
-            let _guard = lock.lock().await;
+            if let Err(error) = state
+                .service
+                .commit_game(
+                    gid,
+                    &game,
+                    action,
+                    ended.then(|| {
+                        summary
+                            .1
+                            .as_ref()
+                            .map_or(risk_core::EndReason::None, |e| e.end_reason)
+                    }),
+                )
+                .await
+            {
+                tracing::warn!(%error, "Bot turn commit failed");
+                return;
+            }
             risk_storage::record_active_replay_frame(
                 &state.service.paths,
                 gid,
@@ -348,7 +412,6 @@ pub async fn advance_bot_turns(
                 &text,
             );
             if ended {
-                let _ = state.service.delete_game(gid, cid);
                 let _ = std::fs::remove_file(state.service.paths.auto_ping_file(gid, cid));
                 let winner = game.players.front().map(|p| p.name.clone());
                 if let Some(rid) =
@@ -359,10 +422,9 @@ pub async fn advance_bot_turns(
                     ));
                     final_components = crate::commands::replays::victory_buttons(gid, &rid);
                 }
-            } else {
-                let _ = state.service.save_game(gid, &game);
             }
         }
+        drop(guard);
 
         let spec = build_turn_embed(
             &game,

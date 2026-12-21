@@ -207,23 +207,26 @@ pub fn record_active_replay_frame_with_attempts(
     attempted_targets: Option<Vec<String>>,
 ) {
     let path = paths.active_replay_file(guild_id, channel_id);
-    let mut replay = read_json::<MatchReplay>(&path).unwrap_or_else(|_| {
-        let now = LegacyInstant::now().seconds;
-        MatchReplay {
-            id: format!("active-{channel_id}"),
-            guild_id: guild_id.to_owned(),
-            channel_id: channel_id.to_owned(),
-            map_codename: before.map_codename.clone(),
-            map_display_name: map_display_name.to_owned(),
-            mode: before.mode.display_name().to_owned(),
-            winner_name: None,
-            started_at: now,
-            ended_at: 0,
-            allow_training_data: ServerConfig::training_allowed_for(paths, guild_id),
-            initial_state: before.to_legacy_save(),
-            frames: Vec::new(),
-        }
-    });
+    let mut replay = read_json::<MatchReplay>(&path)
+        .ok()
+        .filter(|r| r.initial_state.creation_time == before.creation_time)
+        .unwrap_or_else(|| {
+            let now = LegacyInstant::now().seconds;
+            MatchReplay {
+                id: format!("active-{channel_id}"),
+                guild_id: guild_id.to_owned(),
+                channel_id: channel_id.to_owned(),
+                map_codename: before.map_codename.clone(),
+                map_display_name: map_display_name.to_owned(),
+                mode: before.mode.display_name().to_owned(),
+                winner_name: None,
+                started_at: now,
+                ended_at: 0,
+                allow_training_data: ServerConfig::training_allowed_for(paths, guild_id),
+                initial_state: before.to_legacy_save(),
+                frames: Vec::new(),
+            }
+        });
     replay.allow_training_data = ServerConfig::training_allowed_for(paths, guild_id);
     let deltas = diff_claims(&before.claims, &after.claims);
     let turn = (replay.frames.len() + 1) as u32;

@@ -1553,6 +1553,7 @@ dependencies = [
 name = "risk-ai"
 version = "0.1.0"
 dependencies = [
+ "rand",
  "risk-core",
  "risk-map",
  "risk-storage",
@@ -1635,6 +1636,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

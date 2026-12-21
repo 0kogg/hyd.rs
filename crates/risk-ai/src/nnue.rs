@@ -159,6 +159,7 @@ pub fn score_nnue_with_network(
 
 #[derive(Clone, Debug)]
 struct NnueTrainingPosition {
+    importance: f32,
     /// (linear score, feature vector, is winner) for each living nation.
     nations: Vec<(f32, [f32; NNUE_FEATURE_COUNT], bool)>,
 }
@@ -180,7 +181,10 @@ fn build_positions(
             nations.push((linear, features, ni == sample.winner_idx));
         }
         if nations.len() >= 2 && nations.iter().any(|(_, _, won)| *won) {
-            out.push(NnueTrainingPosition { nations });
+            out.push(NnueTrainingPosition {
+                nations,
+                importance: sample.importance,
+            });
         }
     }
     out
@@ -209,7 +213,7 @@ fn nnue_loss_and_grads(
     };
     let mut b2_grad = 0.0f32;
     let mut loss = 0.0f64;
-    let mut slots = 0usize;
+    let mut slots = 0.0;
 
     for pos in positions {
         let alive_len = pos.nations.len();
@@ -246,10 +250,10 @@ fn nnue_loss_and_grads(
             let d = score_i - mean_others;
             let pred = 1.0 / (1.0 + (-d / 4.0).exp());
             let err = pred - y;
-            loss += (err as f64) * (err as f64);
-            slots += 1;
+            loss += (err as f64) * (err as f64) * pos.importance as f64;
+            slots += pos.importance as f64;
             if accumulate_grads {
-                let dloss_dpred = 2.0 * err / alive_len as f32;
+                let dloss_dpred = 2.0 * err * pos.importance / alive_len as f32;
                 let dpred_dd = pred * (1.0 - pred) / 4.0;
                 let dloss_dd = dloss_dpred * dpred_dd;
                 d_scores[i] += dloss_dd;
@@ -276,10 +280,10 @@ fn nnue_loss_and_grads(
             }
         }
     }
-    let avg = if slots == 0 {
+    let avg = if slots == 0.0 {
         0.0
     } else {
-        (loss / slots as f64) as f32
+        (loss / slots) as f32
     };
     (avg, w1_grad, b1_grad, w2_grad, b2_grad)
 }
@@ -321,7 +325,7 @@ pub fn train_nnue_network(
     for epoch in 0..epochs {
         let (_, mut w1_grad, mut b1_grad, mut w2_grad, b2_grad) =
             nnue_loss_and_grads(&positions, &network, true);
-        let inv_n = 1.0 / n as f32;
+        let inv_n = 1.0 / positions.iter().map(|p| p.importance).sum::<f32>();
         let lr = base_lr * (1.0 - epoch as f32 / epochs as f32).max(0.15);
         for (w, g) in network.w1.iter_mut().zip(w1_grad.iter_mut()) {
             *w = (*w - lr * (*g * inv_n).clamp(-4.0, 4.0)).clamp(-8.0, 8.0);
@@ -461,10 +465,14 @@ mod tests {
             crate::train::ReplaySample {
                 board: board.clone(),
                 winner_idx: 0,
+                source: crate::train::Source::Human,
+                importance: 1.0,
             },
             crate::train::ReplaySample {
                 board: board.clone(),
                 winner_idx: 1,
+                source: crate::train::Source::Human,
+                importance: 1.0,
             },
         ];
         let a = train_nnue_network(&samples, &weights).unwrap();
@@ -483,10 +491,14 @@ mod tests {
             crate::train::ReplaySample {
                 board: board.clone(),
                 winner_idx: 1,
+                source: crate::train::Source::Human,
+                importance: 1.0,
             },
             crate::train::ReplaySample {
                 board,
                 winner_idx: 0,
+                source: crate::train::Source::Human,
+                importance: 1.0,
             },
         ];
         let c = train_nnue_network(&flipped, &weights).unwrap();

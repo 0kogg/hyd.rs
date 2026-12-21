@@ -3,6 +3,7 @@ pub mod backup;
 pub mod bundles;
 pub mod configs;
 pub mod env;
+pub mod expert;
 pub mod migrate;
 pub mod paths;
 pub mod replays;

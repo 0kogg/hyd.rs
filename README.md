@@ -115,11 +115,11 @@ Relative to `RISKRIEG_HOME` (auto-detects `./res` or `../res` if unset):
 
 ## Riskgine v7.1 training, calibration & evaluator
 
-Riskgine learns only from finished replays that both record consent and belong to a server that currently has `allowTrainingData` enabled (`/config server`). Training happens locally on the bot host; **replays, boards, usernames, and IDs are never uploaded**. Only the weights-only artifact `res/config/riskgine/weights.json` is committed/shared.
+Riskgine trains locally on eligible finished replays, retained expert recordings, and completed headless self-play games. Human gameplay follows the server's `allowTrainingData` setting. Experts grant separate consent for their contributions. Private research data stays under `res/training/` unless an owner explicitly exports a finished session. Only the weights artifact is intended for source control. See [expert recording and training](RISKGINE_PLAN.md#6-expert-recording-and-continuous-training).
 
 - Owner-only `/train` previews validation loss and only writes `res/config/riskgine/weights.json` when `apply:true` and validation improves.
 - A background service automatically attempts training once every **Monday** (local date) and applies improvements to the local weights-only JSON.
-- Commit/push only `res/config/riskgine/weights.json` to share learned weights. Restart the bot to load updated weights.
+- Build and deploy the bot with the updated `res/config/riskgine/weights.json` to activate it. The running evaluator uses weights embedded at build time.
 - v7.1 expands the linear evaluator from 10 to 15 tuned features (adding capital defense, chokepoint control, contested reach, border pressure, and weak-enemy bonus) with serde defaults so older v7 artifacts migrate transparently.
 - **Hardware auto-calibration (RAC):** the bot benchmarks local evaluator throughput at startup (or via owner-only `/calibrate`), caches only a small numeric profile under `res/config/riskgine/calibration.json`, and scales MCTS budgets/iterations. No hardware identifiers or host details are stored or uploaded.
 - **Optional NNUE-style nonlinear evaluator:** a tiny deterministic 1-hidden-layer tanh residual network can be trained from the same consented positions and stored inside the weights-only artifact. Enable it at build time with the `nnue` Cargo feature (`--features nnue`); otherwise, or when the network is missing/disabled/invalid, the linear evaluator is used automatically.

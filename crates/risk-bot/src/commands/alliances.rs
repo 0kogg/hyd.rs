@@ -72,7 +72,15 @@ pub async fn ally(
             &ev.coally_leader.identifier.id,
             &ev.coally_leader.name,
         );
-        ctx.data().service.delete_game(&gid, &cid)?;
+        ctx.data()
+            .service
+            .commit_game(
+                &gid,
+                &game,
+                risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "ally"),
+                Some(ev.end_reason),
+            )
+            .await?;
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
         let png = ctx.data().service.render_game(game).await?;
         let embed = serenity::CreateEmbed::new()
@@ -92,7 +100,15 @@ pub async fn ally(
         )
         .await?;
     } else {
-        ctx.data().service.save_game(&gid, &game)?;
+        ctx.data()
+            .service
+            .commit_game(
+                &gid,
+                &game,
+                risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "ally"),
+                None,
+            )
+            .await?;
         let a_lbl = format_player_bold(
             &game,
             ctx.cache(),
@@ -192,7 +208,15 @@ pub async fn unally(
         return Ok(());
     }
     let ev = game.unally(&n1, &n2)?;
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "unally"),
+            None,
+        )
+        .await?;
 
     let title = match prev {
         AllianceStatus::Complete => "Alliance Broken",
@@ -469,7 +493,15 @@ pub async fn give(
         }
     };
 
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "give"),
+            None,
+        )
+        .await?;
     let from_lbl = format_player_bold(
         &game,
         ctx.cache(),

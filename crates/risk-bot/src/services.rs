@@ -178,6 +178,7 @@ pub fn spawn_background_services(
                 ticker.tick().await;
                 sweep_expired_setup_rounds(&state, &http).await;
                 if ticks.is_multiple_of(60) {
+                    recover_expert_sessions(&state).await;
                     let now_s = LegacyInstant::now().seconds;
                     let removed = risk_storage::prune_expired_replays(&state.service.paths, now_s);
                     if removed > 0 {
@@ -193,7 +194,7 @@ pub fn spawn_background_services(
         });
     }
 
-    // 5. Riskgine auto-trainer: every Monday (local date), consented replays only, weights-only output.
+    // 5. Riskgine auto-trainer: every Monday (local date), eligible research and replay data, weights-only output.
     {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
@@ -216,6 +217,10 @@ pub fn spawn_background_services(
                         replays = outcome.replays_used,
                         positions = outcome.positions,
                         move_samples = outcome.move_samples,
+                        training_sources = %outcome.sources,
+                        held_out_sources = %outcome.held_out_sources,
+                        independent_validation = outcome.independent_validation,
+                        held_out_preferences = ?outcome.held_out_preference_loss,
                         validation_before = outcome.validation_loss_before,
                         validation_after = outcome.validation_loss_after,
                         improved = outcome.improved,
@@ -459,13 +464,39 @@ async fn sweep_expired_setup_rounds(state: &BotState, http: &serenity::Http) {
             let Some(msg) = game.setup_expiry_message(now_s) else {
                 continue;
             };
-            let _ = state.service.delete_game(gid, cid);
+            let _ = state.service.delete_game(gid, cid).await;
             let _ = std::fs::remove_file(state.service.paths.auto_ping_file(gid, cid));
             if let Ok(channel_id) = cid.parse::<u64>() {
                 if let Err(e) = serenity::ChannelId::new(channel_id).say(http, msg).await {
                     warn!(channel = channel_id, error = %e, "Failed to announce expired round");
                 }
             }
+        }
+    }
+}
+
+async fn recover_expert_sessions(state: &Arc<BotState>) {
+    let paths = state.service.paths.clone();
+    let Ok(channels) = tokio::task::spawn_blocking(move || {
+        risk_storage::expert::channels(&paths).collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return;
+    };
+    for (guild, channel, store) in channels {
+        let service = state.service.clone();
+        let guard = service.game_lock(&guild, &channel).lock_owned().await;
+        let result = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let game = service.load_game(&guild, &channel)?;
+            store.recover(game.as_ref())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "Could not recover expert recording"),
+            Err(error) => warn!(%error, "Expert recording recovery task failed"),
         }
     }
 }

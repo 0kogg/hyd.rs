@@ -120,7 +120,7 @@ fn main() {
         match risk_ai::train::train_from_paths(&paths, apply) {
             Ok(outcome) => {
                 println!(
-                    "Riskgine {} replay train ({} replays used, {} skipped, {} positions, {} move samples in {:.2}s)",
+                    "Riskgine {} training ({} games used, {} inputs skipped, {} positions, {} move samples in {:.2}s)",
                     risk_ai::RISKGINE_VERSION,
                     outcome.replays_used,
                     outcome.replays_skipped,
@@ -129,17 +129,27 @@ fn main() {
                     t0.elapsed().as_secs_f64()
                 );
                 println!(
-                    "Loss train {:.4} -> {:.4} | validation {:.4} -> {:.4} | improved={} applied={}",
+                    "Loss train {:.4} -> {:.4} | validation {} | improved={} applied={}",
                     outcome.train_loss_before,
                     outcome.train_loss_after,
-                    outcome.validation_loss_before,
-                    outcome.validation_loss_after,
+                    if outcome.independent_validation {
+                        format!(
+                            "{:.4} -> {:.4}",
+                            outcome.validation_loss_before, outcome.validation_loss_after
+                        )
+                    } else {
+                        "unavailable (requires a separate game)".to_owned()
+                    },
                     outcome.improved,
                     outcome.applied
                 );
                 println!(
                     "Optional tiny NNUE-style network: trained={} validation_loss={:?}",
                     outcome.nnue_trained, outcome.nnue_validation_loss
+                );
+                println!(
+                    "Training sources: {} | Held-out sources: {}",
+                    outcome.sources, outcome.held_out_sources
                 );
                 if let Some(path) = outcome.artifact_path {
                     println!("Saved weights-only artifact: {}", path.display());
@@ -183,6 +193,7 @@ fn main() {
         let mut players = 4usize;
         let mut map_name = "malta".to_owned();
         let mut seed = 42u64;
+        let mut record = false;
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
@@ -204,6 +215,7 @@ fn main() {
                         map_name = v.clone();
                     }
                 }
+                "--record" => record = true,
                 "--seed" => {
                     i += 1;
                     if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
@@ -215,20 +227,24 @@ fn main() {
             i += 1;
         }
         players = players.clamp(2, 8);
-        let map_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("res/maps")
-            .join(format!("{map_name}.rsm"));
-        let adj = if let Ok(bytes) = std::fs::read(&map_path) {
-            if let Ok(risk_map::AnyMap::Rsm(rsm)) = risk_map::decode_any_map(&bytes) {
-                risk_map::AdjacencyTable::from_map(&rsm.to_rkm_map())
-            } else {
-                build_grid(8)
-            }
+        let paths = risk_storage::DataPaths::from_env();
+        let configured = paths.find_map_file(&map_name);
+        let map_path = if record && configured.is_file() {
+            configured
         } else {
-            build_grid(8)
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join("res/maps")
+                .join(format!("{map_name}.rsm"))
         };
+        let adj = std::fs::read(&map_path)
+            .ok()
+            .and_then(|bytes| {
+                risk_map::decode_any_map(&bytes)
+                    .ok()
+                    .map(|map| AdjacencyTable::from_map(&map.to_rkm_map()))
+            })
+            .unwrap_or_else(|| build_grid(8));
         let topo = Arc::new(FastTopology::from_adjacency(&adj));
         let all_tids = topo.ids.clone();
         let t0 = Instant::now();
@@ -237,6 +253,7 @@ fn main() {
         let mut samples = 0usize;
         let mut bins = [(0.0f64, 0.0f64, 0usize); 5];
         let mut rng_state = seed;
+        let mut recorded = 0;
 
         for g_idx in 0..games {
             let mut game = Game::new(
@@ -250,14 +267,27 @@ fn main() {
                 vec![],
             )
             .expect("game");
-            game.map_codename = map_name.clone();
+            game.map_codename = if record {
+                adj.codename.clone()
+            } else {
+                map_name.clone()
+            };
             let pal = game.palette.clone();
             let mut nids = Vec::with_capacity(players);
             for (p, color) in pal.sorted_color_set.iter().enumerate().take(players) {
                 let pid = format!("p{p}");
                 game.add_player(pid.clone(), format!("Bot-{p}")).unwrap();
                 let n = game.create_nation(color, &pid).unwrap();
-                nids.push(n.identifier.id);
+                if record {
+                    let stable_id = format!("nation-{p}");
+                    game.nations
+                        .last_mut()
+                        .expect("newly created nation")
+                        .identifier = StringId::new(&stable_id);
+                    nids.push(stable_id);
+                } else {
+                    nids.push(n.identifier.id);
+                }
             }
             // Random distinct capitals using unbiased SplitMix64.
             let mut used = std::collections::HashSet::new();
@@ -280,6 +310,66 @@ fn main() {
                 }
             }
             game.phase = GamePhase::Active;
+            if record {
+                use rand::{rngs::StdRng, SeedableRng};
+                use risk_core::{BlitzAttack, ClaimOverride, EndReason};
+                let mut rng = StdRng::seed_from_u64(splitmix64(seed ^ g_idx as u64));
+                let mut positions = Vec::new();
+                if used.len() != players {
+                    continue;
+                }
+                for _ in 0..(players * 40) {
+                    let Some(nation) = game.current_nation().map(|n| n.identifier.id.clone())
+                    else {
+                        break;
+                    };
+                    positions.push(game.to_legacy_save());
+                    let limit = game.allowed_claim_amount(&nation, &adj).min(4) as usize;
+                    let targets = recommend_move(&game, &adj, &nation, limit);
+                    if !targets.is_empty() {
+                        let _ = game.claim(
+                            &nation,
+                            &targets,
+                            ClaimOverride::Exact,
+                            &adj,
+                            &BlitzAttack,
+                            &mut rng,
+                        );
+                    }
+                    game.resolve_blitzkrieg_pockets(&nation, &adj);
+                    let Ok(update) = game.update(true, &adj) else {
+                        break;
+                    };
+                    if update.end_reason == EndReason::Defeat {
+                        let Some(winner) = game.nations.first() else {
+                            break;
+                        };
+                        let data = risk_ai::train::SelfPlayGame {
+                            schema_version: risk_storage::expert::SCHEMA_VERSION,
+                            engine_version: risk_ai::RISKGINE_VERSION.to_owned(),
+                            seed,
+                            game_number: g_idx,
+                            players,
+                            topology: risk_storage::expert::Topology::capture(&adj),
+                            positions,
+                            final_state: game.to_legacy_save(),
+                            winner_nation: winner.identifier.id.clone(),
+                        };
+                        match data.save(&paths) {
+                            Ok(()) => recorded += 1,
+                            Err(error) => {
+                                eprintln!("Could not save self-play game {g_idx}: {error}");
+                                std::process::exit(1);
+                            }
+                        }
+                        break;
+                    }
+                    if game.phase == GamePhase::Ended {
+                        break;
+                    }
+                }
+                continue;
+            }
             let mut snapshots: Vec<Vec<f32>> = Vec::new();
             for turn in 0..(players * 10) {
                 let actor_idx = (turn + g_idx) % players;
@@ -338,6 +428,10 @@ fn main() {
                 logloss_sum += -p_win.ln();
                 samples += 1;
             }
+        }
+        if record {
+            println!("Saved {recorded} of {games} self-play games with decisive outcomes under res/training/selfplay.");
+            return;
         }
         let n_samp = samples.max(1) as f64;
         println!(

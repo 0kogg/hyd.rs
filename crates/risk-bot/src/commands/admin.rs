@@ -156,11 +156,21 @@ pub async fn kick(
         || update_ev
             .as_ref()
             .is_some_and(|e| e.end_reason != EndReason::None);
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "kick"),
+            ended.then_some(
+                update_ev
+                    .as_ref()
+                    .map_or(risk_core::EndReason::None, |e| e.end_reason),
+            ),
+        )
+        .await?;
     if ended {
-        ctx.data().service.delete_game(&gid, &cid)?;
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
-    } else {
-        ctx.data().service.save_game(&gid, &game)?;
     }
 
     let mut spec = build_turn_embed(
@@ -197,7 +207,7 @@ pub async fn end(ctx: Context<'_>) -> Result<(), BotError> {
     let (gid, cid) = guild_and_channel(ctx)?;
     let lock = ctx.data().service.game_lock(&gid, &cid);
     let _guard = lock.lock().await;
-    if ctx.data().service.delete_game(&gid, &cid)? {
+    if ctx.data().service.delete_game(&gid, &cid).await? {
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
         send_public_followup(
             ctx,
@@ -264,7 +274,15 @@ pub async fn analysis(
 
     let next = enabled.unwrap_or(!game.is_feature_enabled(risk_core::Feature::Analysis));
     game.set_feature_enabled(risk_core::Feature::Analysis, next);
-    ctx.data().service.save_game(&gid, &game)?;
+    ctx.data()
+        .service
+        .commit_game(
+            &gid,
+            &game,
+            risk_storage::expert::Action::new(ctx.author().id.get().to_string(), "analysis"),
+            None,
+        )
+        .await?;
 
     let state_word = if next { "enabled" } else { "disabled" };
     let msg = format!(
@@ -412,7 +430,12 @@ pub async fn server(
             }
         }
     };
-    write_json_atomic(&path, &cfg)?;
+    {
+        let _eligibility = risk_storage::expert::ELIGIBILITY
+            .write()
+            .map_err(|_| "Research eligibility lock failed.")?;
+        write_json_atomic(&path, &cfg)?;
+    }
     ctx.send(
         poise::CreateReply::default()
             .embed(make_success_embed("config", &status_msg))
@@ -449,11 +472,13 @@ pub async fn train(
     match result {
         Ok(outcome) => {
             let msg = format!(
-                "Consented replay training completed locally.\n\
-                 - Replays used: **{}** ({} skipped)\n\
+                "Riskgine training completed locally.\n\
+                 - Games used: **{}** ({} inputs skipped)\n\
                  - Positions: **{}** | Move samples: **{}**\n\
                  - Train loss: `{:.4}` -> `{:.4}`\n\
-                 - Validation loss: `{:.4}` -> `{:.4}`\n\
+                 - Validation loss: {}\n\
+                 - Training sources: {}\n\
+                 - Held-out sources: {}\n\
                  - Improved: **{}** | Saved weights: **{}**\n\
                  - Only the weights-only artifact is written; no replays, boards, or player data are uploaded.",
                 outcome.replays_used,
@@ -462,8 +487,13 @@ pub async fn train(
                 outcome.move_samples,
                 outcome.train_loss_before,
                 outcome.train_loss_after,
-                outcome.validation_loss_before,
-                outcome.validation_loss_after,
+                if outcome.independent_validation {
+                    format!("`{:.4}` → `{:.4}`", outcome.validation_loss_before, outcome.validation_loss_after)
+                } else {
+                    "unavailable (requires a separate game)".to_owned()
+                },
+                outcome.sources,
+                outcome.held_out_sources,
                 outcome.improved,
                 if outcome.applied {
                     outcome
