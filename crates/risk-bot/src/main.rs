@@ -105,6 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 commands::alliances::alliances(),
                 commands::admin::kick(),
                 commands::admin::end(),
+                commands::admin::analysis(),
                 commands::admin::services(),
                 commands::admin::config(),
                 commands::admin::addmap(),

@@ -222,6 +222,63 @@ pub async fn end(ctx: Context<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
+/// Toggle Riskgine (Beta, Experimental) realtime analysis on the current game.
+#[poise::command(
+    slash_command,
+    guild_only,
+    default_member_permissions = "MANAGE_CHANNELS"
+)]
+pub async fn analysis(
+    ctx: Context<'_>,
+    #[description = "Force realtime analysis on or off (omitting toggles it)"] enabled: Option<
+        bool,
+    >,
+) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+    let (gid, cid) = guild_and_channel(ctx)?;
+    let lock = ctx.data().service.game_lock(&gid, &cid);
+    let _guard = lock.lock().await;
+    let Some(mut game) = ctx.data().service.load_game(&gid, &cid)? else {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "analysis",
+                    "There isn't an active round in this channel.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    if game.phase == GamePhase::Ended {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed("analysis", "That game has already ended."))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let next = enabled.unwrap_or(!game.is_feature_enabled(risk_core::Feature::Analysis));
+    game.set_feature_enabled(risk_core::Feature::Analysis, next);
+    ctx.data().service.save_game(&gid, &game)?;
+
+    let state_word = if next { "enabled" } else { "disabled" };
+    let msg = format!(
+        "Riskgine (Beta, Experimental) realtime analysis is now **{state_word}** for this game."
+    );
+    send_public_followup(
+        ctx,
+        Some(&format!("Realtime analysis {state_word}.")),
+        None,
+        make_success_embed("analysis", &msg),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Enable, disable, adjust or view automatic turn reminders.
 #[poise::command(slash_command, guild_only, default_member_permissions = "MANAGE_GUILD")]
 pub async fn services(

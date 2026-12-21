@@ -557,6 +557,16 @@ impl Game {
             .is_some_and(|f| f.enabled)
     }
 
+    pub fn set_feature_enabled(&mut self, feature: Feature, enabled: bool) {
+        if let Some(flag) = self.feature_flags.iter_mut().find(|f| f.feature == feature) {
+            flag.enabled = enabled;
+        } else if enabled {
+            self.feature_flags
+                .push(LegacyFeatureFlag { feature, enabled });
+        }
+        self.updated_time = LegacyInstant::now();
+    }
+
     /// Returns an expiry message if this `SETUP` round has sat idle for 2 hours or longer.
     pub fn setup_expiry_message(&self, now_seconds: i64) -> Option<&'static str> {
         const TWO_HOURS: i64 = 2 * 60 * 60;
