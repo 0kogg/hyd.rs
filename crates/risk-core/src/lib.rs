@@ -5,19 +5,24 @@ pub mod palettes;
 
 pub use campaign::{
     biome_defense_bonus, compute_all_unsupplied, compute_all_unsupplied_with_campaign,
-    compute_supply_status, compute_supply_status_with_campaign, demolish_building,
-    effective_building_cost, effective_nuke_cost, effective_rail_cost, effective_strike_cost,
-    execute_bombing_strike, execute_nuclear_strike, on_territory_captured, repair_all_buildings,
-    research_tech, tick_nation_campaign_turn, tick_nation_supply, upgrade_building, BuildingKind,
-    BuildingState, CampaignAttack, CampaignState, CampaignTurnReport, NationEconomy, NationTech,
-    NukeOutcome, NukeTier, SettlementState, SettlementTier, StrikeOutcome, SupplyStatus,
+    compute_supply_status, compute_supply_status_with_campaign, degrade_highest_tech,
+    demolish_building, effective_building_cost, effective_nuke_cost, effective_rail_cost,
+    effective_strike_cost, execute_bombing_strike, execute_nuclear_strike, execute_spy_op,
+    max_spy_center_level, on_territory_captured, repair_all_buildings, research_tech,
+    tick_nation_campaign_turn, tick_nation_supply, upgrade_building, BuildingKind, BuildingState,
+    CampaignAttack, CampaignState, CampaignTurnReport, NationEconomy, NationTech, NukeOutcome,
+    NukeTier, SettlementState, SettlementTier, SpyAction, SpyOutcome, StrikeOutcome, SupplyStatus,
     TechBranch, BASE_AMMO_PER_TURN, BOMBER_FUNDS_COST, BOMBER_MANPOWER_COST, CITY_FUNDS_COST,
     MAX_AMMO, MAX_ATTACK_SIDES, MAX_DEFENSE_SIDES, METROPOLIS_FUNDS_COST, NUKE_BOMBER_AMMO_COST,
     NUKE_BOMBER_FUNDS_COST, NUKE_BOMBER_MANPOWER_COST, NUKE_MISSILE_AMMO_COST,
-    NUKE_MISSILE_FUNDS_COST, NUKE_MISSILE_MANPOWER_COST, RAIL_FUNDS_COST, RAIL_MANPOWER_COST,
+    NUKE_MISSILE_FUNDS_COST, NUKE_MISSILE_MANPOWER_COST, NUKE_STEALTH_AMMO_COST,
+    NUKE_STEALTH_FUNDS_COST, NUKE_STEALTH_MANPOWER_COST, RAIL_FUNDS_COST, RAIL_MANPOWER_COST,
     RESEARCH_LV2_FUNDS_COST, RESEARCH_LV3_FUNDS_COST, SETTLEMENT_AUTO_UPGRADE_TURNS,
-    SILO_UPKEEP_PER_TURN, STARTING_AMMO, STRIKE_AMMO_COST, SUPPLY_COLLAPSE_TURNS, TECH_LV1_COST,
-    TECH_LV2_COST, TECH_LV3_COST, TOWN_FUNDS_COST,
+    SILO_UPKEEP_PER_TURN, SPY_COUNTER_INTEL_FUNDS_COST, SPY_COUNTER_INTEL_MANPOWER_COST,
+    SPY_INTEL_FUNDS_COST, SPY_INTEL_MANPOWER_COST, SPY_LV2_FUNDS_COST, SPY_LV3_FUNDS_COST,
+    SPY_SABOTAGE_RESEARCH_FUNDS_COST, SPY_SABOTAGE_RESEARCH_MANPOWER_COST,
+    SPY_SABOTAGE_TILE_FUNDS_COST, SPY_SABOTAGE_TILE_MANPOWER_COST, STARTING_AMMO, STRIKE_AMMO_COST,
+    SUPPLY_COLLAPSE_TURNS, TECH_LV1_COST, TECH_LV2_COST, TECH_LV3_COST, TOWN_FUNDS_COST,
 };
 
 pub use game::{
@@ -966,5 +971,67 @@ mod tests {
         let ammo_inc = game.campaign.calc_ammo_income(&n1, &game.claims);
         assert!(ammo_inc >= BASE_AMMO_PER_TURN + 8);
         assert!(game.campaign.calc_population(&n1, &game.claims) >= 10);
+
+        // 9. Espionage (SpyCenter Lv1->Lv3, CounterIntel, ops limit) + Stealth Missile + research loss.
+        game.campaign.buildings.insert(
+            "B".to_owned(),
+            BuildingState {
+                kind: BuildingKind::SpyCenter,
+                level: 1,
+                damaged: false,
+            },
+        );
+        game.campaign.economy_mut(&n1).funds = 200;
+        game.campaign.economy_mut(&n1).manpower = 40;
+        game.campaign.economy_mut(&n1).ammo = 60;
+        let (_, spy_lv, _) = upgrade_building(&mut game.campaign, &n1, "B", &game.claims).unwrap();
+        assert_eq!(spy_lv, 2);
+        assert_eq!(max_spy_center_level(&game.campaign, &n1, &game.claims), 2);
+        // Re-add defender claim so we can test Stealth Missile & Spy ops.
+        game.claims.push(LegacyClaim {
+            identifier: StringId::new(n2.clone()),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: "E".to_owned(),
+                },
+                territory_type: TerritoryType::Plain,
+            },
+        });
+        let ci = execute_spy_op(
+            &n1,
+            &n1,
+            SpyAction::CounterIntel,
+            None,
+            &game.claims,
+            &mut game.campaign,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(ci, SpyOutcome::CounterIntelActive { turns: 3 });
+
+        // Upgrade Military to Lv3 and test Stealth Missile hitting a Research Center drops tech.
+        game.campaign.economy_mut(&n1).tech.military = 3;
+        game.campaign.economy_mut(&n2).tech.industry = 2;
+        game.campaign.buildings.insert(
+            "E".to_owned(),
+            BuildingState {
+                kind: BuildingKind::ResearchCenter,
+                level: 2,
+                damaged: false,
+            },
+        );
+        let stealth = execute_nuclear_strike(
+            &n1,
+            &n2,
+            "E",
+            NukeTier::StealthMissile,
+            &game.claims,
+            &mut game.campaign,
+            &adj,
+            &mut rng,
+        )
+        .unwrap();
+        assert!(matches!(stealth, NukeOutcome::Detonated { .. }));
+        assert_eq!(game.campaign.tech_of(&n2).industry, 1);
     }
 }

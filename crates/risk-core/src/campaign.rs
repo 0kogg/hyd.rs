@@ -34,6 +34,8 @@ pub const NUKE_BOMBER_FUNDS_COST: u32 = 22;
 pub const NUKE_BOMBER_MANPOWER_COST: u32 = 15;
 pub const NUKE_MISSILE_FUNDS_COST: u32 = 34;
 pub const NUKE_MISSILE_MANPOWER_COST: u32 = 20;
+pub const NUKE_STEALTH_FUNDS_COST: u32 = 48;
+pub const NUKE_STEALTH_MANPOWER_COST: u32 = 25;
 /// Generous ammo defaults and light usage costs (never soft-locks turns).
 pub const STARTING_AMMO: u32 = 12;
 pub const BASE_AMMO_PER_TURN: u32 = 6;
@@ -41,6 +43,19 @@ pub const MAX_AMMO: u32 = 60;
 pub const STRIKE_AMMO_COST: u32 = 4;
 pub const NUKE_BOMBER_AMMO_COST: u32 = 8;
 pub const NUKE_MISSILE_AMMO_COST: u32 = 12;
+pub const NUKE_STEALTH_AMMO_COST: u32 = 16;
+/// Spy Center upgrade costs (`Lv2` Stealth Spies, `Lv3` Shadow Network).
+pub const SPY_LV2_FUNDS_COST: u32 = 12;
+pub const SPY_LV3_FUNDS_COST: u32 = 16;
+/// Espionage operation costs.
+pub const SPY_INTEL_FUNDS_COST: u32 = 5;
+pub const SPY_INTEL_MANPOWER_COST: u32 = 3;
+pub const SPY_SABOTAGE_TILE_FUNDS_COST: u32 = 12;
+pub const SPY_SABOTAGE_TILE_MANPOWER_COST: u32 = 8;
+pub const SPY_SABOTAGE_RESEARCH_FUNDS_COST: u32 = 14;
+pub const SPY_SABOTAGE_RESEARCH_MANPOWER_COST: u32 = 10;
+pub const SPY_COUNTER_INTEL_FUNDS_COST: u32 = 8;
+pub const SPY_COUNTER_INTEL_MANPOWER_COST: u32 = 6;
 /// 3-branch tech tree funds costs (`Lv1`, `Lv2`, `Lv3`).
 pub const TECH_LV1_COST: u32 = 10;
 pub const TECH_LV2_COST: u32 = 14;
@@ -145,6 +160,7 @@ pub enum BuildingKind {
     RepairDepot,
     ResearchCenter,
     AmmoCamp,
+    SpyCenter,
 }
 
 impl BuildingKind {
@@ -158,18 +174,25 @@ impl BuildingKind {
             Self::RepairDepot => "Repair Depot",
             Self::ResearchCenter => "Research Center",
             Self::AmmoCamp => "Ammo Camp",
+            Self::SpyCenter => "Spy Center",
         }
     }
 
     pub fn display_with_level(self, level: u8) -> String {
-        if self == Self::ResearchCenter {
-            if level >= 3 {
-                "Nuclear Silo (Lv3)".to_owned()
-            } else {
-                format!("Research Center (Lv{})", level.max(1))
+        match self {
+            Self::ResearchCenter => {
+                if level >= 3 {
+                    "Nuclear Silo (Lv3)".to_owned()
+                } else {
+                    format!("Research Center (Lv{})", level.max(1))
+                }
             }
-        } else {
-            self.as_str().to_owned()
+            Self::SpyCenter => match level.max(1) {
+                1 => "Spy Center (Lv1 Normal)".to_owned(),
+                2 => "Spy Center (Lv2 Stealth)".to_owned(),
+                _ => "Spy Center (Lv3 Shadow)".to_owned(),
+            },
+            _ => self.as_str().to_owned(),
         }
     }
 
@@ -183,6 +206,7 @@ impl BuildingKind {
             Self::RepairDepot => 10,
             Self::ResearchCenter => 14,
             Self::AmmoCamp => 8,
+            Self::SpyCenter => 12,
         }
     }
 
@@ -196,6 +220,7 @@ impl BuildingKind {
             Self::RepairDepot => 8,
             Self::ResearchCenter => 12,
             Self::AmmoCamp => 6,
+            Self::SpyCenter => 8,
         }
     }
 
@@ -209,16 +234,20 @@ impl BuildingKind {
         self.funds_cost() / 2
     }
 
-    /// Next upgrade cost for multi-level buildings (`ResearchCenter` Lv1 -> Lv2 -> Lv3 Silo).
+    /// Next upgrade cost for multi-level buildings (`ResearchCenter`, `SpyCenter`).
     pub fn upgrade_cost(self, current_level: u8) -> Option<u32> {
-        if self == Self::ResearchCenter {
-            match current_level {
+        match self {
+            Self::ResearchCenter => match current_level {
                 0 | 1 => Some(RESEARCH_LV2_FUNDS_COST),
                 2 => Some(RESEARCH_LV3_FUNDS_COST),
                 _ => None,
-            }
-        } else {
-            None
+            },
+            Self::SpyCenter => match current_level {
+                0 | 1 => Some(SPY_LV2_FUNDS_COST),
+                2 => Some(SPY_LV3_FUNDS_COST),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -316,6 +345,10 @@ pub struct NationEconomy {
     pub tech: NationTech,
     #[serde(default)]
     pub bombing_penalty_turns: u8,
+    #[serde(default)]
+    pub spy_ops_used: u8,
+    #[serde(default)]
+    pub counter_intel_turns: u8,
 }
 
 impl Default for NationEconomy {
@@ -327,6 +360,8 @@ impl Default for NationEconomy {
             ammo: STARTING_AMMO,
             tech: NationTech::default(),
             bombing_penalty_turns: 0,
+            spy_ops_used: 0,
+            counter_intel_turns: 0,
         }
     }
 }
@@ -705,6 +740,8 @@ pub fn tick_nation_campaign_turn(
     econ.population = population;
     econ.ammo = econ.ammo.saturating_add(ammo_income).min(MAX_AMMO);
     econ.bombing_penalty_turns = econ.bombing_penalty_turns.saturating_sub(1);
+    econ.spy_ops_used = 0;
+    econ.counter_intel_turns = econ.counter_intel_turns.saturating_sub(1);
 
     // Repair Depot auto-repair: each undamaged depot repairs 1 damaged building on self or neighbor.
     let depots: Vec<String> = owned
@@ -1007,6 +1044,7 @@ pub fn research_tech(
 pub enum NukeTier {
     Bomber,
     Missile,
+    StealthMissile,
 }
 
 impl NukeTier {
@@ -1014,6 +1052,7 @@ impl NukeTier {
         match self {
             Self::Bomber => "Nuclear Bomber",
             Self::Missile => "Nuclear Missile",
+            Self::StealthMissile => "Stealth Missile",
         }
     }
 
@@ -1021,6 +1060,7 @@ impl NukeTier {
         match self {
             Self::Bomber => NUKE_BOMBER_FUNDS_COST,
             Self::Missile => NUKE_MISSILE_FUNDS_COST,
+            Self::StealthMissile => NUKE_STEALTH_FUNDS_COST,
         }
     }
 
@@ -1028,6 +1068,15 @@ impl NukeTier {
         match self {
             Self::Bomber => NUKE_BOMBER_MANPOWER_COST,
             Self::Missile => NUKE_MISSILE_MANPOWER_COST,
+            Self::StealthMissile => NUKE_STEALTH_MANPOWER_COST,
+        }
+    }
+
+    pub fn ammo_cost(self) -> u32 {
+        match self {
+            Self::Bomber => NUKE_BOMBER_AMMO_COST,
+            Self::Missile => NUKE_MISSILE_AMMO_COST,
+            Self::StealthMissile => NUKE_STEALTH_AMMO_COST,
         }
     }
 }
@@ -1115,6 +1164,15 @@ pub fn execute_nuclear_strike(
                 && b.kind == BuildingKind::ResearchCenter
                 && b.level >= 3
         }),
+        NukeTier::StealthMissile => {
+            state.tech_of(attacker_nation_id).military >= 3
+                && state.buildings.iter().any(|(tid, b)| {
+                    !b.damaged
+                        && attacker_owned.contains(tid.as_str())
+                        && b.kind == BuildingKind::ResearchCenter
+                        && b.level >= 3
+                })
+        }
     };
     if !has_prereq {
         return Err(match tier {
@@ -1125,15 +1183,16 @@ pub fn execute_nuclear_strike(
                 "Nuclear Missile requires an undamaged Nuclear Silo (Research Center Lv3)."
                     .to_owned()
             }
+            NukeTier::StealthMissile => {
+                "Stealth Missile requires Military Lv3 and an undamaged Nuclear Silo (Research Center Lv3)."
+                    .to_owned()
+            }
         });
     }
 
     let f_cost = effective_nuke_cost(state, attacker_nation_id, tier);
     let m_cost = tier.manpower_cost();
-    let a_cost = match tier {
-        NukeTier::Bomber => NUKE_BOMBER_AMMO_COST,
-        NukeTier::Missile => NUKE_MISSILE_AMMO_COST,
-    };
+    let a_cost = tier.ammo_cost();
     let def_tech = state.tech_of(defender_nation_id);
     let econ = state.economy_mut(attacker_nation_id);
     if econ.funds < f_cost {
@@ -1165,6 +1224,8 @@ pub fn execute_nuclear_strike(
         (NukeTier::Bomber, false) => 80u32,
         (NukeTier::Missile, true) => 85u32,
         (NukeTier::Missile, false) => 100u32,
+        // Stealth Missile bypasses all detectors/AA.
+        (NukeTier::StealthMissile, _) => 100u32,
     };
     if hit_chance < 100 && rng.gen_range(0..100u32) >= hit_chance {
         return Ok(NukeOutcome::Intercepted);
@@ -1190,6 +1251,7 @@ pub fn execute_nuclear_strike(
     affected.extend(splash);
 
     let mut effects = Vec::new();
+    let mut hit_research_lab = false;
     for (idx, tid) in affected.iter().enumerate() {
         let mut tile_notes = Vec::new();
         if let Some(b) = state.buildings.get_mut(tid) {
@@ -1198,9 +1260,12 @@ pub fn execute_nuclear_strike(
                 b.damaged = true;
                 changed = true;
             }
-            if idx == 0 && b.kind == BuildingKind::ResearchCenter && b.level > 1 {
-                b.level -= 1;
-                changed = true;
+            if b.kind == BuildingKind::ResearchCenter {
+                hit_research_lab = true;
+                if idx == 0 && b.level > 1 {
+                    b.level -= 1;
+                    changed = true;
+                }
             }
             if changed {
                 tile_notes.push(format!("{} hit", b.kind.display_with_level(b.level)));
@@ -1219,9 +1284,19 @@ pub fn execute_nuclear_strike(
         }
     }
 
+    // When a missile strikes a Research Center, part of the target's tech progress is lost.
+    if hit_research_lab && matches!(tier, NukeTier::Missile | NukeTier::StealthMissile) {
+        if let Some((lost_branch, new_lv)) = degrade_highest_tech(state, defender_nation_id) {
+            effects.push(format!(
+                "research lost ({} -> Lv{new_lv})",
+                lost_branch.as_str()
+            ));
+        }
+    }
+
     let penalty = match tier {
         NukeTier::Bomber => 1u8,
-        NukeTier::Missile => 2u8,
+        NukeTier::Missile | NukeTier::StealthMissile => 2u8,
     };
     let def_econ = state.economy_mut(defender_nation_id);
     def_econ.bombing_penalty_turns = def_econ
@@ -1235,6 +1310,224 @@ pub fn execute_nuclear_strike(
         effects,
         claim_penalty: penalty,
     })
+}
+
+/// Drops 1 level from the nation's highest unlocked technology branch (returns `None` if all Lv0).
+pub fn degrade_highest_tech(
+    state: &mut CampaignState,
+    nation_id: &str,
+) -> Option<(TechBranch, u8)> {
+    let tech = state.tech_of(nation_id);
+    let best = [
+        (TechBranch::Military, tech.military),
+        (TechBranch::Industry, tech.industry),
+        (TechBranch::Defense, tech.defense),
+    ]
+    .into_iter()
+    .max_by_key(|(_, lv)| *lv)?;
+    if best.1 == 0 {
+        return None;
+    }
+    let new_lv = best.1 - 1;
+    state.economy_mut(nation_id).tech.set_level(best.0, new_lv);
+    Some((best.0, new_lv))
+}
+
+/// Returns the attacker's highest undamaged `SpyCenter` level (`0` if none).
+pub fn max_spy_center_level(state: &CampaignState, nation_id: &str, claims: &[LegacyClaim]) -> u8 {
+    let owned: BTreeSet<&str> = claims
+        .iter()
+        .filter(|c| c.identifier.id == nation_id)
+        .map(|c| c.territory.identity.raw_value.as_str())
+        .collect();
+    state
+        .buildings
+        .iter()
+        .filter(|(tid, b)| {
+            !b.damaged && b.kind == BuildingKind::SpyCenter && owned.contains(tid.as_str())
+        })
+        .map(|(_, b)| b.level.max(1))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Espionage operation type (all results remain private/ephemeral on success).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SpyAction {
+    Intel,
+    SabotageTile,
+    SabotageResearch,
+    CounterIntel,
+}
+
+/// Outcome of executing a covert espionage operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SpyOutcome {
+    IntelSuccess,
+    SabotageTileSuccess { target: String, note: String },
+    SabotageResearchSuccess { branch: TechBranch, new_level: u8 },
+    CounterIntelActive { turns: u8 },
+    Caught { exposed: bool },
+}
+
+/// Executes a covert spy operation enforcing `SpyCenter` level, per-turn limit (`1/2/3`),
+/// funds/manpower costs, stealth vs counter-intel odds, and silent success.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_spy_op(
+    attacker_nation_id: &str,
+    defender_nation_id: &str,
+    action: SpyAction,
+    target_tid: Option<&str>,
+    claims: &[LegacyClaim],
+    state: &mut CampaignState,
+    rng: &mut impl Rng,
+) -> Result<SpyOutcome, String> {
+    let spy_lv = max_spy_center_level(state, attacker_nation_id, claims);
+    if spy_lv == 0 {
+        return Err("Build an undamaged Spy Center first to deploy spies.".to_owned());
+    }
+    if action != SpyAction::CounterIntel && attacker_nation_id == defender_nation_id {
+        return Err("You cannot send a spy against yourself.".to_owned());
+    }
+
+    let ops_limit = spy_lv.min(3);
+    let ops_used = state.economy_mut(attacker_nation_id).spy_ops_used;
+    if ops_used >= ops_limit {
+        return Err(format!(
+            "Spy operation limit reached for this turn ({ops_used}/{ops_limit}). Upgrade your Spy Center for more ops."
+        ));
+    }
+
+    if action == SpyAction::SabotageResearch && spy_lv < 2 {
+        return Err(
+            "Sabotage Research requires an undamaged Spy Center Lv2+ (Stealth Spies).".to_owned(),
+        );
+    }
+
+    if action == SpyAction::SabotageTile {
+        let Some(tid) = target_tid else {
+            return Err("Provide `territory` for Sabotage Tile.".to_owned());
+        };
+        let owned_by_def = claims.iter().any(|c| {
+            c.territory.identity.raw_value == tid && c.identifier.id == defender_nation_id
+        });
+        if !owned_by_def {
+            return Err(format!("Territory `{tid}` is not owned by an enemy."));
+        }
+    }
+
+    let (f_cost, m_cost) = match action {
+        SpyAction::Intel => (SPY_INTEL_FUNDS_COST, SPY_INTEL_MANPOWER_COST),
+        SpyAction::SabotageTile => (
+            SPY_SABOTAGE_TILE_FUNDS_COST,
+            SPY_SABOTAGE_TILE_MANPOWER_COST,
+        ),
+        SpyAction::SabotageResearch => (
+            SPY_SABOTAGE_RESEARCH_FUNDS_COST,
+            SPY_SABOTAGE_RESEARCH_MANPOWER_COST,
+        ),
+        SpyAction::CounterIntel => (
+            SPY_COUNTER_INTEL_FUNDS_COST,
+            SPY_COUNTER_INTEL_MANPOWER_COST,
+        ),
+    };
+    let econ = state.economy_mut(attacker_nation_id);
+    if econ.funds < f_cost {
+        return Err(format!(
+            "Not enough funds (need {f_cost}, have {}).",
+            econ.funds
+        ));
+    }
+    if econ.manpower < m_cost {
+        return Err(format!(
+            "Not enough manpower (need {m_cost}, have {}).",
+            econ.manpower
+        ));
+    }
+    econ.funds -= f_cost;
+    econ.manpower -= m_cost;
+    econ.spy_ops_used = econ.spy_ops_used.saturating_add(1);
+
+    if action == SpyAction::CounterIntel {
+        let econ = state.economy_mut(attacker_nation_id);
+        econ.counter_intel_turns = econ.counter_intel_turns.max(3);
+        return Ok(SpyOutcome::CounterIntelActive {
+            turns: econ.counter_intel_turns,
+        });
+    }
+
+    let def_ci = state
+        .economy
+        .get(defender_nation_id)
+        .is_some_and(|e| e.counter_intel_turns > 0);
+    let base_chance: u32 = match (action, spy_lv) {
+        (SpyAction::Intel, 1) => 75,
+        (SpyAction::Intel, 2) => 90,
+        (SpyAction::Intel, _) => 96,
+        (SpyAction::SabotageTile, 1) => 55,
+        (SpyAction::SabotageTile, 2) => 72,
+        (SpyAction::SabotageTile, _) => 85,
+        (SpyAction::SabotageResearch, 2) => 45,
+        (SpyAction::SabotageResearch, _) => 60,
+        _ => 0,
+    };
+    let success_chance = if def_ci {
+        base_chance.saturating_sub(20)
+    } else {
+        base_chance
+    };
+
+    if rng.gen_range(0..100u32) >= success_chance {
+        // Caught! Stealth spies (Lv2+) are far less likely to expose the sender.
+        let expose_chance = match (spy_lv, def_ci) {
+            (1, true) => 80u32,
+            (1, false) => 55u32,
+            (2, true) => 40u32,
+            (2, false) => 20u32,
+            (_, true) => 25u32,
+            (_, false) => 10u32,
+        };
+        let exposed = rng.gen_range(0..100u32) < expose_chance;
+        return Ok(SpyOutcome::Caught { exposed });
+    }
+
+    match action {
+        SpyAction::Intel => Ok(SpyOutcome::IntelSuccess),
+        SpyAction::SabotageTile => {
+            let tid = target_tid.unwrap_or("");
+            let note = if let Some(b) = state.buildings.get_mut(tid) {
+                if !b.damaged {
+                    b.damaged = true;
+                    format!("{} disabled (damaged)", b.kind.display_with_level(b.level))
+                } else {
+                    let def_econ = state.economy_mut(defender_nation_id);
+                    def_econ.ammo = def_econ.ammo.saturating_sub(3);
+                    "ammo depot raided (-3 ammo)".to_owned()
+                }
+            } else {
+                let def_econ = state.economy_mut(defender_nation_id);
+                def_econ.ammo = def_econ.ammo.saturating_sub(3);
+                "supply stocks sabotaged (-3 ammo)".to_owned()
+            };
+            Ok(SpyOutcome::SabotageTileSuccess {
+                target: tid.to_owned(),
+                note,
+            })
+        }
+        SpyAction::SabotageResearch => {
+            if let Some((branch, new_level)) = degrade_highest_tech(state, defender_nation_id) {
+                Ok(SpyOutcome::SabotageResearchSuccess { branch, new_level })
+            } else {
+                let def_econ = state.economy_mut(defender_nation_id);
+                def_econ.funds = def_econ.funds.saturating_sub(4);
+                Ok(SpyOutcome::SabotageTileSuccess {
+                    target: "Treasury".to_owned(),
+                    note: "no active tech to sabotage; siphoned 4 funds".to_owned(),
+                })
+            }
+        }
+        SpyAction::CounterIntel => unreachable!(),
+    }
 }
 
 /// Result of launching a bombing strike against an enemy territory.

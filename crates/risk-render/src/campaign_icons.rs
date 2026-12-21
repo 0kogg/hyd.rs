@@ -19,6 +19,8 @@ const FILL_REPAIR: [u8; 4] = [68, 224, 152, 255];
 const FILL_RESEARCH: [u8; 4] = [174, 138, 255, 255];
 const FILL_SILO: [u8; 4] = [255, 212, 42, 255];
 const FILL_AMMO: [u8; 4] = [235, 148, 86, 255];
+const FILL_SPY: [u8; 4] = [108, 224, 248, 255];
+const RING_SPY_SHADOW: [u8; 4] = [108, 224, 248, 255];
 const RING_SILO: [u8; 4] = [255, 198, 36, 255];
 const FILL_DAMAGED: [u8; 4] = [165, 150, 145, 235];
 const SLASH_RED: [u8; 4] = [235, 58, 58, 255];
@@ -151,8 +153,24 @@ pub fn draw_campaign_icons(
                 FILL_RESEARCH,
             ),
             BuildingKind::AmmoCamp => (&["o.o.o", "o.o.o", "ooooo", "ooooo", "o...o"], FILL_AMMO),
+            BuildingKind::SpyCenter => (
+                &["..ooo..", ".o...o.", "o..o..o", ".o...o.", "..ooo.."],
+                FILL_SPY,
+            ),
         };
-        let is_silo = building.kind == BuildingKind::ResearchCenter && building.level >= 3;
+        let ring = if building.kind == BuildingKind::ResearchCenter
+            && building.level >= 3
+            && !building.damaged
+        {
+            RING_SILO
+        } else if building.kind == BuildingKind::SpyCenter
+            && building.level >= 3
+            && !building.damaged
+        {
+            RING_SPY_SHADOW
+        } else {
+            BADGE_RING
+        };
         blit_badge_icon_with_ring(
             rgba,
             width,
@@ -164,11 +182,7 @@ pub fn draw_campaign_icons(
             scale,
             radius,
             building.damaged,
-            if is_silo && !building.damaged {
-                RING_SILO
-            } else {
-                BADGE_RING
-            },
+            ring,
         );
     }
 }
