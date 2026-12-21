@@ -81,6 +81,8 @@ pub struct MoveAnalysis {
     pub before_win_prob: f32,
     pub after_win_prob: f32,
     pub suggested_targets: Vec<String>,
+    /// Short factual reason tags explaining why the move earned its grade.
+    pub tags: Vec<&'static str>,
     pub commentary: String,
 }
 
@@ -183,20 +185,20 @@ fn tile_ev(
         .filter(|&&k| board.owner[k] == Some(ni))
         .count();
     value += friendly_adj as f64 * 0.25;
-    if board.campaign_enabled {
-        let tid = &board.ids[nb];
-        if let Some(s) = game.campaign.settlements.get(tid) {
-            value += match s.tier {
-                risk_core::SettlementTier::Town => 0.8,
-                risk_core::SettlementTier::City => 1.6,
-                risk_core::SettlementTier::Metropolis => 2.6,
+    if !unsupplied.is_empty() && unsupplied.contains(&board.ids[nb]) {
+        value += 0.4; // Weak unsupplied enemy tiles are prime targets.
+    }
+    if board.owner[nb].is_some() {
+        let cut = board.supply_cut_count(nb);
+        if cut > 0 {
+            let weight = if board.mode == GameMode::Blitzkrieg {
+                0.85
+            } else if board.campaign_enabled {
+                0.45
+            } else {
+                0.25
             };
-        }
-        if let Some(b) = game.campaign.buildings.get(tid) {
-            value += if b.damaged { 0.4 } else { 1.1 };
-        }
-        if !unsupplied.is_empty() && unsupplied.contains(tid) {
-            value += 0.4; // Weak unsupplied enemy tiles are prime targets.
+            value += (cut as f64 * weight).min(4.0);
         }
     }
     value * p_win
@@ -258,6 +260,98 @@ pub fn analyze_transition(
         commentary.push_str(&format!(" Best line: `{}`.", suggested_targets.join(", ")));
     }
 
+    let mut tags = Vec::new();
+    if let (Some(b_ni), Some(a_ni)) = (
+        before_board.nation_index(actor_nation_id),
+        after_board.nation_index(actor_nation_id),
+    ) {
+        let threshold = before_board.constants.claim_increase_threshold.max(1);
+        let b_cnt = before_board.territory_count(b_ni);
+        let a_cnt = after_board.territory_count(a_ni);
+        if a_cnt / threshold as usize > b_cnt / threshold as usize {
+            tags.push("Crossed +1 claim");
+        }
+        let b_cap_threats = before_board.capital_enemy_neighbors(b_ni);
+        let a_cap_threats = after_board.capital_enemy_neighbors(a_ni);
+        if a_cap_threats > b_cap_threats {
+            tags.push("Exposed capital");
+        } else if a_cap_threats < b_cap_threats {
+            tags.push("Secured capital");
+        }
+        if before_board.campaign_enabled {
+            let b_unsup = before_board.unsupplied_tiles(before, adjacency);
+            let a_unsup = after_board.unsupplied_tiles(after, adjacency);
+            let b_own_unsup = b_unsup
+                .iter()
+                .filter(|tid| {
+                    before_board
+                        .id_to_idx
+                        .get(*tid)
+                        .and_then(|&ti| before_board.owner[ti])
+                        == Some(b_ni)
+                })
+                .count();
+            let a_own_unsup = a_unsup
+                .iter()
+                .filter(|tid| {
+                    after_board
+                        .id_to_idx
+                        .get(*tid)
+                        .and_then(|&ti| after_board.owner[ti])
+                        == Some(a_ni)
+                })
+                .count();
+            let b_enemy_unsup = b_unsup.len().saturating_sub(b_own_unsup);
+            let a_enemy_unsup = a_unsup.len().saturating_sub(a_own_unsup);
+            if a_enemy_unsup > b_enemy_unsup {
+                tags.push("Cut supply line");
+            }
+            if a_own_unsup > b_own_unsup {
+                tags.push("Self-cutoff");
+            }
+            let gained_settlement = after.claims.iter().any(|c| {
+                c.identifier.id == actor_nation_id
+                    && before
+                        .claim_by_territory(&c.territory.identity.raw_value)
+                        .map(|x| x.identifier.id.as_str())
+                        != Some(actor_nation_id)
+                    && after
+                        .campaign
+                        .settlements
+                        .contains_key(&c.territory.identity.raw_value)
+            });
+            if gained_settlement {
+                tags.push("Took settlement");
+            }
+            let gained_building = after.claims.iter().any(|c| {
+                c.identifier.id == actor_nation_id
+                    && before
+                        .claim_by_territory(&c.territory.identity.raw_value)
+                        .map(|x| x.identifier.id.as_str())
+                        != Some(actor_nation_id)
+                    && after
+                        .campaign
+                        .buildings
+                        .contains_key(&c.territory.identity.raw_value)
+            });
+            if gained_building {
+                tags.push("Took building");
+            }
+        }
+        if matches!(grade, MoveGrade::Inaccuracy | MoveGrade::Blunder) {
+            let b_unsup = before_board.unsupplied_tiles(before, adjacency);
+            let missed_easy = suggested_targets.iter().any(|tid| {
+                before_board.id_to_idx.get(tid).is_some_and(|&ti| {
+                    before_board.attack_win_prob_with_game(before, b_ni, ti, &b_unsup) >= 0.80
+                        && after_board.owner[ti] != Some(a_ni)
+                })
+            });
+            if missed_easy {
+                tags.push("Missed high-odds capture");
+            }
+        }
+    }
+
     MoveAnalysis {
         grade,
         eval_delta,
@@ -265,6 +359,7 @@ pub fn analyze_transition(
         before_win_prob: b_prob,
         after_win_prob: a_prob,
         suggested_targets,
+        tags,
         commentary,
     }
 }
@@ -328,4 +423,15 @@ pub fn format_eval_badge(analysis: &MoveAnalysis) -> String {
         analysis.eval_delta,
         pct.clamp(0, 100)
     )
+}
+
+/// Renders a compact unicode win-probability bar (e.g. `🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜`).
+pub fn format_win_bar(win_prob: f32, width: usize) -> String {
+    let w = width.max(1);
+    let filled = ((win_prob.clamp(0.0, 1.0) * w as f32).round() as usize).min(w);
+    let mut out = String::with_capacity(w * 4);
+    for i in 0..w {
+        out.push(if i < filled { '🟩' } else { '⬜' });
+    }
+    out
 }

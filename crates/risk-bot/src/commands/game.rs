@@ -243,12 +243,16 @@ pub async fn claim(
                     analysis.eval_delta,
                     pct
                 );
+                let mut desc = analysis.commentary;
+                if !analysis.tags.is_empty() {
+                    desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
+                }
                 let riskgine_embed = serenity::CreateEmbed::new()
                     .color(color)
                     .title(title)
-                    .description(analysis.commentary)
+                    .description(desc)
                     .footer(serenity::CreateEmbedFooter::new(
-                        "Riskgine v1.2 (Beta, Experimental)",
+                        "Riskgine v2 (Beta, Experimental)",
                     ));
                 if let Err(e) = msg
                     .edit(
@@ -840,6 +844,18 @@ pub async fn stats(
             embed = embed.field("Allies", "Disabled", true);
         }
 
+        if game.is_feature_enabled(Feature::Analysis) {
+            let board = risk_ai::FastBoard::from_game(&game, &bundle.adjacency);
+            let eval = risk_ai::evaluate_board(&board, &game, &bundle.adjacency);
+            let wp = eval.win_prob_for(&board, &nation.identifier.id);
+            let pct = (wp * 100.0).round().clamp(0.0, 100.0) as i32;
+            embed = embed.field(
+                "Riskgine Win % (Beta)",
+                format!("{}  **{pct}%**", risk_ai::format_win_bar(wp, 10)),
+                false,
+            );
+        }
+
         embed = embed.footer(serenity::CreateEmbedFooter::new(&ctx.data().version));
         ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
             .await?;
@@ -848,6 +864,14 @@ pub async fn stats(
 
     let alliances_enabled = game.is_feature_enabled(Feature::Alliances);
     let campaign_enabled = game.is_feature_enabled(Feature::Campaign);
+    let analysis_enabled = game.is_feature_enabled(Feature::Analysis);
+    let analysis_eval = if analysis_enabled {
+        let board = risk_ai::FastBoard::from_game(&game, &bundle.adjacency);
+        let eval = risk_ai::evaluate_board(&board, &game, &bundle.adjacency);
+        Some((board, eval))
+    } else {
+        None
+    };
     let claimed_territories = game.claims.len();
     let mut mode_parts = vec![game.mode.display_name()];
     if alliances_enabled {
@@ -855,6 +879,9 @@ pub async fn stats(
     }
     if campaign_enabled {
         mode_parts.push("Campaign");
+    }
+    if analysis_enabled {
+        mode_parts.push("Analysis");
     }
     let mode_label = mode_parts.join(" · ");
     let current_turn = match game.current_player() {
@@ -872,7 +899,8 @@ pub async fn stats(
         None => "-".to_owned(),
     };
 
-    let mut rows: Vec<(usize, usize, String, String, bool, usize)> = game
+    type StatRow = (usize, usize, String, String, bool, usize, Option<f32>);
+    let mut rows: Vec<StatRow> = game
         .players
         .iter()
         .enumerate()
@@ -903,6 +931,9 @@ pub async fn stats(
             } else {
                 0
             };
+            let win_prob = analysis_eval.as_ref().and_then(|(board, eval)| {
+                nation.map(|n| eval.win_prob_for(board, &n.identifier.id))
+            });
             (
                 count,
                 idx + 1,
@@ -910,6 +941,7 @@ pub async fn stats(
                 cname,
                 has_capital,
                 ally_count,
+                win_prob,
             )
         })
         .collect();
@@ -918,28 +950,37 @@ pub async fn stats(
     let lines: Vec<String> = rows
         .iter()
         .enumerate()
-        .map(|(rank, (count, _, name, cname, has_capital, ally_count))| {
-            let t_word = if *count == 1 {
-                "territory"
-            } else {
-                "territories"
-            };
-            let cap = if *has_capital {
-                "Capital"
-            } else {
-                "No capital"
-            };
-            let mut line = format!(
-                "{}. {name} · {cname}: **{count}** {t_word} ({}) · {cap}",
-                rank + 1,
-                format_percent(*count, total_territories)
-            );
-            if alliances_enabled {
-                let a_word = if *ally_count == 1 { "ally" } else { "allies" };
-                line.push_str(&format!(" · {ally_count} {a_word}"));
-            }
-            line
-        })
+        .map(
+            |(rank, (count, _, name, cname, has_capital, ally_count, win_prob))| {
+                let t_word = if *count == 1 {
+                    "territory"
+                } else {
+                    "territories"
+                };
+                let cap = if *has_capital {
+                    "Capital"
+                } else {
+                    "No capital"
+                };
+                let mut line = format!(
+                    "{}. {name} · {cname}: **{count}** {t_word} ({}) · {cap}",
+                    rank + 1,
+                    format_percent(*count, total_territories)
+                );
+                if alliances_enabled {
+                    let a_word = if *ally_count == 1 { "ally" } else { "allies" };
+                    line.push_str(&format!(" · {ally_count} {a_word}"));
+                }
+                if let Some(wp) = win_prob {
+                    let pct = (*wp * 100.0).round().clamp(0.0, 100.0) as i32;
+                    line.push_str(&format!(
+                        "\n   {}  **{pct}% win**",
+                        risk_ai::format_win_bar(*wp, 8)
+                    ));
+                }
+                line
+            },
+        )
         .collect();
 
     let mut embed = serenity::CreateEmbed::new()

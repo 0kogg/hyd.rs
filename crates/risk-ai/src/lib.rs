@@ -6,7 +6,9 @@ pub mod search;
 pub use board::FastBoard;
 pub use dice_lut::win_probability;
 pub use eval::{evaluate_board, EvalResult};
-pub use search::{analyze_transition, format_eval_badge, recommend_move, MoveAnalysis, MoveGrade};
+pub use search::{
+    analyze_transition, format_eval_badge, format_win_bar, recommend_move, MoveAnalysis, MoveGrade,
+};
 
 #[cfg(test)]
 mod tests {
@@ -179,5 +181,14 @@ mod tests {
         ));
         assert!(analysis.ev_loss > 1.8);
         assert!(analysis.commentary.contains("Best line:"));
+
+        // Supply cut detection: capturing B disconnects C from D (capital).
+        let fb = FastBoard::from_game(&game, &adj);
+        let idx_c = fb.id_to_idx["C"];
+        assert_eq!(fb.supply_cut_count(idx_c), 1);
+
+        // Win bar formatting produces exact width.
+        let bar = format_win_bar(0.5, 10);
+        assert_eq!(bar.chars().count(), 10);
     }
 }

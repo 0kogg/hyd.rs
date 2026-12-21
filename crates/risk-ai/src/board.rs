@@ -88,6 +88,59 @@ impl FastBoard {
             .count()
     }
 
+    /// Counts how many enemy tiles touch `nation_idx`'s capital(s).
+    pub fn capital_enemy_neighbors(&self, nation_idx: usize) -> usize {
+        let mut threats = 0usize;
+        for ti in 0..self.ids.len() {
+            if self.owner[ti] == Some(nation_idx) && self.is_capital[ti] {
+                threats += self.adj[ti]
+                    .iter()
+                    .filter(|&&nb| self.owner[nb].is_some_and(|o| o != nation_idx))
+                    .count();
+            }
+        }
+        threats
+    }
+
+    /// Counts how many *other* tiles owned by `target_idx`'s owner would lose land connectivity
+    /// to their capital if `target_idx` is captured. Returns 0 if the defender has no capital.
+    pub fn supply_cut_count(&self, target_idx: usize) -> usize {
+        let Some(defender_idx) = self.owner[target_idx] else {
+            return 0;
+        };
+        if self.is_capital[target_idx] {
+            return 0;
+        }
+        let n = self.ids.len();
+        let mut visited = vec![false; n];
+        let mut queue = std::collections::VecDeque::new();
+        let mut owned_other = 0usize;
+        for ti in 0..n {
+            if ti == target_idx || self.owner[ti] != Some(defender_idx) {
+                continue;
+            }
+            owned_other += 1;
+            if self.is_capital[ti] {
+                visited[ti] = true;
+                queue.push_back(ti);
+            }
+        }
+        if queue.is_empty() || owned_other == 0 {
+            return 0;
+        }
+        let mut reached = queue.len();
+        while let Some(cur) = queue.pop_front() {
+            for &nb in &self.adj[cur] {
+                if nb != target_idx && self.owner[nb] == Some(defender_idx) && !visited[nb] {
+                    visited[nb] = true;
+                    reached += 1;
+                    queue.push_back(nb);
+                }
+            }
+        }
+        owned_other.saturating_sub(reached)
+    }
+
     pub fn compute_zobrist(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for (ti, &o) in self.owner.iter().enumerate() {
