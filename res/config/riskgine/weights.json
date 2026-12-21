@@ -1,0 +1,22 @@
+{
+  "engineVersion": "v7",
+  "evaluatorVersion": 70,
+  "trainedAt": 0,
+  "matches": 0,
+  "positions": 0,
+  "moveSamples": 0,
+  "trainLoss": 0.0,
+  "validationLoss": 0.0,
+  "weights": {
+    "territory": 1.0,
+    "claimsPerTurn": 0.75,
+    "claimBreakpoint": 2.0,
+    "interior": 0.45,
+    "frontier": 0.12,
+    "growthReach": 0.25,
+    "componentPenalty": 0.65,
+    "supplyPenalty": 1.5,
+    "counterThreat": 0.35,
+    "campaignIncome": 0.22
+  }
+}

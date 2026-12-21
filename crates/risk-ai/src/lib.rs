@@ -11,9 +11,9 @@ pub use board::{
 };
 pub use dice_lut::win_probability;
 pub use eval::{
-    evaluate_board, evaluate_board_with_weights, evaluate_fast_board,
+    embedded_weights_artifact, evaluate_board, evaluate_board_with_weights, evaluate_fast_board,
     evaluate_fast_board_with_campaign, score_nation_core, score_nation_with_cache, EvalResult,
-    EvalWeights,
+    EvalWeights, WeightsArtifact,
 };
 pub use mcts::{
     search_best_move_mcts, search_best_move_mcts_with_arc, search_best_move_mcts_with_topology,
@@ -28,7 +28,7 @@ pub use search::{
 };
 
 /// Riskgine engine version label shown in embeds and CLI output.
-pub const RISKGINE_VERSION: &str = "v6.1";
+pub const RISKGINE_VERSION: &str = "v7";
 
 /// Small-print disclaimer shown on Riskgine analysis embeds.
 pub const RISKGINE_FINEPRINT: &str = "Please don't rage, it might be inaccurate";
@@ -503,13 +503,17 @@ mod tests {
     }
 
     #[test]
-    fn v6_1_version_fineprint_and_adaptive_expectimax_beyond_six_claims() {
-        assert_eq!(RISKGINE_VERSION, "v6.1");
+    fn v7_version_fineprint_and_adaptive_expectimax_beyond_six_claims() {
+        assert_eq!(RISKGINE_VERSION, "v7");
         assert_eq!(
             RISKGINE_FINEPRINT,
             "Please don't rage, it might be inaccurate"
         );
-        assert_eq!(EVALUATOR_VERSION, 61);
+        assert_eq!(EVALUATOR_VERSION, 70);
+        let artifact = embedded_weights_artifact();
+        artifact.validate().unwrap();
+        assert_eq!(artifact.engine_version, RISKGINE_VERSION);
+        assert_eq!(artifact.evaluator_version, EVALUATOR_VERSION);
 
         let leaves = 8usize;
         let adj = star_adjacency(leaves, false);

@@ -422,6 +422,78 @@ pub async fn server(
     Ok(())
 }
 
+/// Owner only. Train Riskgine locally on consented replays and write only a weights artifact.
+#[poise::command(slash_command)]
+pub async fn train(
+    ctx: Context<'_>,
+    #[description = "Save trained weights locally if validation improves (default: preview)"] apply: Option<
+        bool,
+    >,
+) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+    let apply = apply.unwrap_or(false);
+    if !ctx.data().is_owner(ctx.author().id.get()) {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed("train", "Owner only."))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let paths = ctx.data().service.paths.clone();
+    let result =
+        tokio::task::spawn_blocking(move || risk_ai::train::train_from_paths(&paths, apply))
+            .await
+            .map_err(|e| format!("Training task panicked: {e}"))?;
+    match result {
+        Ok(outcome) => {
+            let msg = format!(
+                "Consented replay training completed locally.\n\
+                 - Replays used: **{}** ({} skipped)\n\
+                 - Positions: **{}** | Move samples: **{}**\n\
+                 - Train loss: `{:.4}` -> `{:.4}`\n\
+                 - Validation loss: `{:.4}` -> `{:.4}`\n\
+                 - Improved: **{}** | Saved weights: **{}**\n\
+                 - Only the weights-only artifact is written; no replays, boards, or player data are uploaded.",
+                outcome.replays_used,
+                outcome.replays_skipped,
+                outcome.positions,
+                outcome.move_samples,
+                outcome.train_loss_before,
+                outcome.train_loss_after,
+                outcome.validation_loss_before,
+                outcome.validation_loss_after,
+                outcome.improved,
+                if outcome.applied {
+                    outcome
+                        .artifact_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "yes".to_owned())
+                } else {
+                    "no (preview or validation did not improve)".to_owned()
+                }
+            );
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_success_embed("train", &msg))
+                    .ephemeral(true),
+            )
+            .await?;
+        }
+        Err(e) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_error_embed("train", &e))
+                    .ephemeral(true),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Update an owner-only bot setting.
 #[poise::command(slash_command, guild_only)]
 pub async fn bot(

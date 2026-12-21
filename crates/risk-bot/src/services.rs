@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Datelike;
 use poise::serenity_prelude as serenity;
 use risk_core::{Game, GamePhase, LegacyInstant, LegacyNation};
 use risk_service::DEFAULT_BORDER_RGB;
@@ -105,6 +106,15 @@ pub async fn rollout_name_style(
     result
 }
 
+/// True on Mondays until the weekly auto-train has recorded today's local date.
+pub fn should_run_monday_auto_train(today: chrono::NaiveDate, last_run_date: Option<&str>) -> bool {
+    if today.weekday() != chrono::Weekday::Mon {
+        return false;
+    }
+    let today_str = today.format("%Y-%m-%d").to_string();
+    last_run_date.map(str::trim) != Some(today_str.as_str())
+}
+
 /// Spawns periodic background tasks matching Java's StartableService implementations.
 pub fn spawn_background_services(
     state: Arc<BotState>,
@@ -179,6 +189,48 @@ pub fn spawn_background_services(
                     continue;
                 }
                 scan_due_pings(&state, &http).await;
+            }
+        });
+    }
+
+    // 5. Riskgine auto-trainer: every Monday (local date), consented replays only, weights-only output.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                ticker.tick().await;
+                let today = chrono::Local::now().date_naive();
+                let marker = state.service.paths.riskgine_auto_train_marker_file();
+                let last = std::fs::read_to_string(&marker).ok();
+                if !should_run_monday_auto_train(today, last.as_deref()) {
+                    continue;
+                }
+                let paths = state.service.paths.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    risk_ai::train::train_from_paths(&paths, true)
+                })
+                .await;
+                match result {
+                    Ok(Ok(outcome)) => info!(
+                        replays = outcome.replays_used,
+                        positions = outcome.positions,
+                        move_samples = outcome.move_samples,
+                        validation_before = outcome.validation_loss_before,
+                        validation_after = outcome.validation_loss_after,
+                        improved = outcome.improved,
+                        applied = outcome.applied,
+                        "Weekly Monday Riskgine auto-train finished"
+                    ),
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "Weekly Monday Riskgine auto-train skipped")
+                    }
+                    Err(e) => warn!(error = %e, "Weekly Monday Riskgine auto-train panicked"),
+                }
+                if let Some(parent) = marker.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&marker, format!("{}\n", today.format("%Y-%m-%d")));
             }
         });
     }
@@ -489,5 +541,22 @@ async fn scan_due_pings(state: &BotState, http: &serenity::Http) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monday_auto_train_runs_once_per_monday() {
+        use chrono::NaiveDate;
+        let monday = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let tuesday = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        assert!(should_run_monday_auto_train(monday, None));
+        assert!(should_run_monday_auto_train(monday, Some("2026-12-14")));
+        assert!(!should_run_monday_auto_train(monday, Some("2026-12-21\n")));
+        assert!(!should_run_monday_auto_train(tuesday, None));
+        assert!(!should_run_monday_auto_train(tuesday, Some("2026-12-21")));
     }
 }

@@ -1547,6 +1547,8 @@ dependencies = [
  "risk-core",
  "risk-map",
  "risk-storage",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

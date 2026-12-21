@@ -6,5 +6,8 @@
 /res/auth/auth.json
 /res/saves/
 /res/backups/
-/res/config/
+/res/config/*
+!/res/config/riskgine/
+/res/config/riskgine/*
+!/res/config/riskgine/weights.json
 /data/

@@ -8,3 +8,5 @@ version.workspace = true
 risk-core.workspace = true
 risk-map.workspace = true
 risk-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true

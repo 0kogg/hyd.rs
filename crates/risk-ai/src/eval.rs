@@ -1,12 +1,15 @@
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use risk_core::{Game, GameMode};
 use risk_map::AdjacencyTable;
+use serde::{Deserialize, Serialize};
 
 use crate::board::{Bitset, CampaignCache, FastBoard};
 
-/// Tunable linear evaluation weights (optimized offline via `risk-ai tune` / `selfplay`).
-#[derive(Clone, Copy, Debug)]
+/// Tunable linear evaluation weights (optimized offline via `risk-ai train` / `selfplay`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EvalWeights {
     pub territory: f32,
     pub claims_per_turn: f32,
@@ -20,24 +23,109 @@ pub struct EvalWeights {
     pub campaign_income: f32,
 }
 
-impl Default for EvalWeights {
-    fn default() -> Self {
-        Self {
-            territory: 1.0,
-            claims_per_turn: 0.75,
-            claim_breakpoint: 2.0,
-            interior: 0.45,
-            frontier: 0.12,
-            growth_reach: 0.25,
-            component_penalty: 0.65,
-            supply_penalty: 1.5,
-            counter_threat: 0.35,
-            campaign_income: 0.22,
-        }
+fn hardcoded_default_weights() -> EvalWeights {
+    EvalWeights {
+        territory: 1.0,
+        claims_per_turn: 0.75,
+        claim_breakpoint: 2.0,
+        interior: 0.45,
+        frontier: 0.12,
+        growth_reach: 0.25,
+        component_penalty: 0.65,
+        supply_penalty: 1.5,
+        counter_threat: 0.35,
+        campaign_income: 0.22,
     }
 }
 
-/// Result of a Riskgine v6.1 static + counter-threat evaluation across all surviving nations.
+impl Default for EvalWeights {
+    fn default() -> Self {
+        static ACTIVE: OnceLock<EvalWeights> = OnceLock::new();
+        *ACTIVE.get_or_init(|| {
+            serde_json::from_str::<WeightsArtifact>(include_str!(
+                "../../../res/config/riskgine/weights.json"
+            ))
+            .ok()
+            .filter(|artifact| artifact.validate().is_ok())
+            .map(|artifact| artifact.weights)
+            .unwrap_or_else(hardcoded_default_weights)
+        })
+    }
+}
+
+/// Small weights-only artifact written by `risk-ai train` and the owner-only `/train` command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeightsArtifact {
+    pub engine_version: String,
+    pub evaluator_version: u32,
+    pub trained_at: u64,
+    #[serde(default)]
+    pub matches: usize,
+    #[serde(default)]
+    pub positions: usize,
+    #[serde(default)]
+    pub move_samples: usize,
+    #[serde(default)]
+    pub train_loss: f32,
+    #[serde(default)]
+    pub validation_loss: f32,
+    pub weights: EvalWeights,
+}
+
+impl WeightsArtifact {
+    /// Validates schema-level invariants so CI and runtime reject corrupt weight files.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.engine_version.trim().is_empty() {
+            return Err("engineVersion must not be empty".to_owned());
+        }
+        if self.evaluator_version == 0 {
+            return Err("evaluatorVersion must be positive".to_owned());
+        }
+        let w = &self.weights;
+        let fields = [
+            w.territory,
+            w.claims_per_turn,
+            w.claim_breakpoint,
+            w.interior,
+            w.frontier,
+            w.growth_reach,
+            w.component_penalty,
+            w.supply_penalty,
+            w.counter_threat,
+            w.campaign_income,
+        ];
+        if fields.iter().any(|v| !v.is_finite()) {
+            return Err("weights must all be finite".to_owned());
+        }
+        if fields.iter().any(|v| *v < 0.0) || w.territory <= 0.0 || w.claim_breakpoint <= 0.0 {
+            return Err(
+                "weights must be non-negative with positive territory/breakpoint".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Parses and validates the checked-in default weights artifact.
+pub fn embedded_weights_artifact() -> WeightsArtifact {
+    serde_json::from_str::<WeightsArtifact>(include_str!(
+        "../../../res/config/riskgine/weights.json"
+    ))
+    .unwrap_or_else(|_| WeightsArtifact {
+        engine_version: crate::RISKGINE_VERSION.to_owned(),
+        evaluator_version: crate::EVALUATOR_VERSION,
+        trained_at: 0,
+        matches: 0,
+        positions: 0,
+        move_samples: 0,
+        train_loss: 0.0,
+        validation_loss: 0.0,
+        weights: hardcoded_default_weights(),
+    })
+}
+
+/// Result of a Riskgine v7 static + counter-threat evaluation across all surviving nations.
 #[derive(Clone, Debug)]
 pub struct EvalResult {
     /// Raw heuristic score per nation (indexed matching `board.nation_ids`).

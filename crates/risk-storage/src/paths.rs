@@ -47,6 +47,16 @@ impl DataPaths {
         self.root.join("res/config/bot/name-style.json")
     }
 
+    /// Checked-in Riskgine weights-only artifact (the only training output intended to leave a host).
+    pub fn riskgine_weights_file(&self) -> PathBuf {
+        self.root.join("res/config/riskgine/weights.json")
+    }
+
+    /// Local marker recording the last Monday auto-train attempt date (YYYY-MM-DD).
+    pub fn riskgine_auto_train_marker_file(&self) -> PathBuf {
+        self.root.join("res/config/riskgine/last-auto-train.txt")
+    }
+
     pub fn server_config_file(&self, guild_id: u64) -> PathBuf {
         self.root
             .join(format!("res/config/server/config-{guild_id}.json"))

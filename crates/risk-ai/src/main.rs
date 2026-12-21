@@ -98,68 +98,54 @@ fn main() {
 
     if mode == "train" {
         let mut data_root: Option<std::path::PathBuf> = None;
+        let mut apply = false;
         let mut i = 1;
         while i < args.len() {
-            if matches!(args[i].as_str(), "--dir" | "--data-dir") {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    data_root = Some(std::path::PathBuf::from(v));
+            match args[i].as_str() {
+                "--dir" | "--data-dir" => {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        data_root = Some(std::path::PathBuf::from(v));
+                    }
                 }
+                "--apply" => apply = true,
+                _ => {}
             }
             i += 1;
         }
         let paths = data_root
             .map(risk_storage::DataPaths::new)
             .unwrap_or_else(risk_storage::DataPaths::from_env);
-        let replays = risk_storage::load_training_replays(&paths);
-        let mut samples = Vec::new();
-        let mut used_replays = 0usize;
-        let mut skipped_replays = 0usize;
-        let mut adjacency_cache: std::collections::HashMap<String, Option<AdjacencyTable>> =
-            std::collections::HashMap::new();
-        for replay in &replays {
-            let adj = adjacency_cache
-                .entry(replay.map_codename.clone())
-                .or_insert_with(|| {
-                    let bytes = std::fs::read(paths.find_map_file(&replay.map_codename)).ok()?;
-                    match risk_map::decode_any_map(&bytes).ok()? {
-                        risk_map::AnyMap::Rkm(r) => Some(AdjacencyTable::from_map(&r)),
-                        risk_map::AnyMap::Rsm(rsm) => {
-                            Some(AdjacencyTable::from_map(&rsm.to_rkm_map()))
-                        }
-                    }
-                });
-            let Some(adj) = adj.as_ref() else {
-                skipped_replays += 1;
-                continue;
-            };
-            let extracted = risk_ai::train::samples_from_replay(replay, adj);
-            if extracted.is_empty() {
-                skipped_replays += 1;
-            } else {
-                used_replays += 1;
-                samples.extend(extracted);
+        let t0 = Instant::now();
+        match risk_ai::train::train_from_paths(&paths, apply) {
+            Ok(outcome) => {
+                println!(
+                    "Riskgine {} replay train ({} replays used, {} skipped, {} positions, {} move samples in {:.2}s)",
+                    risk_ai::RISKGINE_VERSION,
+                    outcome.replays_used,
+                    outcome.replays_skipped,
+                    outcome.positions,
+                    outcome.move_samples,
+                    t0.elapsed().as_secs_f64()
+                );
+                println!(
+                    "Loss train {:.4} -> {:.4} | validation {:.4} -> {:.4} | improved={} applied={}",
+                    outcome.train_loss_before,
+                    outcome.train_loss_after,
+                    outcome.validation_loss_before,
+                    outcome.validation_loss_after,
+                    outcome.improved,
+                    outcome.applied
+                );
+                if let Some(path) = outcome.artifact_path {
+                    println!("Saved weights-only artifact: {}", path.display());
+                }
+                println!("Trained weights: {:?}", outcome.weights);
+            }
+            Err(e) => {
+                println!("Riskgine train: {e}");
             }
         }
-        let t0 = Instant::now();
-        if samples.is_empty() {
-            println!(
-                "Riskgine train: no opted-in replay positions found under {} ({} replays skipped)",
-                paths.replays_dir().display(),
-                skipped_replays
-            );
-            return;
-        }
-        let initial = EvalWeights::default();
-        let initial_loss = risk_ai::train::replay_loss(&samples, &initial);
-        let tuned = risk_ai::train::tune_eval_weights(initial, &samples);
-        let tuned_loss = risk_ai::train::replay_loss(&samples, &tuned);
-        println!(
-            "Riskgine replay train ({used_replays} replays, {} positions, {skipped_replays} skipped in {:.2}s): loss {initial_loss:.4} -> {tuned_loss:.4}",
-            samples.len(),
-            t0.elapsed().as_secs_f64()
-        );
-        println!("Trained weights: {tuned:?}");
         return;
     }
 
@@ -326,7 +312,8 @@ fn main() {
         }
         let n_samp = samples.max(1) as f64;
         println!(
-            "Riskgine v6.1 selfplay ({games} games, {players}p, map={map_name}, {samples} snapshots in {:.2}s)",
+            "Riskgine {} selfplay ({games} games, {players}p, map={map_name}, {samples} snapshots in {:.2}s)",
+            risk_ai::RISKGINE_VERSION,
             t0.elapsed().as_secs_f64()
         );
         println!(
@@ -540,7 +527,8 @@ fn main() {
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "Riskgine v6.1 bench: {iterations} full analyses on 100-tile grid in {elapsed_ms:.2} ms ({:.2} ms/move)",
+        "Riskgine {} bench: {iterations} full analyses on 100-tile grid in {elapsed_ms:.2} ms ({:.2} ms/move)",
+        risk_ai::RISKGINE_VERSION,
         elapsed_ms / iterations as f64
     );
     let mcts = search_best_move_mcts(&game, &adj, &n1, 4, MctsConfig::default());

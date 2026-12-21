@@ -17,7 +17,7 @@ const BEAM_STATE_SAMPLES: usize = 16;
 /// Shared absolute deadline for a full move-grade analysis (suggestion + enemy replies).
 const ANALYSIS_BUDGET_MS: u64 = 80;
 
-/// Chess-style move classification emitted by Riskgine v6.1 (Beta, Experimental).
+/// Chess-style move classification emitted by Riskgine v7 (Beta, Experimental).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MoveGrade {
     Brilliant,
@@ -191,7 +191,7 @@ fn plan_dedup_key(seq: &[usize], board: &FastBoard) -> Vec<usize> {
     }
 }
 
-/// State-aware adaptive beam search (Riskgine v6.1):
+/// State-aware adaptive beam search (Riskgine v7):
 /// 1. Expand plans with a cheap additive prior.
 /// 2. Deduplicate equivalent action sets *before* sorting.
 /// 3. Re-evaluate only the top candidates on the resulting board using the unified

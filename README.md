@@ -106,9 +106,20 @@ Relative to `RISKRIEG_HOME` (auto-detects `./res` or `../res` if unset):
 | `res/config/bot/config.json` | Global settings |
 | `res/config/server/config-<guildId>.json` | Per-server settings |
 | `res/config/service/automatic-ping/<guildId>/<channelId>.json` | Turn ping schedules |
+| `res/config/riskgine/weights.json` | Checked-in Riskgine weights-only training artifact |
+| `res/config/riskgine/last-auto-train.txt` | Local last Monday auto-train date marker |
 | `res/backups/` | Daily save backups |
 
 `/config` and `/services` manage most of these at runtime.
+
+## Riskgine v7 training
+
+Riskgine learns only from finished replays that both record consent and belong to a server that currently has `allowTrainingData` enabled (`/config server`). Training happens locally on the bot host; **replays, boards, usernames, and IDs are never uploaded**.
+
+- Owner-only `/train` previews validation loss and only writes `res/config/riskgine/weights.json` when `apply:true` and validation improves.
+- A background service automatically attempts training once every **Monday** (local date) and applies improvements to the local weights-only JSON.
+- Commit/push only `res/config/riskgine/weights.json` to share learned weights. Restart the bot to load updated weights.
+- CLI equivalent: `cargo run --release -p risk-ai -- train [--dir <data-root>] [--apply]`.
 
 ### Optional environment settings
 
