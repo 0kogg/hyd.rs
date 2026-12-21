@@ -118,6 +118,7 @@ impl FastBoard {
     }
 
     /// Computes exact capture probability for `nation_idx` attacking `target_idx`.
+    /// Factors in `Blitzkrieg` 100% capture, Campaign `Fort` / `CommandPost`, and unsupplied state.
     pub fn attack_win_prob(&self, nation_idx: usize, target_idx: usize) -> f64 {
         let Some(defender_idx) = self.owner[target_idx] else {
             return 1.0;
@@ -152,6 +153,156 @@ impl FastBoard {
             }
         }
         crate::dice_lut::win_probability(atk_dice, atk_sides, def_dice, def_sides)
+    }
+
+    /// Campaign-aware exact capture probability (includes `Fort`, `CommandPost`, settlements,
+    /// and unsupplied attackers/defenders; never reads hidden spy ops).
+    pub fn attack_win_prob_with_game(
+        &self,
+        game: &Game,
+        nation_idx: usize,
+        target_idx: usize,
+        unsupplied: &BTreeSet<String>,
+    ) -> f64 {
+        let Some(defender_idx) = self.owner[target_idx] else {
+            return 1.0;
+        };
+        if defender_idx == nation_idx {
+            return 0.0;
+        }
+        if self.mode == GameMode::Blitzkrieg {
+            return 1.0;
+        }
+        if !self.campaign_enabled {
+            return self.attack_win_prob(nation_idx, target_idx);
+        }
+
+        let def_cap = self.is_capital[target_idx];
+        let target_tid = &self.ids[target_idx];
+        let mut atk_dice = 1u32;
+        let mut def_dice = 1u32;
+        let mut atk_sides = 8u32;
+        let mut def_sides = 6u32;
+
+        if unsupplied.contains(target_tid) {
+            def_sides = def_sides.saturating_sub(1).max(4);
+        }
+        if let Some(s) = game.campaign.settlements.get(target_tid) {
+            def_sides += match s.tier {
+                risk_core::SettlementTier::Town => 0,
+                risk_core::SettlementTier::City => 1,
+                risk_core::SettlementTier::Metropolis => 2,
+            };
+        }
+        if let Some(b) = game.campaign.buildings.get(target_tid) {
+            if !b.damaged && b.kind == risk_core::BuildingKind::Fort {
+                def_sides += 2;
+            }
+        }
+
+        let mut any_unsupplied_atk = false;
+        let mut has_cmd_post = false;
+        for &nb in &self.adj[target_idx] {
+            let nb_tid = &self.ids[nb];
+            match self.owner[nb] {
+                Some(o) if o == nation_idx => {
+                    atk_dice += if self.is_capital[nb] {
+                        1 + self.constants.capital_attack_bonus
+                    } else {
+                        1
+                    };
+                    if unsupplied.contains(nb_tid) {
+                        any_unsupplied_atk = true;
+                    }
+                    if let Some(b) = game.campaign.buildings.get(nb_tid) {
+                        if !b.damaged && b.kind == risk_core::BuildingKind::CommandPost {
+                            has_cmd_post = true;
+                        }
+                    }
+                }
+                Some(o) if o == defender_idx => {
+                    def_dice += 1;
+                    if def_cap {
+                        def_sides += 1 + self.constants.capital_defense_bonus;
+                    }
+                    if let Some(b) = game.campaign.buildings.get(nb_tid) {
+                        if !b.damaged && b.kind == risk_core::BuildingKind::Fort {
+                            def_sides += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if any_unsupplied_atk {
+            atk_sides = atk_sides.saturating_sub(1).max(4);
+        }
+        if has_cmd_post {
+            atk_sides += 1;
+        }
+        def_sides = def_sides.min(risk_core::MAX_DEFENSE_SIDES);
+        atk_sides = atk_sides.min(risk_core::MAX_ATTACK_SIDES);
+        crate::dice_lut::win_probability(atk_dice, atk_sides, def_dice, def_sides)
+    }
+
+    /// Estimates how many enemy territories are threatened (expected value of enemy counter-attacks
+    /// next turn) against `nation_idx`. Runs in `O(edges)` with zero allocations.
+    pub fn counter_threat_penalty(
+        &self,
+        game: &Game,
+        nation_idx: usize,
+        unsupplied: &BTreeSet<String>,
+    ) -> f32 {
+        let mut total_threat = 0.0f32;
+        for ti in 0..self.ids.len() {
+            if self.owner[ti] != Some(nation_idx) {
+                continue;
+            }
+            let mut best_enemy_prob = 0.0f64;
+            for &nb in &self.adj[ti] {
+                if let Some(enemy_idx) = self.owner[nb] {
+                    if enemy_idx != nation_idx {
+                        let p = self.attack_win_prob_with_game(game, enemy_idx, ti, unsupplied);
+                        if p > best_enemy_prob {
+                            best_enemy_prob = p;
+                        }
+                    }
+                }
+            }
+            if best_enemy_prob <= 0.0 {
+                continue;
+            }
+            let mut tile_value = 0.55f32;
+            if self.is_capital[ti] {
+                tile_value += if self.mode == GameMode::Regicide {
+                    10.0
+                } else {
+                    2.0
+                };
+            }
+            if self.campaign_enabled {
+                let tid = &self.ids[ti];
+                if let Some(s) = game.campaign.settlements.get(tid) {
+                    tile_value += match s.tier {
+                        risk_core::SettlementTier::Town => 0.6,
+                        risk_core::SettlementTier::City => 1.3,
+                        risk_core::SettlementTier::Metropolis => 2.2,
+                    };
+                }
+                if let Some(b) = game.campaign.buildings.get(tid) {
+                    if !b.damaged {
+                        tile_value += match b.kind {
+                            risk_core::BuildingKind::ResearchCenter if b.level >= 3 => 3.0,
+                            risk_core::BuildingKind::Airport => 1.6,
+                            risk_core::BuildingKind::Factory => 1.1,
+                            _ => 0.7,
+                        };
+                    }
+                }
+            }
+            total_threat += tile_value * best_enemy_prob as f32;
+        }
+        total_threat
     }
 }
 

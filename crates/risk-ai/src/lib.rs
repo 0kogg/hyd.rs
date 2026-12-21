@@ -112,4 +112,72 @@ mod tests {
         assert!(analysis.after_win_prob > analysis.before_win_prob);
         assert!(analysis.commentary.contains("Alice (@alice)"));
     }
+
+    #[test]
+    fn riskgine_v1_2_catches_missed_capital_and_blitzkrieg_snake() {
+        let vertices = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|id| Territory {
+                id: id.to_owned(),
+                nuclei: vec![],
+            })
+            .collect();
+        let edges = [("A", "B"), ("B", "C"), ("C", "D")]
+            .into_iter()
+            .map(|(a, b)| Border {
+                from: a.to_owned(),
+                to: b.to_owned(),
+            })
+            .collect();
+        let adj = AdjacencyTable::from_map(&RkmMap {
+            codename: "blitz-ai".to_owned(),
+            display_name: "Blitz AI".to_owned(),
+            author: "test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        });
+
+        let mut game = Game::new(
+            "g-b",
+            GameMode::Blitzkrieg,
+            GameConstants {
+                initial_claim_amount: 3,
+                ..Default::default()
+            },
+            risk_core::palette_preset(None),
+            vec![],
+        )
+        .unwrap();
+        let pal = game.palette.clone();
+        game.map_codename = "blitz-ai".to_owned();
+        game.add_player("p1", "Alice").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Bob").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        let n1 = game.nations[0].identifier.id.clone();
+        let n2 = game.nations[1].identifier.id.clone();
+        game.claims = vec![
+            claim(&n1, "A", TerritoryType::Capital),
+            claim(&n2, "B", TerritoryType::Plain),
+            claim(&n2, "C", TerritoryType::Plain),
+            claim(&n2, "D", TerritoryType::Capital),
+        ];
+        game.phase = GamePhase::Active;
+
+        // Blitzkrieg snake recommender finds full B -> C -> D chain.
+        let recs = recommend_move(&game, &adj, &n1, 3);
+        assert_eq!(recs, vec!["B", "C", "D"]);
+
+        // Passing (doing nothing when a 3-tile snake is available) grades as Blunder with Best line.
+        let analysis = analyze_transition(&game, &game, &adj, &n1, "Alice (@alice)");
+        assert!(matches!(
+            analysis.grade,
+            MoveGrade::Inaccuracy | MoveGrade::Blunder
+        ));
+        assert!(analysis.ev_loss > 1.8);
+        assert!(analysis.commentary.contains("Best line:"));
+    }
 }

@@ -93,7 +93,6 @@ pub async fn claim(
     };
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
     let before_game = game.clone();
-    let actor_display = format_player_name(&game, ctx.cache(), &uid, &ctx.author().name);
     let analysis_enabled = game.is_feature_enabled(Feature::Analysis);
     let mut rng = OsRng;
     let claim_res = if game.mode == GameMode::Blitzkrieg {
@@ -214,6 +213,7 @@ pub async fn claim(
     )
     .await?;
 
+    let actor_display = format_player_name(&game, ctx.cache(), &uid, &claim_ev.leader.name);
     if analysis_enabled && !ended {
         if let Some(mut msg) = sent_msg {
             let http = std::sync::Arc::clone(&ctx.serenity_context().http);
@@ -229,17 +229,32 @@ pub async fn claim(
                 else {
                     return;
                 };
-                let updated = base_embed.field(
-                    "Riskgine (Beta, Experimental)",
-                    format!(
-                        "{}\n{}",
-                        risk_ai::format_eval_badge(&analysis),
-                        analysis.commentary
-                    ),
-                    false,
+                let color = match analysis.grade {
+                    risk_ai::MoveGrade::Brilliant => 0x26C6DA,
+                    risk_ai::MoveGrade::Best => 0x43A047,
+                    risk_ai::MoveGrade::Good => 0x78909C,
+                    risk_ai::MoveGrade::Inaccuracy => 0xFBC02D,
+                    risk_ai::MoveGrade::Blunder => 0xE53935,
+                };
+                let pct = (analysis.after_win_prob * 100.0).round().clamp(0.0, 100.0) as i32;
+                let title = format!(
+                    "{} · {:+.1} · {}% win",
+                    analysis.grade.label(),
+                    analysis.eval_delta,
+                    pct
                 );
+                let riskgine_embed = serenity::CreateEmbed::new()
+                    .color(color)
+                    .title(title)
+                    .description(analysis.commentary)
+                    .footer(serenity::CreateEmbedFooter::new(
+                        "Riskgine v1.2 (Beta, Experimental)",
+                    ));
                 if let Err(e) = msg
-                    .edit(&http, serenity::EditMessage::new().embed(updated))
+                    .edit(
+                        &http,
+                        serenity::EditMessage::new().embeds(vec![base_embed, riskgine_embed]),
+                    )
                     .await
                 {
                     tracing::warn!("Failed to edit turn embed with Riskgine analysis: {e}");
