@@ -252,7 +252,7 @@ pub async fn claim(
                     .title(title)
                     .description(desc)
                     .footer(serenity::CreateEmbedFooter::new(
-                        "Riskgine v2 (Beta, Experimental)",
+                        "Riskgine v2.1 (Beta, Experimental)",
                     ));
                 if let Err(e) = msg
                     .edit(

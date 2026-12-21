@@ -3,7 +3,7 @@ pub mod dice_lut;
 pub mod eval;
 pub mod search;
 
-pub use board::FastBoard;
+pub use board::{FastBoard, FastTopology};
 pub use dice_lut::win_probability;
 pub use eval::{evaluate_board, EvalResult};
 pub use search::{

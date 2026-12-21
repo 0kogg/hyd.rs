@@ -5,6 +5,40 @@ use risk_core::{
 };
 use risk_map::AdjacencyTable;
 
+/// Immutable integer-indexed map topology built once per map and reused across evaluations.
+#[derive(Clone, Debug)]
+pub struct FastTopology {
+    pub ids: Vec<String>,
+    pub id_to_idx: HashMap<String, usize>,
+    pub adj: Vec<Vec<usize>>,
+}
+
+impl FastTopology {
+    pub fn from_adjacency(adjacency: &AdjacencyTable) -> Self {
+        let mut ids: Vec<String> = adjacency.territory_ids().map(str::to_owned).collect();
+        ids.sort();
+        let mut id_to_idx = HashMap::with_capacity(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            id_to_idx.insert(id.clone(), i);
+        }
+        let mut adj = vec![Vec::new(); ids.len()];
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(nbs) = adjacency.neighbors(id) {
+                for nb in nbs {
+                    if let Some(&j) = id_to_idx.get(nb) {
+                        adj[i].push(j);
+                    }
+                }
+            }
+        }
+        Self {
+            ids,
+            id_to_idx,
+            adj,
+        }
+    }
+}
+
 /// Compact integer-indexed representation of a `Game` for fast Riskgine evaluation.
 #[derive(Clone, Debug)]
 pub struct FastBoard {
@@ -23,22 +57,11 @@ pub struct FastBoard {
 
 impl FastBoard {
     pub fn from_game(game: &Game, adjacency: &AdjacencyTable) -> Self {
-        let mut ids: Vec<String> = adjacency.territory_ids().map(str::to_owned).collect();
-        ids.sort();
-        let mut id_to_idx = HashMap::with_capacity(ids.len());
-        for (i, id) in ids.iter().enumerate() {
-            id_to_idx.insert(id.clone(), i);
-        }
-        let mut adj = vec![Vec::new(); ids.len()];
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(nbs) = adjacency.neighbors(id) {
-                for nb in nbs {
-                    if let Some(&j) = id_to_idx.get(nb) {
-                        adj[i].push(j);
-                    }
-                }
-            }
-        }
+        let topo = FastTopology::from_adjacency(adjacency);
+        Self::from_game_with_topology(game, &topo)
+    }
+
+    pub fn from_game_with_topology(game: &Game, topo: &FastTopology) -> Self {
         let nation_ids: Vec<String> = game
             .nations
             .iter()
@@ -49,11 +72,11 @@ impl FastBoard {
             nation_idx.insert(nid.as_str(), ni);
         }
 
-        let mut owner = vec![None; ids.len()];
-        let mut is_capital = vec![false; ids.len()];
+        let mut owner = vec![None; topo.ids.len()];
+        let mut is_capital = vec![false; topo.ids.len()];
         for c in &game.claims {
             if let (Some(&ti), Some(&ni)) = (
-                id_to_idx.get(&c.territory.identity.raw_value),
+                topo.id_to_idx.get(&c.territory.identity.raw_value),
                 nation_idx.get(c.identifier.id.as_str()),
             ) {
                 owner[ti] = Some(ni);
@@ -62,9 +85,9 @@ impl FastBoard {
         }
 
         let mut board = Self {
-            ids,
-            id_to_idx,
-            adj,
+            ids: topo.ids.clone(),
+            id_to_idx: topo.id_to_idx.clone(),
+            adj: topo.adj.clone(),
             owner,
             is_capital,
             nation_ids,

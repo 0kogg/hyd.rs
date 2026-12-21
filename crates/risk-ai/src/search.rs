@@ -1,10 +1,12 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use risk_core::{Game, GameMode, TerritoryType};
 use risk_map::AdjacencyTable;
 
-use crate::board::FastBoard;
+use crate::board::{FastBoard, FastTopology};
 use crate::eval::evaluate_board;
+
+const BEAM_WIDTH: usize = 12;
 
 /// Chess-style move classification emitted by Riskgine v1.2 (Beta / Experimental).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,54 +89,90 @@ pub struct MoveAnalysis {
 }
 
 /// Scores candidate frontier tiles and returns the top-`k` recommended territory IDs
-/// using a fast greedy EV beam with Campaign-aware exact dice probabilities (zero RNG).
-/// In `Blitzkrieg`, expands the frontier step-by-step to capture profitable snake chains.
+/// using a fast multi-target **beam combo search** (width 12) with Campaign-aware exact
+/// dice probabilities (zero RNG). In `Blitzkrieg`, expands the frontier progressively.
 pub fn recommend_move(
     game: &Game,
     adjacency: &AdjacencyTable,
     nation_id: &str,
     limit: usize,
 ) -> Vec<String> {
+    let topo = FastTopology::from_adjacency(adjacency);
+    let board = FastBoard::from_game_with_topology(game, &topo);
+    let unsupplied = board.unsupplied_tiles(game, adjacency);
+    recommend_move_with_board(game, &board, nation_id, limit, &unsupplied)
+}
+
+fn recommend_move_with_board(
+    game: &Game,
+    board: &FastBoard,
+    nation_id: &str,
+    limit: usize,
+    unsupplied: &BTreeSet<String>,
+) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
     }
-    let board = FastBoard::from_game(game, adjacency);
     let Some(ni) = board.nation_index(nation_id) else {
         return Vec::new();
     };
-    let unsupplied = board.unsupplied_tiles(game, adjacency);
 
     if board.mode == GameMode::Blitzkrieg {
-        // Greedy snake rollout respecting Blitzkrieg progressive adjacency.
-        let mut owned: BTreeSet<usize> = board
+        // Progressive beam search for high-value Blitzkrieg snake chains.
+        let base_owned: BTreeSet<usize> = board
             .owner
             .iter()
             .enumerate()
             .filter_map(|(ti, &o)| (o == Some(ni)).then_some(ti))
             .collect();
-        let mut picked = Vec::new();
-        while picked.len() < limit {
-            let mut best: Option<(f64, usize)> = None;
-            for &ti in &owned {
-                for &nb in &board.adj[ti] {
-                    if owned.contains(&nb) {
-                        continue;
+        let mut beam: Vec<(f64, Vec<usize>, BTreeSet<usize>)> = vec![(0.0, Vec::new(), base_owned)];
+        for _step in 0..limit {
+            let mut next_beam: Vec<(f64, Vec<usize>, BTreeSet<usize>)> = Vec::new();
+            for (score, seq, owned) in &beam {
+                let mut candidates = BTreeSet::new();
+                for &ti in owned {
+                    for &nb in &board.adj[ti] {
+                        if !owned.contains(&nb) {
+                            candidates.insert(nb);
+                        }
                     }
-                    let val = tile_ev(game, &board, ni, nb, &unsupplied);
-                    if best.is_none_or(|(bv, _)| val > bv) {
-                        best = Some((val, nb));
+                }
+                for nb in candidates {
+                    let val = tile_ev(game, board, ni, nb, unsupplied);
+                    let mut nseq = seq.clone();
+                    nseq.push(nb);
+                    let mut nowned = owned.clone();
+                    nowned.insert(nb);
+                    next_beam.push((score + val, nseq, nowned));
+                }
+            }
+            if next_beam.is_empty() {
+                break;
+            }
+            next_beam.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut seen_sets: BTreeSet<Vec<usize>> = BTreeSet::new();
+            let mut deduped = Vec::with_capacity(BEAM_WIDTH);
+            for item in next_beam {
+                let mut key = item.1.clone();
+                key.sort_unstable();
+                if seen_sets.insert(key) {
+                    deduped.push(item);
+                    if deduped.len() >= BEAM_WIDTH {
+                        break;
                     }
                 }
             }
-            let Some((_, next)) = best else {
-                break;
-            };
-            owned.insert(next);
-            picked.push(board.ids[next].clone());
+            beam = deduped;
         }
-        return picked;
+        return beam
+            .into_iter()
+            .next()
+            .map(|(_, seq, _)| seq.into_iter().map(|idx| board.ids[idx].clone()).collect())
+            .unwrap_or_default();
     }
 
+    // Standard / Campaign / Regicide: rank top frontier candidates then pick the best
+    // non-overlapping combination via small beam search (rewards clustering & encirclement).
     let mut scored: Vec<(f64, usize)> = Vec::new();
     let mut seen = vec![false; board.ids.len()];
     for ti in 0..board.ids.len() {
@@ -146,16 +184,58 @@ pub fn recommend_move(
                 continue;
             }
             seen[nb] = true;
-            let ev = tile_ev(game, &board, ni, nb, &unsupplied);
+            let ev = tile_ev(game, board, ni, nb, unsupplied);
             scored.push((ev, nb));
         }
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, idx)| board.ids[idx].clone())
-        .collect()
+    let pool: Vec<(f64, usize)> = scored.into_iter().take(limit.max(6) + 8).collect();
+    if pool.is_empty() {
+        return Vec::new();
+    }
+
+    let mut beam: Vec<(f64, Vec<usize>)> = vec![(0.0, Vec::new())];
+    for _step in 0..limit {
+        let mut next_beam: Vec<(f64, Vec<usize>)> = Vec::new();
+        for (score, seq) in &beam {
+            for &(ev, nb) in &pool {
+                if seq.contains(&nb) {
+                    continue;
+                }
+                // Synergy bonus when two picked tiles are adjacent (stronger frontline / encirclement).
+                let adj_synergy = seq
+                    .iter()
+                    .filter(|&&prev| board.adj[prev].contains(&nb))
+                    .count() as f64
+                    * 0.12;
+                let mut nseq = seq.clone();
+                nseq.push(nb);
+                next_beam.push((score + ev + adj_synergy, nseq));
+            }
+        }
+        if next_beam.is_empty() {
+            break;
+        }
+        next_beam.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut seen_sets: BTreeSet<Vec<usize>> = BTreeSet::new();
+        let mut deduped = Vec::with_capacity(BEAM_WIDTH);
+        for item in next_beam {
+            let mut key = item.1.clone();
+            key.sort_unstable();
+            if seen_sets.insert(key) {
+                deduped.push(item);
+                if deduped.len() >= BEAM_WIDTH {
+                    break;
+                }
+            }
+        }
+        beam = deduped;
+    }
+
+    beam.into_iter()
+        .next()
+        .map(|(_, seq)| seq.into_iter().map(|idx| board.ids[idx].clone()).collect())
+        .unwrap_or_default()
 }
 
 fn tile_ev(
@@ -214,10 +294,22 @@ pub fn analyze_transition(
     actor_nation_id: &str,
     display_label: &str,
 ) -> MoveAnalysis {
-    let before_board = FastBoard::from_game(before, adjacency);
-    let after_board = FastBoard::from_game(after, adjacency);
+    let topo = FastTopology::from_adjacency(adjacency);
+    let before_board = FastBoard::from_game_with_topology(before, &topo);
+    let after_board = FastBoard::from_game_with_topology(after, &topo);
     let before_eval = evaluate_board(&before_board, before, adjacency);
     let after_eval = evaluate_board(&after_board, after, adjacency);
+
+    // Lightweight Zobrist transposition cache for simulated candidate boards.
+    let mut tt: HashMap<u64, f32> = HashMap::new();
+    tt.insert(
+        before_board.hash,
+        before_eval.score_for(&before_board, actor_nation_id),
+    );
+    tt.insert(
+        after_board.hash,
+        after_eval.score_for(&after_board, actor_nation_id),
+    );
 
     let b_score = before_eval.score_for(&before_board, actor_nation_id);
     let a_score = after_eval.score_for(&after_board, actor_nation_id);
@@ -225,19 +317,28 @@ pub fn analyze_transition(
     let a_prob = after_eval.win_prob_for(&after_board, actor_nation_id);
     let eval_delta = a_score - b_score;
 
+    let b_unsup_all = before_board.unsupplied_tiles(before, adjacency);
     let allowed = before
         .allowed_claim_amount(actor_nation_id, adjacency)
         .min(6) as usize;
-    let suggested_targets = recommend_move(before, adjacency, actor_nation_id, allowed);
+    let suggested_targets = recommend_move_with_board(
+        before,
+        &before_board,
+        actor_nation_id,
+        allowed,
+        &b_unsup_all,
+    );
 
     // Build expected-value reference board from Riskgine's best candidate move so grading
     // catches missed opportunities even when `eval_delta > 0`.
     let best_expected_delta = expected_delta_for_targets(
         before,
         &before_board,
+        &topo,
         adjacency,
         actor_nation_id,
         &suggested_targets,
+        &mut tt,
     );
     let ev_loss = (best_expected_delta - eval_delta).max(0.0);
 
@@ -367,9 +468,11 @@ pub fn analyze_transition(
 fn expected_delta_for_targets(
     before: &Game,
     before_board: &FastBoard,
+    topo: &FastTopology,
     adjacency: &AdjacencyTable,
     nation_id: &str,
     targets: &[String],
+    tt: &mut HashMap<u64, f32>,
 ) -> f32 {
     if targets.is_empty() {
         return 0.0;
@@ -404,11 +507,14 @@ fn expected_delta_for_targets(
         }
     }
 
-    let sim_board = FastBoard::from_game(&sim_game, adjacency);
-    let before_eval = evaluate_board(before_board, before, adjacency);
-    let sim_eval = evaluate_board(&sim_board, &sim_game, adjacency);
-    let raw_best =
-        sim_eval.score_for(&sim_board, nation_id) - before_eval.score_for(before_board, nation_id);
+    let sim_board = FastBoard::from_game_with_topology(&sim_game, topo);
+    let sim_score = *tt.entry(sim_board.hash).or_insert_with(|| {
+        evaluate_board(&sim_board, &sim_game, adjacency).score_for(&sim_board, nation_id)
+    });
+    let before_score = *tt.entry(before_board.hash).or_insert_with(|| {
+        evaluate_board(before_board, before, adjacency).score_for(before_board, nation_id)
+    });
+    let raw_best = sim_score - before_score;
 
     // Slight blend with probability-weighted count so risky <50% snipes still credit EV.
     raw_best.max(total_prob_weight as f32 * 0.9)
