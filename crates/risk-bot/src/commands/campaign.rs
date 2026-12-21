@@ -17,7 +17,7 @@ use risk_service::{build_turn_embed, DEFAULT_BORDER_RGB};
 use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, format_player_bold, send_public_followup,
-    send_public_followup_returning, spawn_riskgine_card_edit, turn_spec_to_embed,
+    send_public_followup_returning, spawn_riskgine_campaign_card_edit, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -722,7 +722,7 @@ pub async fn build(
     .await?;
     if analysis_on {
         if let Some(msg) = sent_msg {
-            spawn_riskgine_card_edit(
+            spawn_riskgine_campaign_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
                 base_embed,
@@ -883,7 +883,7 @@ pub async fn strike(
     .await?;
     if analysis_on {
         if let Some(msg) = sent_msg {
-            spawn_riskgine_card_edit(
+            spawn_riskgine_campaign_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
                 base_embed,
@@ -1017,7 +1017,7 @@ pub async fn research(
     .await?;
     if analysis_on {
         if let Some(msg) = sent_msg {
-            spawn_riskgine_card_edit(
+            spawn_riskgine_campaign_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
                 base_embed,
@@ -1196,7 +1196,7 @@ pub async fn nuke(
     .await?;
     if analysis_on {
         if let Some(msg) = sent_msg {
-            spawn_riskgine_card_edit(
+            spawn_riskgine_campaign_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
                 base_embed,

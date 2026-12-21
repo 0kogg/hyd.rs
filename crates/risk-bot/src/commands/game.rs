@@ -221,6 +221,19 @@ pub async fn claim(
     if analysis_enabled && before_game.phase == GamePhase::Active && game.phase == GamePhase::Active
     {
         if let Some(msg) = sent_msg {
+            let mut attempted: Vec<String> = Vec::with_capacity(
+                claim_ev.free_claims.len()
+                    + claim_ev.won_claims.len()
+                    + claim_ev.defended_claims.len(),
+            );
+            for c in claim_ev
+                .free_claims
+                .iter()
+                .chain(claim_ev.won_claims.iter())
+                .chain(claim_ev.defended_claims.iter())
+            {
+                attempted.push(c.territory.identity.raw_value.clone());
+            }
             spawn_riskgine_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
@@ -231,6 +244,7 @@ pub async fn claim(
                 bundle.adjacency.clone(),
                 nation_id,
                 actor_display,
+                Some(attempted),
             );
         }
     }

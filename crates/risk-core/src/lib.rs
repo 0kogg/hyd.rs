@@ -1350,7 +1350,10 @@ mod tests {
                 &mut rng,
             )
             .unwrap_err();
-        assert!(err.to_string().contains("allies"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("allies"),
+            "unexpected error: {err}"
+        );
 
         // Alice CAN claim N1 through Bob's connected territories.
         game.claim(

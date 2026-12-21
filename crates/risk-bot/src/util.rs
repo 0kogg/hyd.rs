@@ -333,7 +333,7 @@ pub async fn send_public_followup_with_components(
     Ok(Some(sent))
 }
 
-/// Builds the dedicated color-coded Riskgine v3 evaluation card embed.
+/// Builds the dedicated color-coded Riskgine v5 evaluation card embed.
 pub fn build_riskgine_embed(analysis: &risk_ai::MoveAnalysis) -> serenity::CreateEmbed {
     let color = match analysis.grade {
         risk_ai::MoveGrade::Brilliant => 0x26C6DA,
@@ -343,13 +343,25 @@ pub fn build_riskgine_embed(analysis: &risk_ai::MoveAnalysis) -> serenity::Creat
         risk_ai::MoveGrade::Blunder => 0xE53935,
     };
     let pct = (analysis.after_win_prob * 100.0).round().clamp(0.0, 100.0) as i32;
+    let shown_ev = if analysis.has_luck {
+        analysis.decision_ev
+    } else {
+        analysis.eval_delta
+    };
     let title = format!(
-        "{} · {:+.1} · {}% win",
+        "{} · {:+.1} EV · {}% est. win",
         analysis.grade.label(),
-        analysis.eval_delta,
+        shown_ev,
         pct
     );
     let mut desc = analysis.commentary.clone();
+    if analysis.has_luck {
+        let mut metrics = format!("Accuracy: {:.0}%", analysis.accuracy_pct);
+        if analysis.luck.abs() >= 0.4 {
+            metrics.push_str(&format!(" · Luck: {:+.1}", analysis.luck));
+        }
+        desc.push_str(&format!("\n{metrics}"));
+    }
     if !analysis.tags.is_empty() {
         desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
     }
@@ -358,14 +370,58 @@ pub fn build_riskgine_embed(analysis: &risk_ai::MoveAnalysis) -> serenity::Creat
         .title(title)
         .description(desc)
         .footer(serenity::CreateEmbedFooter::new(
-            "Riskgine v4 (Beta, Experimental)",
+            "Riskgine v5 (Beta, Experimental)",
         ))
 }
 
-/// Runs Riskgine v4 evaluation in the background and edits the sent turn message in place
-/// to attach the clean 2nd Riskgine card (zero extra messages, zero delay on the move).
+/// Runs Riskgine v5 evaluation in the background for `/claim` turns (with exact attempted targets
+/// so decision EV and dice luck are separated cleanly).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_riskgine_card_edit(
+    http: std::sync::Arc<serenity::Http>,
+    mut msg: serenity::Message,
+    base_embed: serenity::CreateEmbed,
+    before_game: risk_core::Game,
+    after_game: risk_core::Game,
+    topo: std::sync::Arc<risk_ai::FastTopology>,
+    adj: risk_map::AdjacencyTable,
+    nation_id: String,
+    actor_label: String,
+    attempted_targets: Option<Vec<String>>,
+) {
+    tokio::spawn(async move {
+        let Ok(analysis) = tokio::task::spawn_blocking(move || {
+            risk_ai::analyze_transition_with_attempts(
+                &before_game,
+                &after_game,
+                &topo,
+                &adj,
+                &nation_id,
+                &actor_label,
+                attempted_targets.as_deref(),
+            )
+        })
+        .await
+        else {
+            return;
+        };
+        let riskgine_embed = build_riskgine_embed(&analysis);
+        if let Err(e) = msg
+            .edit(
+                &http,
+                serenity::EditMessage::new().embeds(vec![base_embed, riskgine_embed]),
+            )
+            .await
+        {
+            tracing::warn!("Failed to edit embed with Riskgine analysis: {e}");
+        }
+    });
+}
+
+/// Runs Riskgine v5 evaluation for non-`/claim` Campaign actions (`/build`, `/research`,
+/// `/strike`, `/nuke`) without comparing them against `/claim` targets.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_riskgine_campaign_card_edit(
     http: std::sync::Arc<serenity::Http>,
     mut msg: serenity::Message,
     base_embed: serenity::CreateEmbed,
@@ -378,7 +434,7 @@ pub fn spawn_riskgine_card_edit(
 ) {
     tokio::spawn(async move {
         let Ok(analysis) = tokio::task::spawn_blocking(move || {
-            risk_ai::analyze_transition_with_topology(
+            risk_ai::analyze_campaign_action_with_topology(
                 &before_game,
                 &after_game,
                 &topo,
@@ -399,7 +455,7 @@ pub fn spawn_riskgine_card_edit(
             )
             .await
         {
-            tracing::warn!("Failed to edit embed with Riskgine analysis: {e}");
+            tracing::warn!("Failed to edit embed with Riskgine Campaign analysis: {e}");
         }
     });
 }

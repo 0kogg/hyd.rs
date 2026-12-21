@@ -323,7 +323,7 @@ pub async fn build_turn_payload(
         .description(desc)
         .image(format!("attachment://{filename}"))
         .footer(serenity::CreateEmbedFooter::new(format!(
-            "Replay ID: {} · Riskgine v3 (Beta, Experimental)",
+            "Replay ID: {} · Riskgine v5 (Beta, Experimental)",
             replay.id
         )));
     let rows = replay_scrubber_buttons(gid, &replay.id, idx, max_turn);

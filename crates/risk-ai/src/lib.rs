@@ -4,19 +4,21 @@ pub mod eval;
 pub mod mcts;
 pub mod search;
 
-pub use board::{tt_get, tt_insert, FastBoard, FastTopology};
+pub use board::{splitmix64, EvalKey, FastBoard, FastTopology, EVALUATOR_VERSION};
 pub use dice_lut::win_probability;
 pub use eval::{
-    evaluate_board, evaluate_board_with_weights, evaluate_fast_board, EvalResult, EvalWeights,
+    evaluate_board, evaluate_board_with_weights, evaluate_fast_board, score_nation_core,
+    EvalResult, EvalWeights,
 };
 pub use mcts::{
     search_best_move_mcts, search_best_move_mcts_with_topology, solve_endgame_if_small, MctsConfig,
     MctsResult,
 };
 pub use search::{
-    accuracy_from_avg_loss, analyze_transition, analyze_transition_with_topology,
-    enemy_best_response_loss, format_eval_badge, format_win_bar, recommend_move,
-    recommend_move_with_board, MoveAnalysis, MoveGrade,
+    accuracy_from_avg_loss, analyze_campaign_action_with_topology, analyze_transition,
+    analyze_transition_with_attempts, analyze_transition_with_topology, enemy_best_response_loss,
+    exact_expected_delta_for_targets, format_eval_badge, format_win_bar, recommend_move,
+    recommend_move_beam_all, recommend_move_with_board, MoveAnalysis, MoveGrade,
 };
 
 #[cfg(test)]
@@ -193,7 +195,7 @@ mod tests {
 
         // Supply cut detection: capturing B disconnects C from D (capital).
         let fb = FastBoard::from_game(&game, &adj);
-        let idx_c = fb.id_to_idx["C"];
+        let idx_c = fb.id_to_idx()["C"];
         assert_eq!(fb.supply_cut_count(idx_c), 1);
 
         // Win bar formatting produces exact width.
@@ -219,5 +221,117 @@ mod tests {
         );
         assert!(mcts.iterations >= 1);
         assert!(!mcts.best_targets.is_empty());
+    }
+
+    #[test]
+    fn v5_correctness_eval_key_apply_undo_tarjan_and_allies() {
+        let vertices = ["A", "B", "C", "D", "E"]
+            .into_iter()
+            .map(|id| Territory {
+                id: id.to_owned(),
+                nuclei: vec![],
+            })
+            .collect();
+        let edges = [("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")]
+            .into_iter()
+            .map(|(a, b)| Border {
+                from: a.to_owned(),
+                to: b.to_owned(),
+            })
+            .collect();
+        let adj = AdjacencyTable::from_map(&RkmMap {
+            codename: "v5-test".to_owned(),
+            display_name: "V5 Test".to_owned(),
+            author: "test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        });
+
+        let mut game = Game::new(
+            "g-v5",
+            GameMode::Conquest,
+            GameConstants::default(),
+            risk_core::palette_preset(None),
+            vec![risk_core::LegacyFeatureFlag {
+                feature: risk_core::Feature::Alliances,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let pal = game.palette.clone();
+        game.map_codename = "v5-test".to_owned();
+        game.add_player("p1", "Alice").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Bob").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        game.add_player("p3", "Charlie").unwrap();
+        game.create_nation(&pal.sorted_color_set[2], "p3").unwrap();
+        let n1 = game.nations[0].identifier.id.clone();
+        let n2 = game.nations[1].identifier.id.clone();
+        let n3 = game.nations[2].identifier.id.clone();
+
+        game.claims = vec![
+            claim(&n1, "A", TerritoryType::Capital),
+            claim(&n2, "B", TerritoryType::Capital),
+            claim(&n2, "C", TerritoryType::Plain),
+            claim(&n3, "D", TerritoryType::Plain),
+            claim(&n3, "E", TerritoryType::Capital),
+        ];
+        game.phase = GamePhase::Active;
+        // Alice and Bob are mutual allies -> Alice can transit B,C to hit D, never B or C.
+        game.ally(&n1, &n2).unwrap();
+        game.ally(&n2, &n1).unwrap();
+
+        let mut fb = FastBoard::from_game(&game, &adj);
+        let idx_b = fb.id_to_idx()["B"];
+        let idx_c = fb.id_to_idx()["C"];
+        let idx_d = fb.id_to_idx()["D"];
+
+        // EvalKey isolates perspective.
+        assert_ne!(fb.eval_key(0), fb.eval_key(1));
+
+        // Legal frontier respects mutual alliance + Allied Right of Passage.
+        let frontier = fb.legal_frontier(0);
+        assert!(frontier.contains(&idx_d));
+        assert!(!frontier.contains(&idx_b));
+        assert!(!frontier.contains(&idx_c));
+        assert_eq!(fb.attack_win_prob(0, idx_b), 0.0);
+
+        // apply_claim / undo_claim restores exact state and Zobrist hash.
+        let orig_hash = fb.hash;
+        let orig_owner = fb.owner.clone();
+        let orig_caps = fb.is_capital.clone();
+        let mut undo = Vec::new();
+        fb.apply_capture_with_rules(idx_d, 0, &mut undo);
+        assert_ne!(fb.hash, orig_hash);
+        fb.rollback_to(&mut undo, 0);
+        assert_eq!(fb.hash, orig_hash);
+        assert_eq!(fb.owner, orig_owner);
+        assert_eq!(fb.is_capital, orig_caps);
+
+        // Fast and full evaluators agree exactly on non-Campaign boards.
+        let full = evaluate_board(&fb, &game, &adj).score_for(&fb, &n1);
+        let fast = evaluate_fast_board(&fb, &EvalWeights::default(), 0);
+        assert!((full - fast).abs() < 1e-4, "full={full} vs fast={fast}");
+
+        // Tarjan articulation point finds D when Charlie holds C-D-E.
+        let mut fb_ap = fb.clone();
+        fb_ap.apply_claim(idx_c, Some(2), false);
+        let ap = fb_ap.articulation_points(2);
+        assert!(ap[idx_d]);
+
+        // Unbiased SplitMix64 RNG produces distinct values starting from small/zero seeds.
+        assert_ne!(splitmix64(0), splitmix64(1));
+        assert_ne!(splitmix64(1), splitmix64(2));
+
+        // Campaign side-action analysis never suggests /claim targets or missed captures.
+        let topo = FastTopology::from_adjacency(&adj);
+        let camp = analyze_campaign_action_with_topology(&game, &game, &topo, &adj, &n1, "Alice");
+        assert!(camp.suggested_targets.is_empty());
+        assert!(!camp.commentary.contains("Best line:"));
+        assert!(!camp.tags.contains(&"Missed high-odds capture"));
     }
 }

@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use risk_core::{Game, GameMode};
+use risk_core::Game;
 use risk_map::AdjacencyTable;
 
-use crate::board::{tt_get, tt_insert, FastBoard, FastTopology};
+use crate::board::{splitmix64, EvalKey, FastBoard, FastTopology};
 use crate::eval::{evaluate_board, evaluate_fast_board, EvalWeights};
-use crate::search::recommend_move_with_board;
+use crate::search::{exact_expected_delta_for_targets, recommend_move_beam_all, tile_ev};
 
 /// Configuration for clone-free multi-turn Expectimax/MCTS lookahead with quiescence extension.
 #[derive(Clone, Copy, Debug)]
@@ -38,77 +39,105 @@ pub struct MctsResult {
     pub extended_quiescence: bool,
 }
 
-/// Lightweight deterministic xorshift64 RNG (zero extra dependencies inside rollouts).
+/// Unbiased SplitMix64 PRNG (handles zero seed safely with full 64-bit avalanche).
 struct FastRng(u64);
 
 impl FastRng {
+    #[inline]
     fn next_u64(&mut self) -> u64 {
-        let mut x = self.0.max(0x9e37_79b9_7f4a_7c15);
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
+        let z = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.0 = z;
+        splitmix64(z)
     }
 
+    #[inline]
     fn next_f64(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
     }
 }
 
-/// Small-endgame exact solver: when `<= 8` contested frontier tiles exist, returns the exact
-/// probability-weighted best move without Monte Carlo noise.
+/// True exact small-endgame Expectimax solver: when `<= 6` legal frontier tiles exist,
+/// enumerates every non-empty subset up to `limit` and evaluates exact probability-weighted
+/// EV over all 2^k dice outcome branches (zero Monte Carlo noise).
 pub fn solve_endgame_if_small(
     board: &FastBoard,
     nation_idx: usize,
     limit: usize,
 ) -> Option<Vec<String>> {
-    let mut frontier = Vec::new();
-    let mut seen = vec![false; board.ids.len()];
-    for ti in 0..board.ids.len() {
-        if board.owner[ti] != Some(nation_idx) {
-            continue;
-        }
-        for &nb in &board.adj[ti] {
-            if !seen[nb] && board.owner[nb] != Some(nation_idx) {
-                seen[nb] = true;
-                frontier.push(nb);
-            }
-        }
-    }
-    if frontier.is_empty() || frontier.len() > 8 {
+    if limit == 0 {
         return None;
     }
-    let mut scored: Vec<(f64, usize)> = frontier
-        .into_iter()
-        .map(|ti| {
-            let p = board.attack_win_prob(nation_idx, ti);
-            let mut val = if board.owner[ti].is_none() { 1.3 } else { 1.7 };
-            if board.is_capital[ti] {
-                val += if board.mode == GameMode::Regicide {
-                    12.0
+    let frontier = board.legal_frontier(nation_idx);
+    if frontier.is_empty() || frontier.len() > 6 {
+        return None;
+    }
+    let weights = EvalWeights::default();
+    let f = frontier.len();
+    let take_k = limit.min(f);
+    let mut best_ev = f32::NEG_INFINITY;
+    let mut best_subset: Vec<usize> = Vec::new();
+    let mut work = board.clone();
+    let mut undo_stack = Vec::with_capacity(f + 4);
+    let mut tt: HashMap<EvalKey, f32> = HashMap::new();
+    let base_score = evaluate_fast_board(board, &weights, nation_idx);
+
+    for mask in 1usize..(1usize << f) {
+        if mask.count_ones() as usize != take_k {
+            continue;
+        }
+        let mut chosen: Vec<(usize, f64)> = Vec::with_capacity(take_k);
+        for (bit, &ti) in frontier.iter().enumerate() {
+            if (mask >> bit) & 1 == 1 {
+                let p = board.attack_win_prob(nation_idx, ti);
+                chosen.push((ti, p));
+            }
+        }
+        let mut ev = 0.0f64;
+        for out_mask in 0usize..(1usize << chosen.len()) {
+            let mut bprob = 1.0f64;
+            for (bit, &(_, p)) in chosen.iter().enumerate() {
+                bprob *= if (out_mask >> bit) & 1 == 1 {
+                    p
                 } else {
-                    2.6
+                    1.0 - p
                 };
             }
-            (p * val, ti)
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if bprob < 1e-9 {
+                continue;
+            }
+            let mark = undo_stack.len();
+            for (bit, &(ti, _)) in chosen.iter().enumerate() {
+                if (out_mask >> bit) & 1 == 1 {
+                    work.apply_capture_with_rules(ti, nation_idx, &mut undo_stack);
+                }
+            }
+            let key = work.eval_key(nation_idx);
+            let s = *tt
+                .entry(key)
+                .or_insert_with(|| evaluate_fast_board(&work, &weights, nation_idx));
+            ev += bprob * (s - base_score) as f64;
+            work.rollback_to(&mut undo_stack, mark);
+        }
+        if (ev as f32) > best_ev {
+            best_ev = ev as f32;
+            best_subset = chosen.into_iter().map(|(ti, _)| ti).collect();
+        }
+    }
+
+    if best_subset.is_empty() {
+        return None;
+    }
     Some(
-        scored
+        best_subset
             .into_iter()
-            .take(limit)
-            .map(|(_, ti)| board.ids[ti].clone())
+            .map(|ti| board.ids()[ti].clone())
             .collect(),
     )
 }
 
-/// Clone-free multi-turn Expectimax/MCTS search over top beam candidate plans.
-///
-/// Uses in-place `FastBoard::apply_claim` / `undo_claim` (10-50x faster than cloning `Game`),
-/// O(1) precomputed `dice_lut`, process-wide bounded Zobrist TT, small-endgame exact solving,
-/// and Stockfish-style quiescence extension on tactically volatile boards.
+/// Clone-free hybrid Expectimax/MCTS search over multiple beam candidate plans (including
+/// multiple Blitzkrieg snakes), using collision-safe per-search `EvalKey` caching, legal
+/// alliance-aware multiplayer rollouts (70/20/10 ranked policy), and an absolute deadline.
 pub fn search_best_move_mcts(
     game: &Game,
     adjacency: &AdjacencyTable,
@@ -128,6 +157,7 @@ pub fn search_best_move_mcts_with_topology(
     limit: usize,
     cfg: MctsConfig,
 ) -> MctsResult {
+    let start = Instant::now();
     if limit == 0 {
         return MctsResult {
             best_targets: Vec::new(),
@@ -137,7 +167,7 @@ pub fn search_best_move_mcts_with_topology(
             extended_quiescence: false,
         };
     }
-    let root_board = FastBoard::from_game_with_topology(game, topo);
+    let root_board = FastBoard::from_game_with_arc(game, Arc::new(topo.clone()));
     let Some(root_ni) = root_board.nation_index(nation_id) else {
         return MctsResult {
             best_targets: Vec::new(),
@@ -148,7 +178,7 @@ pub fn search_best_move_mcts_with_topology(
         };
     };
 
-    // Fast path: solve tiny contested endgames directly.
+    // Fast path: exact Expectimax solve for small contested endgames.
     if let Some(exact) = solve_endgame_if_small(&root_board, root_ni, limit) {
         let score = evaluate_board(&root_board, game, adjacency).score_for(&root_board, nation_id);
         return MctsResult {
@@ -172,7 +202,7 @@ pub fn search_best_move_mcts_with_topology(
         };
     }
 
-    // Quiescence extension: double search budget on chaotic/tactical positions.
+    // Quiescence extension: give volatile boards (exposed capital / live Nuclear Silo) more time.
     let extended_quiescence = root_board.is_tactical_position(game);
     let effective_budget = if extended_quiescence {
         cfg.budget_ms.saturating_mul(2)
@@ -189,12 +219,13 @@ pub fn search_best_move_mcts_with_topology(
     } else {
         cfg.rollout_plies
     };
+    let deadline = Duration::from_millis(effective_budget);
 
     let candidate_indices: Vec<Vec<usize>> = candidates
         .iter()
         .map(|list| {
             list.iter()
-                .filter_map(|tid| root_board.id_to_idx.get(tid).copied())
+                .filter_map(|tid| root_board.id_to_idx().get(tid).copied())
                 .collect()
         })
         .collect();
@@ -203,101 +234,102 @@ pub fn search_best_move_mcts_with_topology(
     let n_arms = candidate_indices.len();
     let mut visits = vec![0usize; n_arms];
     let mut value_sum = vec![0.0f32; n_arms];
-    let mut local_tt: HashMap<u64, f32> = HashMap::with_capacity(256);
+    let mut local_tt: HashMap<EvalKey, f32> = HashMap::with_capacity(256);
     let mut tt_hits = 0usize;
-    let mut rng = FastRng(root_board.hash ^ 0x517c_c1b7_2722_0a95);
-    let start = Instant::now();
-    let deadline = Duration::from_millis(effective_budget);
+    let mut rng = FastRng(root_board.hash ^ root_board.rules_hash ^ 0x517c_c1b7_2722_0a95);
     let mut iters = 0usize;
     let mut work_board = root_board.clone();
     let mut undo_stack: Vec<(usize, Option<usize>, bool)> = Vec::with_capacity(64);
     let num_nations = root_board.nation_ids.len();
 
-    while iters < effective_max_iters && (iters < n_arms || start.elapsed() < deadline) {
-        let arm = if iters < n_arms {
-            iters
-        } else {
-            let log_t = (iters as f32).ln().max(1.0);
-            let mut best_arm = 0usize;
-            let mut best_ucb = f32::NEG_INFINITY;
-            for i in 0..n_arms {
-                let v = visits[i].max(1) as f32;
-                let mean = value_sum[i] / v;
-                let ucb = mean + cfg.exploration * (log_t / v).sqrt();
-                if ucb > best_ucb {
-                    best_ucb = ucb;
-                    best_arm = i;
-                }
-            }
-            best_arm
-        };
+    let base_score = evaluate_fast_board(&root_board, &weights, root_ni);
+    local_tt.insert(root_board.eval_key(root_ni), base_score);
 
-        undo_stack.clear();
-        for &ti in &candidate_indices[arm] {
-            let p = work_board.attack_win_prob(root_ni, ti);
-            if rng.next_f64() < p {
-                let prev = work_board.apply_claim(ti, Some(root_ni), false);
-                undo_stack.push((ti, prev.0, prev.1));
+    // Seed each arm with its analytical root Expectimax delta (same scale as rollout deltas).
+    if n_arms == 1 || start.elapsed() < deadline {
+        for (i, list) in candidates.iter().enumerate() {
+            let root_ev = exact_expected_delta_for_targets(
+                game,
+                &root_board,
+                root_ni,
+                list,
+                &unsupplied,
+                &weights,
+                &mut local_tt,
+            );
+            value_sum[i] += root_ev;
+            visits[i] += 1;
+        }
+    }
+
+    while iters < effective_max_iters && start.elapsed() < deadline {
+        let log_t = ((iters + n_arms) as f32).ln().max(1.0);
+        let mut best_arm = 0usize;
+        let mut best_ucb = f32::NEG_INFINITY;
+        for i in 0..n_arms {
+            let v = visits[i].max(1) as f32;
+            let mean = value_sum[i] / v;
+            let ucb = mean + cfg.exploration * (log_t / v).sqrt();
+            if ucb > best_ucb {
+                best_ucb = ucb;
+                best_arm = i;
             }
         }
 
-        // Fast clone-free multi-ply rollouts.
+        let mark = undo_stack.len();
+        for &ti in &candidate_indices[best_arm] {
+            let p = work_board.attack_win_prob_with_game(game, root_ni, ti, &unsupplied);
+            if p > 0.0 && rng.next_f64() < p {
+                work_board.apply_capture_with_rules(ti, root_ni, &mut undo_stack);
+            }
+        }
+
+        // Legal, ranked policy-based multiplayer rollouts (70% #1 / 20% #2 / 10% #3-#4).
         for active_cursor in 1..=effective_plies {
             if num_nations < 2 {
                 break;
             }
             let actor_idx = (root_ni + active_cursor) % num_nations;
-            let owned = work_board.territory_count(actor_idx);
-            if owned == 0 {
+            let step_cap = work_board.claim_allowance(actor_idx).min(4);
+            if step_cap == 0 {
                 continue;
             }
-            let step_cap = (work_board.constants.initial_claim_amount as usize
-                + owned / work_board.constants.claim_increase_threshold.max(1) as usize)
-                .min(4);
-            let mut picked = 0usize;
-            for ti in 0..work_board.ids.len() {
-                if picked >= step_cap {
+            for _s in 0..step_cap {
+                let mut frontier = work_board.legal_frontier(actor_idx);
+                if frontier.is_empty() {
                     break;
                 }
-                if work_board.owner[ti] == Some(actor_idx) {
-                    continue;
-                }
-                let touches = work_board.adj[ti]
-                    .iter()
-                    .any(|&nb| work_board.owner[nb] == Some(actor_idx));
-                if !touches {
-                    continue;
-                }
-                let p = work_board.attack_win_prob(actor_idx, ti);
-                if p >= 0.45 && rng.next_f64() < p {
-                    let prev = work_board.apply_claim(ti, Some(actor_idx), false);
-                    undo_stack.push((ti, prev.0, prev.1));
-                    picked += 1;
+                let mut ranked: Vec<(f64, usize)> = frontier
+                    .drain(..)
+                    .map(|ti| {
+                        let score = tile_ev(game, &work_board, actor_idx, ti, &unsupplied, &[]);
+                        (score, ti)
+                    })
+                    .collect();
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let pick_idx = sample_policy_rank(ranked.len(), &mut rng);
+                let ti = ranked[pick_idx].1;
+                let p = work_board.attack_win_prob_with_game(game, actor_idx, ti, &unsupplied);
+                if p > 0.0 && rng.next_f64() < p {
+                    work_board.apply_capture_with_rules(ti, actor_idx, &mut undo_stack);
                 }
             }
         }
 
-        let score = if let Some(&cached) = local_tt.get(&work_board.hash) {
+        let key = work_board.eval_key(root_ni);
+        let abs_score = if let Some(&cached) = local_tt.get(&key) {
             tt_hits += 1;
-            cached
-        } else if let Some(cached) = tt_get(work_board.hash) {
-            tt_hits += 1;
-            local_tt.insert(work_board.hash, cached);
             cached
         } else {
             let val = evaluate_fast_board(&work_board, &weights, root_ni);
-            local_tt.insert(work_board.hash, val);
-            tt_insert(work_board.hash, val);
+            local_tt.insert(key, val);
             val
         };
 
-        // Roll back in reverse order in O(changes).
-        while let Some((ti, prev_owner, prev_cap)) = undo_stack.pop() {
-            work_board.undo_claim(ti, prev_owner, prev_cap);
-        }
+        work_board.rollback_to(&mut undo_stack, mark);
 
-        visits[arm] += 1;
-        value_sum[arm] += score;
+        visits[best_arm] += 1;
+        value_sum[best_arm] += abs_score - base_score;
         iters += 1;
     }
 
@@ -317,9 +349,27 @@ pub fn search_best_move_mcts_with_topology(
     MctsResult {
         best_targets: candidates[best_arm].clone(),
         expected_score: best_mean,
-        iterations: iters,
+        iterations: iters.max(1),
         tt_hits,
         extended_quiescence,
+    }
+}
+
+/// 70% #1 / 20% #2 / 10% #3-#4 rollout policy sampling.
+#[inline]
+fn sample_policy_rank(len: usize, rng: &mut FastRng) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let r = rng.next_f64();
+    if r < 0.70 {
+        0
+    } else if r < 0.90 {
+        1
+    } else if len >= 4 {
+        2 + ((rng.next_u64() as usize) % 2)
+    } else {
+        len - 1
     }
 }
 
@@ -330,41 +380,27 @@ fn build_root_candidates(
     limit: usize,
     unsupplied: &BTreeSet<String>,
 ) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    let top = recommend_move_with_board(game, board, nation_id, limit, unsupplied);
-    if !top.is_empty() {
-        out.push(top);
+    // Always generate multiple distinct beam plans (including diverse Blitzkrieg snakes!).
+    let mut out = recommend_move_beam_all(game, board, nation_id, limit, unsupplied, 6);
+    if out.is_empty() {
+        return out;
     }
-    if board.mode == GameMode::Blitzkrieg {
+    if board.mode == risk_core::GameMode::Blitzkrieg {
         return out;
     }
     let Some(ni) = board.nation_index(nation_id) else {
         return out;
     };
-    let mut frontier: Vec<(f64, usize)> = Vec::new();
-    let mut seen = vec![false; board.ids.len()];
-    for ti in 0..board.ids.len() {
-        if board.owner[ti] != Some(ni) {
-            continue;
-        }
-        for &nb in &board.adj[ti] {
-            if !seen[nb] && board.owner[nb] != Some(ni) {
-                seen[nb] = true;
-                let p = board.attack_win_prob_with_game(game, ni, nb, unsupplied);
-                let base = if board.owner[nb].is_none() {
-                    1.35
-                } else {
-                    1.65
-                };
-                frontier.push((base * p, nb));
-            }
-        }
-    }
-    frontier.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let pool: Vec<String> = frontier
+    let frontier = board.legal_frontier(ni);
+    let mut scored: Vec<(f64, usize)> = frontier
+        .into_iter()
+        .map(|nb| (tile_ev(game, board, ni, nb, unsupplied, &[]), nb))
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let pool: Vec<String> = scored
         .into_iter()
         .take(limit + 4)
-        .map(|(_, i)| board.ids[i].clone())
+        .map(|(_, i)| board.ids()[i].clone())
         .collect();
     if pool.len() > limit {
         for skip_idx in 0..limit.min(3) {

@@ -287,7 +287,7 @@ fn main() {
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "Riskgine v3 bench: {iterations} full analyses on 100-tile grid in {elapsed_ms:.2} ms ({:.2} ms/move)",
+        "Riskgine v5 bench: {iterations} full analyses on 100-tile grid in {elapsed_ms:.2} ms ({:.2} ms/move)",
         elapsed_ms / iterations as f64
     );
     let mcts = search_best_move_mcts(&game, &adj, &n1, 4, MctsConfig::default());
