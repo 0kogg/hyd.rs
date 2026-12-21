@@ -11,6 +11,12 @@ Slash commands for returning later (within 7 days):
 - `/replays`: lists recent finished matches in the server (map, mode, winner, turns, date).
 - `/replay [match]`: opens the interactive replay + analysis viewer for a past match.
 
+### Opt-In Realtime Analysis (`Feature::Analysis`)
+Enableable in `/create features:` (off by default, works in both standalone modes and `Campaign`):
+- **Game comes first:** Every move commits, saves, and posts the normal turn embed immediately with zero delay.
+- **Async commentary follow-up:** After the turn message is sent, Riskgine evaluates the before/after state in the background and posts a short playful reaction using `Nickname (@username)` (e.g. `"Oh, that's a blunder from Nick (@user)!"`, `"Brilliant move from Nick (@user)!"`, `"Inaccuracy from Nick (@user)."`).
+- **Fairness in Campaign:** Public realtime analysis only evaluates public board state (territories, supply lines, visible buildings/settlements, economy estimates) and never leaks hidden spy operations or private intel.
+
 ## 2. Compact 7-Day Match Replays
 Store action deltas instead of full board snapshots per turn:
 - **Header (~300-600 bytes):** map codename, game mode, feature flags, constants, player IDs/names, palette preset, initial turn order.
@@ -39,5 +45,8 @@ Pure Rust library crate inside the `hyd.rs` workspace (zero Discord dependencies
 ## 4. Build Order
 1. **7-day replays + `/replays` + `/replay` viewer** (compact log, TTL cleanup, interactive scrubber).
 2. **`crates/risk-ai` Phase 1:** `FastBoard`, Zobrist hash, exact dice LUT, classical eval, beam move gen, and CLI benchmark (`Conquest`).
-3. **`crates/risk-ai` Phase 2:** Time-budgeted MCTS/Expectimax, transposition table, and headless self-play arena.
-4. **Discord integration:** Attach `Analysis` and `Replay` buttons to finished-game embeds; add eval bar, accuracy %, move tags, then `Regicide` / `Blitzkrieg` / `Campaign` heuristics.
+3. **`crates/risk-ai` Phase 2:** Time-budgeted MCTS/Expectimax, transposition table, Campaign heuristics (supply lines, settlements, buildings, economy), and headless self-play arena.
+4. **Discord integration:**
+   - Attach `Analysis` and `Replay` buttons to finished-game embeds (eval bar, accuracy %, move tags).
+   - Add opt-in `Feature::Analysis` realtime commentary (posts after the move embed, non-blocking, `Nickname (@username)`).
+   - Add `Regicide` / `Blitzkrieg` / `Campaign` move-tag tuning.
