@@ -50,3 +50,7 @@ Pure Rust library crate inside the `hyd.rs` workspace (zero Discord dependencies
    - Attach `Analysis` and `Replay` buttons to finished-game embeds (eval bar, accuracy %, move tags).
    - Add opt-in `Feature::Analysis` realtime commentary (posts after the move embed, non-blocking, `Nickname (@username)`).
    - Add `Regicide` / `Blitzkrieg` / `Campaign` move-tag tuning.
+
+## 5. Future Roadmap (Post-v6)
+- **NNUE-inspired evaluator:** optional lightweight incrementally-updated neural evaluation trained on real self-play + human replay datasets once `risk-ai selfplay` calibration baselines are established.
+- **Full Campaign simulation in rollout plies:** dynamically tick supply collapse timers, settlements, and economy inside multi-ply MCTS rollouts.

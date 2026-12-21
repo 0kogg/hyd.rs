@@ -4,18 +4,23 @@ pub mod eval;
 pub mod mcts;
 pub mod search;
 
-pub use board::{splitmix64, EvalKey, FastBoard, FastTopology, EVALUATOR_VERSION};
+pub use board::{
+    splitmix64, Bitset, CampaignCache, EvalKey, EvalState, FastBoard, FastTopology,
+    EVALUATOR_VERSION,
+};
 pub use dice_lut::win_probability;
 pub use eval::{
-    evaluate_board, evaluate_board_with_weights, evaluate_fast_board, score_nation_core,
-    EvalResult, EvalWeights,
+    evaluate_board, evaluate_board_with_weights, evaluate_fast_board,
+    evaluate_fast_board_with_campaign, score_nation_core, score_nation_with_cache, EvalResult,
+    EvalWeights,
 };
 pub use mcts::{
-    search_best_move_mcts, search_best_move_mcts_with_topology, solve_endgame_if_small, MctsConfig,
-    MctsResult,
+    search_best_move_mcts, search_best_move_mcts_with_arc, search_best_move_mcts_with_topology,
+    solve_endgame_if_small, MctsConfig, MctsResult,
 };
 pub use search::{
-    accuracy_from_avg_loss, analyze_campaign_action_with_topology, analyze_transition,
+    accuracy_from_avg_loss, analyze_campaign_action_with_arc,
+    analyze_campaign_action_with_topology, analyze_transition, analyze_transition_with_arc,
     analyze_transition_with_attempts, analyze_transition_with_topology, enemy_best_response_loss,
     exact_expected_delta_for_targets, format_eval_badge, format_win_bar, recommend_move,
     recommend_move_beam_all, recommend_move_with_board, MoveAnalysis, MoveGrade,
@@ -333,5 +338,120 @@ mod tests {
         assert!(camp.suggested_targets.is_empty());
         assert!(!camp.commentary.contains("Best line:"));
         assert!(!camp.tags.contains(&"Missed high-odds capture"));
+    }
+
+    #[test]
+    fn v6_randomized_invariants_eval_state_bitset_and_allied_supply() {
+        // 1. Stack Bitset correctness both inline (<=320) and heap fallback (>320).
+        let mut small = Bitset::new(303);
+        small.set(0);
+        small.set(63);
+        small.set(302);
+        assert!(small.contains(0) && small.contains(63) && small.contains(302));
+        assert!(!small.contains(64));
+        assert_eq!(small.count_ones(), 3);
+        let mut large = Bitset::new(400);
+        large.set(399);
+        assert!(large.contains(399));
+        assert_eq!(large.count_ones(), 1);
+
+        // 2. Randomized stress fuzz: apply_capture_with_rules / rollback_to preserves exact
+        //    owner, capital flags, Zobrist hash, and incremental EvalState on every step!
+        let vertices = ["A", "B", "C", "D", "E", "F"]
+            .into_iter()
+            .map(|id| Territory {
+                id: id.to_owned(),
+                nuclei: vec![],
+            })
+            .collect();
+        let edges = [
+            ("A", "B"),
+            ("B", "C"),
+            ("C", "D"),
+            ("D", "E"),
+            ("E", "F"),
+            ("B", "D"),
+        ]
+        .into_iter()
+        .map(|(a, b)| Border {
+            from: a.to_owned(),
+            to: b.to_owned(),
+        })
+        .collect();
+        let adj = AdjacencyTable::from_map(&RkmMap {
+            codename: "v6-fuzz".to_owned(),
+            display_name: "V6 Fuzz".to_owned(),
+            author: "test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        });
+        let mut game = Game::new(
+            "g-v6",
+            GameMode::Conquest,
+            GameConstants::default(),
+            risk_core::palette_preset(None),
+            vec![risk_core::LegacyFeatureFlag {
+                feature: risk_core::Feature::Alliances,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let pal = game.palette.clone();
+        game.map_codename = "v6-fuzz".to_owned();
+        game.add_player("p1", "Alice").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Bob").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        game.add_player("p3", "Charlie").unwrap();
+        game.create_nation(&pal.sorted_color_set[2], "p3").unwrap();
+        let n1 = game.nations[0].identifier.id.clone();
+        let n2 = game.nations[1].identifier.id.clone();
+        let n3 = game.nations[2].identifier.id.clone();
+        game.claims = vec![
+            claim(&n1, "A", TerritoryType::Capital),
+            claim(&n2, "B", TerritoryType::Capital),
+            claim(&n2, "C", TerritoryType::Plain),
+            claim(&n1, "D", TerritoryType::Plain),
+            claim(&n3, "E", TerritoryType::Plain),
+            claim(&n3, "F", TerritoryType::Capital),
+        ];
+        game.phase = GamePhase::Active;
+        game.ally(&n1, &n2).unwrap();
+        game.ally(&n2, &n1).unwrap();
+
+        // Allied supply transit keeps Alice's tile D supplied across Bob's B-C chain.
+        let mut allies = std::collections::BTreeSet::new();
+        allies.insert(n2.clone());
+        let sup =
+            risk_core::compute_supply_status_with_allies(&n1, &game.claims, &adj, None, &allies);
+        assert!(
+            sup.supplied.contains("D"),
+            "D should be supplied via ally Bob"
+        );
+
+        let mut fb = FastBoard::from_game(&game, &adj);
+        let base_hash = fb.hash;
+        let base_state = fb.eval_state.clone();
+        let mut seed = 0xDEAD_BEEF_1234_5678u64;
+        let mut undo = Vec::new();
+        for _step in 0..80 {
+            seed = splitmix64(seed);
+            let ti = (seed as usize) % fb.num_tiles();
+            seed = splitmix64(seed);
+            let attacker = (seed as usize) % 3;
+            let mark = undo.len();
+            fb.apply_capture_with_rules(ti, attacker, &mut undo);
+            assert_eq!(fb.hash, fb.compute_zobrist());
+            assert_eq!(fb.eval_state, EvalState::recompute(&fb));
+            if _step % 3 == 0 {
+                fb.rollback_to(&mut undo, mark);
+            }
+        }
+        fb.rollback_to(&mut undo, 0);
+        assert_eq!(fb.hash, base_hash);
+        assert_eq!(fb.eval_state, base_state);
     }
 }

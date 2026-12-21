@@ -3,7 +3,7 @@ use std::sync::Arc;
 use poise::serenity_prelude as serenity;
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
-use risk_ai::{recommend_move, search_best_move_mcts, MctsConfig};
+use risk_ai::{recommend_move, search_best_move_mcts_with_arc, MctsConfig};
 use risk_core::{
     compute_all_unsupplied_with_campaign, BlitzAttack, CampaignAttack, ClaimOverride, Feature,
     GameMode, GamePhase, StandardAttack,
@@ -233,11 +233,13 @@ pub async fn advance_bot_turns(
             .min(8) as usize;
         let game_for_ai = game.clone();
         let adj_for_ai = bundle.adjacency.clone();
+        let topo_for_ai = std::sync::Arc::clone(&bundle.topology);
         let nid_for_ai = nation_id.clone();
         let chosen = tokio::task::spawn_blocking(move || {
             if is_hard {
-                search_best_move_mcts(
+                search_best_move_mcts_with_arc(
                     &game_for_ai,
+                    topo_for_ai,
                     &adj_for_ai,
                     &nid_for_ai,
                     limit,

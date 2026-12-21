@@ -19,8 +19,8 @@ pub use migrate::{migrate_from_java, resolve_source_res_dir, MigrateOptions, Mig
 pub use paths::DataPaths;
 pub use replays::{
     diff_claims, finalize_active_replay, list_replays, load_replay, prune_expired_replays,
-    reconstruct_game_at, record_active_replay_frame, save_replay, ClaimDelta, MatchReplay,
-    ReplayFrame, ReplaySummary, REPLAY_TTL_SECONDS,
+    reconstruct_game_at, record_active_replay_frame, record_active_replay_frame_with_attempts,
+    save_replay, ClaimDelta, MatchReplay, ReplayFrame, ReplaySummary, REPLAY_TTL_SECONDS,
 };
 
 #[cfg(test)]

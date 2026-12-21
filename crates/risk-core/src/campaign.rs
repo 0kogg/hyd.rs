@@ -543,21 +543,43 @@ pub fn compute_supply_status_with_campaign(
     adjacency: &AdjacencyTable,
     campaign: Option<&CampaignState>,
 ) -> SupplyStatus {
+    let no_allies = BTreeSet::new();
+    compute_supply_status_with_allies(nation_id, claims, adjacency, campaign, &no_allies)
+}
+
+/// Full supply BFS factoring in `CampaignState` (`Airport` + `rails`) AND **Allied Supply Transit**
+/// (supply may route across connected mutual allies' tiles, while only this nation's tiles appear in
+/// `supplied`/`unsupplied`).
+pub fn compute_supply_status_with_allies(
+    nation_id: &str,
+    claims: &[LegacyClaim],
+    adjacency: &AdjacencyTable,
+    campaign: Option<&CampaignState>,
+    allied_nation_ids: &BTreeSet<String>,
+) -> SupplyStatus {
     let mut owned: BTreeSet<String> = BTreeSet::new();
+    let mut passable: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut supplied: BTreeSet<String> = BTreeSet::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut has_capital = false;
 
     for c in claims {
+        let tid = &c.territory.identity.raw_value;
+        if allied_nation_ids.contains(&c.identifier.id) {
+            passable.insert(tid.clone());
+            continue;
+        }
         if c.identifier.id != nation_id {
             continue;
         }
-        let tid = &c.territory.identity.raw_value;
         owned.insert(tid.clone());
+        passable.insert(tid.clone());
         let is_cap = c.territory.territory_type == TerritoryType::Capital;
         if is_cap {
             has_capital = true;
-            if supplied.insert(tid.clone()) {
+            if visited.insert(tid.clone()) {
+                supplied.insert(tid.clone());
                 queue.push_back(tid.clone());
             }
         }
@@ -567,8 +589,9 @@ pub fn compute_supply_status_with_campaign(
                 .get(tid)
                 .is_some_and(|b| !b.damaged && b.kind == BuildingKind::Airport);
             if (is_airport || camp.protected_territories.contains(tid))
-                && supplied.insert(tid.clone())
+                && visited.insert(tid.clone())
             {
+                supplied.insert(tid.clone());
                 queue.push_back(tid.clone());
             }
         }
@@ -582,11 +605,11 @@ pub fn compute_supply_status_with_campaign(
         };
     }
 
-    // Build rail lookup for this nation's owned tiles.
+    // Build rail lookup across owned + allied passable tiles.
     let mut rail_links: HashMap<&str, Vec<&str>> = HashMap::new();
     if let Some(camp) = campaign {
         for (a, b) in &camp.rails {
-            if owned.contains(a) && owned.contains(b) {
+            if passable.contains(a) && passable.contains(b) {
                 rail_links.entry(a.as_str()).or_default().push(b.as_str());
                 rail_links.entry(b.as_str()).or_default().push(a.as_str());
             }
@@ -596,14 +619,20 @@ pub fn compute_supply_status_with_campaign(
     while let Some(cur) = queue.pop_front() {
         if let Some(neighbors) = adjacency.neighbors(&cur) {
             for nb in neighbors {
-                if owned.contains(nb) && supplied.insert(nb.clone()) {
+                if passable.contains(nb) && visited.insert(nb.clone()) {
+                    if owned.contains(nb) {
+                        supplied.insert(nb.clone());
+                    }
                     queue.push_back(nb.clone());
                 }
             }
         }
         if let Some(linked) = rail_links.get(cur.as_str()) {
             for &nb in linked {
-                if supplied.insert(nb.to_owned()) {
+                if visited.insert(nb.to_owned()) {
+                    if owned.contains(nb) {
+                        supplied.insert(nb.to_owned());
+                    }
                     queue.push_back(nb.to_owned());
                 }
             }

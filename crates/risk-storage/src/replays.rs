@@ -34,6 +34,9 @@ pub struct ReplayFrame {
     pub deltas: Vec<ClaimDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_tag: Option<String>,
+    /// Exact attempted target IDs for `/claim` turns (enables luck vs skill separation in replays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempted_targets: Option<Vec<String>>,
 }
 
 /// Compact action-delta match replay stored under `res/replays/<guild_id>/<id>.json`.
@@ -154,6 +157,34 @@ pub fn record_active_replay_frame(
     actor_name: &str,
     summary: &str,
 ) {
+    record_active_replay_frame_with_attempts(
+        paths,
+        guild_id,
+        channel_id,
+        map_display_name,
+        before,
+        after,
+        actor_id,
+        actor_name,
+        summary,
+        None,
+    );
+}
+
+/// Appends a turn delta along with optional exact attempted target IDs for skill-vs-luck replay analysis.
+#[allow(clippy::too_many_arguments)]
+pub fn record_active_replay_frame_with_attempts(
+    paths: &DataPaths,
+    guild_id: &str,
+    channel_id: &str,
+    map_display_name: &str,
+    before: &Game,
+    after: &Game,
+    actor_id: &str,
+    actor_name: &str,
+    summary: &str,
+    attempted_targets: Option<Vec<String>>,
+) {
     let path = paths.active_replay_file(guild_id, channel_id);
     let mut replay = read_json::<MatchReplay>(&path).unwrap_or_else(|_| {
         let now = LegacyInstant::now().seconds;
@@ -180,6 +211,7 @@ pub fn record_active_replay_frame(
         summary: summary.trim().to_owned(),
         deltas,
         eval_tag: None,
+        attempted_targets,
     });
     let _ = write_json_atomic(&path, &replay);
 }

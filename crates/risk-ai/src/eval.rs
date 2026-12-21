@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
-use risk_core::{BuildingKind, Game, GameMode, SettlementTier};
+use risk_core::{Game, GameMode};
 use risk_map::AdjacencyTable;
 
-use crate::board::FastBoard;
+use crate::board::{Bitset, CampaignCache, FastBoard};
 
-/// Tunable linear evaluation weights (optimized offline via `risk-ai tune`).
+/// Tunable linear evaluation weights (optimized offline via `risk-ai tune` / `selfplay`).
 #[derive(Clone, Copy, Debug)]
 pub struct EvalWeights {
     pub territory: f32,
@@ -37,7 +37,7 @@ impl Default for EvalWeights {
     }
 }
 
-/// Result of a Riskgine v5 static + counter-threat evaluation across all surviving nations.
+/// Result of a Riskgine v6 static + counter-threat evaluation across all surviving nations.
 #[derive(Clone, Debug)]
 pub struct EvalResult {
     /// Raw heuristic score per nation (indexed matching `board.nation_ids`).
@@ -64,7 +64,6 @@ impl EvalResult {
     }
 }
 
-/// Smoothly interpolates phase multipliers between opening (`p = 0.0`) and endgame (`p = 1.0`).
 #[derive(Clone, Copy, Debug)]
 struct PhaseMultipliers {
     expansion: f32,
@@ -74,6 +73,7 @@ struct PhaseMultipliers {
     elimination: f32,
 }
 
+#[inline]
 fn phase_multipliers(progress: f32) -> PhaseMultipliers {
     let p = progress.clamp(0.0, 1.0);
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
@@ -98,68 +98,79 @@ fn phase_multipliers(progress: f32) -> PhaseMultipliers {
     }
 }
 
-/// Unified core positional scorer shared by BOTH `evaluate_fast_board` (rollouts) and
-/// `evaluate_board_with_weights` (full static eval), eliminating fast/full disagreement.
-pub fn score_nation_core(
+/// Fast incremental scorer reading O(1) maintained `EvalState` counters plus stack `Bitset`
+/// unique-expansion scan and optional integer-indexed `CampaignCache` (zero string hashing).
+pub fn score_nation_with_cache(
     board: &FastBoard,
     game: Option<&Game>,
     unsupplied: &BTreeSet<String>,
+    camp_cache: Option<&CampaignCache>,
     weights: &EvalWeights,
     nation_idx: usize,
 ) -> f32 {
+    let owned = board.territory_count(nation_idx);
+    if owned == 0 {
+        return -100.0;
+    }
     let n_tiles = board.num_tiles();
     let threshold = board.constants.claim_increase_threshold.max(1) as f32;
     let pm = phase_multipliers(board.phase_progress());
 
-    let mut owned = 0usize;
-    let mut interior = 0usize;
-    let mut frontier = 0usize;
-    let mut exposed_cap_penalty = 0.0f32;
+    let interior = board.eval_state.interior_count[nation_idx] as f32;
+    let frontier = board.eval_state.frontier_count[nation_idx] as f32;
+    let exposed_cap_edges = board.eval_state.exposed_cap_edges[nation_idx] as f32;
+    let cap_base = if board.mode == GameMode::Regicide {
+        6.5
+    } else {
+        1.0
+    };
+    let exposed_cap_penalty = cap_base * exposed_cap_edges * pm.capital_security;
+
+    // Deduplicated free expansion reach via stack-allocated Bitset (zero heap alloc <= 320 tiles).
+    let mut unique_free = Bitset::new(n_tiles);
     let mut unsupplied_cnt = 0usize;
-    let mut unique_free_seen = vec![false; n_tiles];
-    let mut unique_free_count = 0usize;
+    let mut camp_bonus = 0.0f32;
+    let mut visible_income = 0.0f32;
+    let mut ammo_camps = 0usize;
+    let mut silos = 0usize;
 
     for ti in 0..n_tiles {
         if board.owner[ti] != Some(nation_idx) {
             continue;
         }
-        owned += 1;
-        let mut touches_enemy = false;
-        let mut enemy_neighbors = 0usize;
         for &nb in board.adj(ti) {
-            match board.owner[nb] {
-                Some(other) if other != nation_idx && !board.are_allied(nation_idx, other) => {
-                    touches_enemy = true;
-                    enemy_neighbors += 1;
-                }
-                None if !unique_free_seen[nb] => {
-                    unique_free_seen[nb] = true;
-                    unique_free_count += 1;
-                }
-                _ => {}
+            if board.owner[nb].is_none() {
+                unique_free.set(nb);
             }
         }
-        if touches_enemy {
-            frontier += 1;
-        } else {
-            interior += 1;
-        }
-        if board.is_capital[ti] && touches_enemy {
-            let base = if board.mode == GameMode::Regicide {
-                6.5
-            } else {
-                1.0
-            };
-            exposed_cap_penalty += base * enemy_neighbors as f32 * pm.capital_security;
-        }
-        if board.campaign_enabled && !unsupplied.is_empty() && unsupplied.contains(&board.ids()[ti])
+        if let Some(cc) = camp_cache {
+            if board.campaign_enabled {
+                if cc.tile_unsupplied.contains(ti) {
+                    unsupplied_cnt += 1;
+                }
+                camp_bonus += cc.tile_bonus[ti];
+                visible_income += cc.tile_income[ti];
+                if cc.tile_is_ammo_camp.contains(ti) {
+                    ammo_camps += 1;
+                }
+                if cc.tile_is_silo.contains(ti) {
+                    silos += 1;
+                }
+            }
+        } else if board.campaign_enabled
+            && !unsupplied.is_empty()
+            && unsupplied.contains(&board.ids()[ti])
         {
             unsupplied_cnt += 1;
         }
     }
-
-    if owned == 0 {
-        return -100.0;
+    if board.campaign_enabled {
+        if let Some(cc) = camp_cache {
+            camp_bonus += visible_income * weights.campaign_income;
+            camp_bonus += ammo_camps as f32 * 0.9;
+            camp_bonus += silos as f32 * 3.5;
+            camp_bonus += cc.nation_misc_bonus[nation_idx];
+        }
     }
 
     let owned_f = owned as f32;
@@ -167,9 +178,10 @@ pub fn score_nation_core(
     let claim_bonus = claims_now * weights.claims_per_turn * pm.claims
         + (owned_f / threshold).fract() * weights.claim_breakpoint * 0.35 * pm.claims;
 
-    let shape_bonus = ((interior as f32 * weights.interior) - (frontier as f32 * weights.frontier))
-        * pm.border_efficiency;
-    let expansion_bonus = (unique_free_count as f32 * weights.growth_reach).min(3.5) * pm.expansion;
+    let shape_bonus =
+        ((interior * weights.interior) - (frontier * weights.frontier)) * pm.border_efficiency;
+    let expansion_bonus =
+        (unique_free.count_ones() as f32 * weights.growth_reach).min(3.5) * pm.expansion;
 
     let comps = board.connected_components(nation_idx);
     let comp_penalty = if comps > 1 {
@@ -178,7 +190,6 @@ pub fn score_nation_core(
         0.0
     };
 
-    // Relative standing against the strongest rival (rewards closing the gap or knocking out rivals).
     let mut alive_enemies = 0usize;
     let mut max_enemy_tiles = 0usize;
     for ei in 0..board.nation_ids.len() {
@@ -210,63 +221,6 @@ pub fn score_nation_core(
         * weights.counter_threat
         * pm.capital_security.min(1.3);
 
-    let mut camp_bonus = 0.0f32;
-    if let Some(g) = game {
-        if board.campaign_enabled {
-            let mut visible_income = 0.0f32;
-            let mut ammo_camps = 0usize;
-            let mut silos = 0usize;
-            for ti in 0..n_tiles {
-                if board.owner[ti] != Some(nation_idx) {
-                    continue;
-                }
-                let tid = &board.ids()[ti];
-                if let Some(s) = g.campaign.settlements.get(tid) {
-                    camp_bonus += match s.tier {
-                        SettlementTier::Town => {
-                            visible_income += 2.0;
-                            1.0
-                        }
-                        SettlementTier::City => {
-                            visible_income += 4.0;
-                            2.2
-                        }
-                        SettlementTier::Metropolis => {
-                            visible_income += 7.0;
-                            3.6
-                        }
-                    };
-                }
-                if let Some(b) = g.campaign.buildings.get(tid) {
-                    let level_mult = 1.0 + 0.25 * f32::from(b.level.saturating_sub(1));
-                    let base = if b.damaged { 0.4 } else { 1.4 };
-                    camp_bonus += base * level_mult;
-                    if !b.damaged {
-                        match b.kind {
-                            BuildingKind::Factory => {
-                                visible_income += 5.0 * f32::from(b.level.max(1))
-                            }
-                            BuildingKind::AmmoCamp => ammo_camps += 1,
-                            BuildingKind::ResearchCenter if b.level >= 3 => silos += 1,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            camp_bonus += visible_income * weights.campaign_income;
-            camp_bonus += ammo_camps as f32 * 0.9;
-            camp_bonus += silos as f32 * 3.5;
-
-            if let Some(econ) = g.campaign.economy.get(&board.nation_ids[nation_idx]) {
-                if econ.ammo == 0 {
-                    camp_bonus -= 1.2;
-                }
-                let tech_sum = econ.tech.military + econ.tech.industry + econ.tech.defense;
-                camp_bonus += f32::from(tech_sum) * 0.55;
-            }
-        }
-    }
-
     owned_f * weights.territory
         + claim_bonus
         + shape_bonus
@@ -279,17 +233,45 @@ pub fn score_nation_core(
         - counter_threat
 }
 
+/// Unified core positional scorer kept for API compatibility.
+pub fn score_nation_core(
+    board: &FastBoard,
+    game: Option<&Game>,
+    unsupplied: &BTreeSet<String>,
+    weights: &EvalWeights,
+    nation_idx: usize,
+) -> f32 {
+    let camp_cache = game.map(|g| CampaignCache::build(g, board, unsupplied));
+    score_nation_with_cache(
+        board,
+        game,
+        unsupplied,
+        camp_cache.as_ref(),
+        weights,
+        nation_idx,
+    )
+}
+
 /// Evaluates public board state for all nations using default tuned weights.
-/// Never reads hidden spy operations or private intel.
 pub fn evaluate_board(board: &FastBoard, game: &Game, adjacency: &AdjacencyTable) -> EvalResult {
     evaluate_board_with_weights(board, game, adjacency, &EvalWeights::default())
 }
 
-/// Fast clone-free board-only evaluation for MCTS rollouts, using the exact same
-/// `score_nation_core` formula as `evaluate_board_with_weights`.
+/// Fast clone-free board-only evaluation for rollouts (no `Game` clone required).
 pub fn evaluate_fast_board(board: &FastBoard, weights: &EvalWeights, nation_idx: usize) -> f32 {
     let empty = BTreeSet::new();
-    score_nation_core(board, None, &empty, weights, nation_idx)
+    score_nation_with_cache(board, None, &empty, None, weights, nation_idx)
+}
+
+/// Campaign-aware fast rollout evaluation using integer-indexed `CampaignCache`.
+pub fn evaluate_fast_board_with_campaign(
+    board: &FastBoard,
+    camp_cache: &CampaignCache,
+    weights: &EvalWeights,
+    nation_idx: usize,
+) -> f32 {
+    let empty = BTreeSet::new();
+    score_nation_with_cache(board, None, &empty, Some(camp_cache), weights, nation_idx)
 }
 
 /// Evaluates public board state with explicit `EvalWeights`, including visible Campaign economy,
@@ -310,12 +292,20 @@ pub fn evaluate_board_with_weights(
     }
 
     let unsupplied = board.unsupplied_tiles(game, adjacency);
+    let camp_cache = CampaignCache::build(game, board, &unsupplied);
     for (ni, score_slot) in scores.iter_mut().enumerate() {
-        *score_slot = score_nation_core(board, Some(game), &unsupplied, weights, ni);
+        *score_slot = score_nation_with_cache(
+            board,
+            Some(game),
+            &unsupplied,
+            Some(&camp_cache),
+            weights,
+            ni,
+        );
     }
 
-    // Map-size-aware softmax producing estimated win chances across surviving nations.
-    let scale = (board.num_tiles() as f32 / 20.0).clamp(4.0, 14.0);
+    // Calibrated softmax temperature (validated via `risk-ai selfplay` across real .rsm maps).
+    let scale = (board.num_tiles() as f32 / 6.0).clamp(12.0, 32.0);
     let alive_max = scores
         .iter()
         .copied()

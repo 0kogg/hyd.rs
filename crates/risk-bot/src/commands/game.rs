@@ -167,7 +167,14 @@ pub async fn claim(
     summary.push_str(&blitz_notes);
     append_campaign_report(&mut summary, &camp_report);
 
-    risk_storage::record_active_replay_frame(
+    let attempted_targets: Vec<String> = claim_ev
+        .free_claims
+        .iter()
+        .chain(claim_ev.won_claims.iter())
+        .chain(claim_ev.defended_claims.iter())
+        .map(|c| c.territory.identity.raw_value.clone())
+        .collect();
+    risk_storage::record_active_replay_frame_with_attempts(
         &ctx.data().service.paths,
         &gid,
         &cid,
@@ -177,6 +184,7 @@ pub async fn claim(
         &uid,
         &claim_ev.leader.name,
         &summary,
+        Some(attempted_targets.clone()),
     );
     let mut final_components = Vec::new();
     if ended {
@@ -221,19 +229,6 @@ pub async fn claim(
     if analysis_enabled && before_game.phase == GamePhase::Active && game.phase == GamePhase::Active
     {
         if let Some(msg) = sent_msg {
-            let mut attempted: Vec<String> = Vec::with_capacity(
-                claim_ev.free_claims.len()
-                    + claim_ev.won_claims.len()
-                    + claim_ev.defended_claims.len(),
-            );
-            for c in claim_ev
-                .free_claims
-                .iter()
-                .chain(claim_ev.won_claims.iter())
-                .chain(claim_ev.defended_claims.iter())
-            {
-                attempted.push(c.territory.identity.raw_value.clone());
-            }
             spawn_riskgine_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
                 msg,
@@ -244,7 +239,7 @@ pub async fn claim(
                 bundle.adjacency.clone(),
                 nation_id,
                 actor_display,
-                Some(attempted),
+                Some(attempted_targets),
             );
         }
     }

@@ -398,20 +398,18 @@ pub fn analyze_transition_with_topology(
     )
 }
 
-/// Exact EV + luck-separated move grading when the caller knows which territories the player
-/// attempted to claim (`attempted_targets`, e.g. from `/claim`).
-pub fn analyze_transition_with_attempts(
+/// Exact EV + luck-separated move grading reusing a caller-owned `Arc<FastTopology>` (zero copy).
+pub fn analyze_transition_with_arc(
     before: &Game,
     after: &Game,
-    topo: &FastTopology,
+    topo: Arc<FastTopology>,
     adjacency: &AdjacencyTable,
     actor_nation_id: &str,
     display_label: &str,
     attempted_targets: Option<&[String]>,
 ) -> MoveAnalysis {
-    let topo_arc = Arc::new(topo.clone());
-    let before_board = FastBoard::from_game_with_arc(before, Arc::clone(&topo_arc));
-    let after_board = FastBoard::from_game_with_arc(after, topo_arc);
+    let before_board = FastBoard::from_game_with_arc(before, Arc::clone(&topo));
+    let after_board = FastBoard::from_game_with_arc(after, topo);
     let before_eval = evaluate_board(&before_board, before, adjacency);
     let after_eval = evaluate_board(&after_board, after, adjacency);
 
@@ -579,20 +577,39 @@ pub fn analyze_transition_with_attempts(
     }
 }
 
-/// Evaluates a non-`/claim` Campaign side-action (`/build`, `/research`, `/strike`, `/nuke`).
-/// Deliberately does NOT compare against `/claim` targets or emit `Missed high-odds capture`
-/// or `Best line:` hints.
-pub fn analyze_campaign_action_with_topology(
+/// Backwards-compatible wrapper accepting `&FastTopology`.
+pub fn analyze_transition_with_attempts(
     before: &Game,
     after: &Game,
     topo: &FastTopology,
     adjacency: &AdjacencyTable,
     actor_nation_id: &str,
     display_label: &str,
+    attempted_targets: Option<&[String]>,
 ) -> MoveAnalysis {
-    let topo_arc = Arc::new(topo.clone());
-    let before_board = FastBoard::from_game_with_arc(before, Arc::clone(&topo_arc));
-    let after_board = FastBoard::from_game_with_arc(after, topo_arc);
+    analyze_transition_with_arc(
+        before,
+        after,
+        Arc::new(topo.clone()),
+        adjacency,
+        actor_nation_id,
+        display_label,
+        attempted_targets,
+    )
+}
+
+/// Evaluates a non-`/claim` Campaign side-action (`/build`, `/research`, `/strike`, `/nuke`).
+/// Zero-copy `Arc<FastTopology>` variant; never compares against `/claim` targets.
+pub fn analyze_campaign_action_with_arc(
+    before: &Game,
+    after: &Game,
+    topo: Arc<FastTopology>,
+    adjacency: &AdjacencyTable,
+    actor_nation_id: &str,
+    display_label: &str,
+) -> MoveAnalysis {
+    let before_board = FastBoard::from_game_with_arc(before, Arc::clone(&topo));
+    let after_board = FastBoard::from_game_with_arc(after, topo);
     let before_eval = evaluate_board(&before_board, before, adjacency);
     let after_eval = evaluate_board(&after_board, after, adjacency);
 
@@ -631,6 +648,27 @@ pub fn analyze_campaign_action_with_topology(
         commentary,
         has_luck: false,
     }
+}
+
+/// Evaluates a non-`/claim` Campaign side-action (`/build`, `/research`, `/strike`, `/nuke`).
+/// Deliberately does NOT compare against `/claim` targets or emit `Missed high-odds capture`
+/// or `Best line:` hints.
+pub fn analyze_campaign_action_with_topology(
+    before: &Game,
+    after: &Game,
+    topo: &FastTopology,
+    adjacency: &AdjacencyTable,
+    actor_nation_id: &str,
+    display_label: &str,
+) -> MoveAnalysis {
+    analyze_campaign_action_with_arc(
+        before,
+        after,
+        Arc::new(topo.clone()),
+        adjacency,
+        actor_nation_id,
+        display_label,
+    )
 }
 
 /// Exact probability-weighted Expectimax EV for a turn's targets (`0..=6` claims = at most 64
@@ -824,31 +862,56 @@ fn enemy_best_response_loss_keyed(
         }
         let enemy_plan =
             recommend_move_with_board(after, after_board, enemy_id, enemy_limit, &unsup);
-        let mark = undo_stack.len();
-        let mut exp_drop = 0.0f32;
-        for tid in &enemy_plan {
-            let Some(&ti) = after_board.id_to_idx().get(tid) else {
-                continue;
-            };
-            if after_board.owner[ti] != Some(actor_ni) {
+        let hits_actor: Vec<String> = enemy_plan
+            .into_iter()
+            .filter(|tid| {
+                after_board
+                    .id_to_idx()
+                    .get(tid)
+                    .is_some_and(|&ti| after_board.owner[ti] == Some(actor_ni))
+            })
+            .collect();
+        if hits_actor.is_empty() {
+            continue;
+        }
+        // Joint 2^k Expectimax over the enemy's actual reply targets against `actor_ni`.
+        let mut grouped: Vec<(usize, f64)> = Vec::new();
+        for tid in &hits_actor {
+            if let Some(&ti) = after_board.id_to_idx().get(tid) {
+                let p = after_board.attack_win_prob_with_game(after, ei, ti, &unsup);
+                if p > 0.0 {
+                    grouped.push((ti, p));
+                }
+            }
+        }
+        if grouped.is_empty() {
+            continue;
+        }
+        let m = grouped.len().min(4);
+        let mut exp_drop = 0.0f64;
+        for mask in 1usize..(1usize << m) {
+            let mut bprob = 1.0f64;
+            for (bit, &(_, p)) in grouped.iter().take(m).enumerate() {
+                bprob *= if (mask >> bit) & 1 == 1 { p } else { 1.0 - p };
+            }
+            if bprob < 1e-9 {
                 continue;
             }
-            let p = after_board.attack_win_prob_with_game(after, ei, ti, &unsup);
-            if p <= 0.0 {
-                continue;
+            let mark = undo_stack.len();
+            for (bit, &(ti, _)) in grouped.iter().take(m).enumerate() {
+                if (mask >> bit) & 1 == 1 {
+                    work.apply_capture_with_rules(ti, ei, &mut undo_stack);
+                }
             }
-            let sub_mark = undo_stack.len();
-            work.apply_capture_with_rules(ti, ei, &mut undo_stack);
             let k = work.eval_key(actor_ni);
             let after_s = *tt
                 .entry(k)
                 .or_insert_with(|| evaluate_fast_board(&work, &weights, actor_ni));
-            exp_drop += p as f32 * (actor_base - after_s).max(0.0);
-            work.rollback_to(&mut undo_stack, sub_mark);
+            exp_drop += bprob * (actor_base - after_s).max(0.0) as f64;
+            work.rollback_to(&mut undo_stack, mark);
         }
-        work.rollback_to(&mut undo_stack, mark);
-        if exp_drop > worst_drop {
-            worst_drop = exp_drop;
+        if (exp_drop as f32) > worst_drop {
+            worst_drop = exp_drop as f32;
         }
     }
     worst_drop

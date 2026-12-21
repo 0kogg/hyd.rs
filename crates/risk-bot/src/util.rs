@@ -370,7 +370,7 @@ pub fn build_riskgine_embed(analysis: &risk_ai::MoveAnalysis) -> serenity::Creat
         .title(title)
         .description(desc)
         .footer(serenity::CreateEmbedFooter::new(
-            "Riskgine v5 (Beta, Experimental)",
+            "Riskgine v6 (Beta, Experimental)",
         ))
 }
 
@@ -391,10 +391,10 @@ pub fn spawn_riskgine_card_edit(
 ) {
     tokio::spawn(async move {
         let Ok(analysis) = tokio::task::spawn_blocking(move || {
-            risk_ai::analyze_transition_with_attempts(
+            risk_ai::analyze_transition_with_arc(
                 &before_game,
                 &after_game,
-                &topo,
+                topo,
                 &adj,
                 &nation_id,
                 &actor_label,
@@ -434,10 +434,10 @@ pub fn spawn_riskgine_campaign_card_edit(
 ) {
     tokio::spawn(async move {
         let Ok(analysis) = tokio::task::spawn_blocking(move || {
-            risk_ai::analyze_campaign_action_with_topology(
+            risk_ai::analyze_campaign_action_with_arc(
                 &before_game,
                 &after_game,
-                &topo,
+                topo,
                 &adj,
                 &nation_id,
                 &actor_label,

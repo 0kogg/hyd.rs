@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use risk_ai::{
-    analyze_transition, evaluate_fast_board, recommend_move, search_best_move_mcts, EvalWeights,
-    FastBoard, FastTopology, MctsConfig,
+    analyze_transition, evaluate_board, evaluate_fast_board, recommend_move, search_best_move_mcts,
+    splitmix64, EvalWeights, FastBoard, FastTopology, MctsConfig,
 };
 use risk_core::{
     palette_preset, Game, GameConstants, GameMode, GamePhase, LegacyClaim, LegacyClaimedTerritory,
@@ -94,6 +95,191 @@ fn new_match(size: usize, mode: GameMode) -> (Game, String, String) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("bench");
+
+    if mode == "selfplay" {
+        let mut games = 24usize;
+        let mut players = 4usize;
+        let mut map_name = "malta".to_owned();
+        let mut seed = 42u64;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--games" => {
+                    i += 1;
+                    if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                        games = v;
+                    }
+                }
+                "--players" => {
+                    i += 1;
+                    if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                        players = v;
+                    }
+                }
+                "--map" => {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        map_name = v.clone();
+                    }
+                }
+                "--seed" => {
+                    i += 1;
+                    if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                        seed = v;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        players = players.clamp(2, 8);
+        let map_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("res/maps")
+            .join(format!("{map_name}.rsm"));
+        let adj = if let Ok(bytes) = std::fs::read(&map_path) {
+            if let Ok(risk_map::AnyMap::Rsm(rsm)) = risk_map::decode_any_map(&bytes) {
+                risk_map::AdjacencyTable::from_map(&rsm.to_rkm_map())
+            } else {
+                build_grid(8)
+            }
+        } else {
+            build_grid(8)
+        };
+        let topo = Arc::new(FastTopology::from_adjacency(&adj));
+        let all_tids = topo.ids.clone();
+        let t0 = Instant::now();
+        let mut brier_sum = 0.0f64;
+        let mut logloss_sum = 0.0f64;
+        let mut samples = 0usize;
+        let mut bins = [(0.0f64, 0.0f64, 0usize); 5];
+        let mut rng_state = seed;
+
+        for g_idx in 0..games {
+            let mut game = Game::new(
+                "selfplay",
+                GameMode::Blitzkrieg,
+                GameConstants {
+                    initial_claim_amount: 3,
+                    ..Default::default()
+                },
+                palette_preset(None),
+                vec![],
+            )
+            .expect("game");
+            game.map_codename = map_name.clone();
+            let pal = game.palette.clone();
+            let mut nids = Vec::with_capacity(players);
+            for (p, color) in pal.sorted_color_set.iter().enumerate().take(players) {
+                let pid = format!("p{p}");
+                game.add_player(pid.clone(), format!("Bot-{p}")).unwrap();
+                let n = game.create_nation(color, &pid).unwrap();
+                nids.push(n.identifier.id);
+            }
+            // Random distinct capitals using unbiased SplitMix64.
+            let mut used = std::collections::HashSet::new();
+            for nid in &nids {
+                for _ in 0..64 {
+                    rng_state = splitmix64(rng_state);
+                    let idx = (rng_state as usize) % all_tids.len();
+                    if used.insert(idx) {
+                        game.claims.push(LegacyClaim {
+                            identifier: StringId::new(nid.clone()),
+                            territory: LegacyClaimedTerritory {
+                                identity: LegacyTerritoryIdentity {
+                                    raw_value: all_tids[idx].clone(),
+                                },
+                                territory_type: TerritoryType::Capital,
+                            },
+                        });
+                        break;
+                    }
+                }
+            }
+            game.phase = GamePhase::Active;
+            let mut snapshots: Vec<Vec<f32>> = Vec::new();
+            for turn in 0..(players * 10) {
+                let actor_idx = (turn + g_idx) % players;
+                let actor = &nids[actor_idx];
+                let limit = game.allowed_claim_amount(actor, &adj).min(4) as usize;
+                if limit == 0 {
+                    continue;
+                }
+                let targets = recommend_move(&game, &adj, actor, limit);
+                for tid in targets {
+                    game.claims
+                        .retain(|c| c.territory.identity.raw_value != tid);
+                    game.claims.push(LegacyClaim {
+                        identifier: StringId::new(actor.clone()),
+                        territory: LegacyClaimedTerritory {
+                            identity: LegacyTerritoryIdentity { raw_value: tid },
+                            territory_type: TerritoryType::Plain,
+                        },
+                    });
+                }
+                let _ = game.resolve_blitzkrieg_pockets(actor, &adj);
+                if turn >= players && turn % players == 0 {
+                    let fb = FastBoard::from_game_with_arc(&game, Arc::clone(&topo));
+                    let ev = evaluate_board(&fb, &game, &adj);
+                    snapshots.push(ev.win_probs);
+                }
+                let alive = nids
+                    .iter()
+                    .filter(|nid| game.claims.iter().any(|c| c.identifier.id == **nid))
+                    .count();
+                if alive <= 1 {
+                    break;
+                }
+            }
+            let winner_idx = (0..players)
+                .max_by_key(|&p| {
+                    game.claims
+                        .iter()
+                        .filter(|c| c.identifier.id == nids[p])
+                        .count()
+                })
+                .unwrap_or(0);
+            for probs in snapshots {
+                let mut sq = 0.0f64;
+                for (p_idx, &wp) in probs.iter().enumerate() {
+                    let y = if p_idx == winner_idx { 1.0 } else { 0.0 };
+                    let p_f = (wp as f64).clamp(1e-6, 1.0 - 1e-6);
+                    sq += (p_f - y) * (p_f - y);
+                    let bin = ((p_f * 5.0).floor() as usize).min(4);
+                    bins[bin].0 += p_f;
+                    bins[bin].1 += y;
+                    bins[bin].2 += 1;
+                }
+                let p_win = (probs[winner_idx] as f64).clamp(1e-6, 1.0);
+                brier_sum += sq;
+                logloss_sum += -p_win.ln();
+                samples += 1;
+            }
+        }
+        let n_samp = samples.max(1) as f64;
+        println!(
+            "Riskgine v6 selfplay ({games} games, {players}p, map={map_name}, {samples} snapshots in {:.2}s)",
+            t0.elapsed().as_secs_f64()
+        );
+        println!(
+            "Multiclass Brier: {:.4} | Log loss: {:.4}",
+            brier_sum / n_samp,
+            logloss_sum / n_samp
+        );
+        for (idx, &(psum, ysum, cnt)) in bins.iter().enumerate() {
+            if cnt > 0 {
+                println!(
+                    "  Bin {}..{}%: pred={:.1}% actual={:.1}% (n={cnt})",
+                    idx * 20,
+                    (idx + 1) * 20,
+                    (psum / cnt as f64) * 100.0,
+                    (ysum / cnt as f64) * 100.0
+                );
+            }
+        }
+        return;
+    }
 
     if mode == "tune" {
         let games = args
@@ -287,7 +473,7 @@ fn main() {
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "Riskgine v5 bench: {iterations} full analyses on 100-tile grid in {elapsed_ms:.2} ms ({:.2} ms/move)",
+        "Riskgine v6 bench: {iterations} full analyses on 100-tile grid in {elapsed_ms:.2} ms ({:.2} ms/move)",
         elapsed_ms / iterations as f64
     );
     let mcts = search_best_move_mcts(&game, &adj, &n1, 4, MctsConfig::default());

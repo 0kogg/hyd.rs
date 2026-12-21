@@ -2,13 +2,109 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use risk_core::{
-    compute_supply_status_with_campaign, AllianceStatus, BuildingKind, Feature, Game,
-    GameConstants, GameMode, SettlementTier, TerritoryType,
+    compute_supply_status_with_allies, AllianceStatus, BuildingKind, Feature, Game, GameConstants,
+    GameMode, SettlementTier, TerritoryType,
 };
 use risk_map::AdjacencyTable;
 
 /// Bump whenever evaluation logic or weights change so cached `EvalKey`s cannot go stale.
-pub const EVALUATOR_VERSION: u32 = 5;
+pub const EVALUATOR_VERSION: u32 = 6;
+
+/// Inline stack capacity in 64-bit words (`5 * 64 = 320` territories, covering all 17 bundled
+/// maps including `europe` at 303 with zero heap allocations).
+const BITSET_INLINE_WORDS: usize = 5;
+
+/// Compact stack-first bitset (`[u64; 5]` up to 320 tiles, heap fallback above 320).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bitset {
+    inline: [u64; BITSET_INLINE_WORDS],
+    extra: Option<Vec<u64>>,
+}
+
+impl Bitset {
+    #[inline]
+    pub fn new(num_bits: usize) -> Self {
+        let total_words = num_bits.div_ceil(64);
+        let extra = if total_words > BITSET_INLINE_WORDS {
+            Some(vec![0u64; total_words - BITSET_INLINE_WORDS])
+        } else {
+            None
+        };
+        Self {
+            inline: [0u64; BITSET_INLINE_WORDS],
+            extra,
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, i: usize) {
+        let w = i / 64;
+        let bit = 1u64 << (i & 63);
+        if w < BITSET_INLINE_WORDS {
+            self.inline[w] |= bit;
+        } else if let Some(ref mut ext) = self.extra {
+            ext[w - BITSET_INLINE_WORDS] |= bit;
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self, i: usize) {
+        let w = i / 64;
+        let mask = !(1u64 << (i & 63));
+        if w < BITSET_INLINE_WORDS {
+            self.inline[w] &= mask;
+        } else if let Some(ref mut ext) = self.extra {
+            ext[w - BITSET_INLINE_WORDS] &= mask;
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, i: usize) -> bool {
+        let w = i / 64;
+        let bit = 1u64 << (i & 63);
+        if w < BITSET_INLINE_WORDS {
+            (self.inline[w] & bit) != 0
+        } else if let Some(ref ext) = self.extra {
+            ext.get(w - BITSET_INLINE_WORDS)
+                .is_some_and(|x| (*x & bit) != 0)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        let mut total: usize = self.inline.iter().map(|w| w.count_ones() as usize).sum();
+        if let Some(ref ext) = self.extra {
+            total += ext.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+        }
+        total
+    }
+
+    #[inline]
+    pub fn or_assign(&mut self, other: &Self) {
+        for (a, b) in self.inline.iter_mut().zip(other.inline.iter()) {
+            *a |= *b;
+        }
+        if let (Some(ref mut a), Some(ref b)) = (&mut self.extra, &other.extra) {
+            for (x, y) in a.iter_mut().zip(b.iter()) {
+                *x |= *y;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn and_not_assign(&mut self, other: &Self) {
+        for (a, b) in self.inline.iter_mut().zip(other.inline.iter()) {
+            *a &= !*b;
+        }
+        if let (Some(ref mut a), Some(ref b)) = (&mut self.extra, &other.extra) {
+            for (x, y) in a.iter_mut().zip(b.iter()) {
+                *x &= !*y;
+            }
+        }
+    }
+}
 
 /// Complete collision-safe key for per-search transposition caching.
 /// Prevents reusing scores across maps, rulesets, alliances, or player perspectives.
@@ -19,6 +115,142 @@ pub struct EvalKey {
     pub rules_hash: u64,
     pub perspective: u16,
     pub evaluator_version: u32,
+}
+
+/// Incremental O(degree)-maintained per-nation positional counters kept exact across
+/// `apply_claim` / `undo_claim` / `rollback_to`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalState {
+    pub territory_count: Vec<u16>,
+    pub interior_count: Vec<u16>,
+    pub frontier_count: Vec<u16>,
+    pub exposed_cap_edges: Vec<u16>,
+    pub unclaimed_count: u32,
+}
+
+impl EvalState {
+    pub fn recompute(board: &FastBoard) -> Self {
+        let n_nations = board.nation_ids.len();
+        let n_tiles = board.num_tiles();
+        let mut st = Self {
+            territory_count: vec![0; n_nations],
+            interior_count: vec![0; n_nations],
+            frontier_count: vec![0; n_nations],
+            exposed_cap_edges: vec![0; n_nations],
+            unclaimed_count: 0,
+        };
+        for ti in 0..n_tiles {
+            match board.owner[ti] {
+                None => st.unclaimed_count += 1,
+                Some(ni) => {
+                    st.territory_count[ni] += 1;
+                    let mut enemy_nbs = 0u16;
+                    for &nb in board.adj(ti) {
+                        if let Some(other) = board.owner[nb] {
+                            if other != ni && !board.are_allied(ni, other) {
+                                enemy_nbs += 1;
+                            }
+                        }
+                    }
+                    if enemy_nbs > 0 {
+                        st.frontier_count[ni] += 1;
+                        if board.is_capital[ti] {
+                            st.exposed_cap_edges[ni] += enemy_nbs;
+                        }
+                    } else {
+                        st.interior_count[ni] += 1;
+                    }
+                }
+            }
+        }
+        st
+    }
+}
+
+/// Public Campaign feature cache indexed by integer tile/nation index so MCTS rollouts
+/// factor in visible buildings, settlements, silos, and supply with zero string lookups.
+#[derive(Clone, Debug)]
+pub struct CampaignCache {
+    pub tile_bonus: Vec<f32>,
+    pub tile_income: Vec<f32>,
+    pub tile_is_ammo_camp: Bitset,
+    pub tile_is_silo: Bitset,
+    pub tile_unsupplied: Bitset,
+    pub nation_misc_bonus: Vec<f32>,
+}
+
+impl CampaignCache {
+    pub fn build(game: &Game, board: &FastBoard, unsupplied: &BTreeSet<String>) -> Self {
+        let n_tiles = board.num_tiles();
+        let mut tile_bonus = vec![0.0f32; n_tiles];
+        let mut tile_income = vec![0.0f32; n_tiles];
+        let mut tile_is_ammo_camp = Bitset::new(n_tiles);
+        let mut tile_is_silo = Bitset::new(n_tiles);
+        let mut tile_unsupplied = Bitset::new(n_tiles);
+        let mut nation_misc_bonus = vec![0.0f32; board.nation_ids.len()];
+
+        if !board.campaign_enabled {
+            return Self {
+                tile_bonus,
+                tile_income,
+                tile_is_ammo_camp,
+                tile_is_silo,
+                tile_unsupplied,
+                nation_misc_bonus,
+            };
+        }
+
+        for ti in 0..n_tiles {
+            let tid = &board.ids()[ti];
+            if unsupplied.contains(tid) {
+                tile_unsupplied.set(ti);
+            }
+            if let Some(s) = game.campaign.settlements.get(tid) {
+                let (b, inc) = match s.tier {
+                    SettlementTier::Town => (1.0, 2.0),
+                    SettlementTier::City => (2.2, 4.0),
+                    SettlementTier::Metropolis => (3.6, 7.0),
+                };
+                tile_bonus[ti] += b;
+                tile_income[ti] += inc;
+            }
+            if let Some(b) = game.campaign.buildings.get(tid) {
+                let level_mult = 1.0 + 0.25 * f32::from(b.level.saturating_sub(1));
+                let base = if b.damaged { 0.4 } else { 1.4 };
+                tile_bonus[ti] += base * level_mult;
+                if !b.damaged {
+                    match b.kind {
+                        BuildingKind::Factory => {
+                            tile_income[ti] += 5.0 * f32::from(b.level.max(1));
+                        }
+                        BuildingKind::AmmoCamp => tile_is_ammo_camp.set(ti),
+                        BuildingKind::ResearchCenter if b.level >= 3 => tile_is_silo.set(ti),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for (ni, nid) in board.nation_ids.iter().enumerate() {
+            if let Some(econ) = game.campaign.economy.get(nid) {
+                let mut m = 0.0f32;
+                if econ.ammo == 0 {
+                    m -= 1.2;
+                }
+                let tech_sum = econ.tech.military + econ.tech.industry + econ.tech.defense;
+                m += f32::from(tech_sum) * 0.55;
+                nation_misc_bonus[ni] = m;
+            }
+        }
+
+        Self {
+            tile_bonus,
+            tile_income,
+            tile_is_ammo_camp,
+            tile_is_silo,
+            tile_unsupplied,
+            nation_misc_bonus,
+        }
+    }
 }
 
 /// Immutable integer-indexed map topology built once per map and shared via `Arc`.
@@ -64,7 +296,8 @@ impl FastTopology {
     }
 }
 
-/// Compact integer-indexed board representation sharing immutable `Arc<FastTopology>`.
+/// Compact integer-indexed board representation sharing immutable `Arc<FastTopology>`
+/// and maintaining incremental O(degree) `EvalState`.
 #[derive(Clone, Debug)]
 pub struct FastBoard {
     pub topology: Arc<FastTopology>,
@@ -80,12 +313,13 @@ pub struct FastBoard {
     pub alliances_enabled: bool,
     pub rules_hash: u64,
     pub hash: u64,
+    pub eval_state: EvalState,
 }
 
 impl FastBoard {
     pub fn from_game(game: &Game, adjacency: &AdjacencyTable) -> Self {
         let topo = Arc::new(FastTopology::from_adjacency(adjacency));
-        Self::from_game_with_topology(game, &topo)
+        Self::from_game_with_arc(game, topo)
     }
 
     pub fn from_game_with_topology(game: &Game, topo: &FastTopology) -> Self {
@@ -142,6 +376,13 @@ impl FastBoard {
             &alliances,
         );
 
+        let dummy_state = EvalState {
+            territory_count: Vec::new(),
+            interior_count: Vec::new(),
+            frontier_count: Vec::new(),
+            exposed_cap_edges: Vec::new(),
+            unclaimed_count: 0,
+        };
         let mut board = Self {
             topology,
             owner,
@@ -154,8 +395,10 @@ impl FastBoard {
             alliances_enabled,
             rules_hash,
             hash: 0,
+            eval_state: dummy_state,
         };
         board.hash = board.compute_zobrist();
+        board.eval_state = EvalState::recompute(&board);
         board
     }
 
@@ -202,15 +445,18 @@ impl FastBoard {
         self.nation_ids.iter().position(|n| n == nation_id)
     }
 
+    #[inline]
     pub fn territory_count(&self, nation_idx: usize) -> usize {
-        self.owner
-            .iter()
-            .filter(|&&o| o == Some(nation_idx))
-            .count()
+        self.eval_state
+            .territory_count
+            .get(nation_idx)
+            .copied()
+            .unwrap_or(0) as usize
     }
 
+    #[inline]
     pub fn unclaimed_count(&self) -> usize {
-        self.owner.iter().filter(|o| o.is_none()).count()
+        self.eval_state.unclaimed_count as usize
     }
 
     /// Game phase scalar in `[0.0, 1.0]`: `0.0` = opening (all free), `1.0` = endgame (no free).
@@ -236,15 +482,14 @@ impl FastBoard {
         self.constants.initial_claim_amount as usize + (owned / threshold)
     }
 
-    /// Allied Right of Passage reach set: marks owned tiles plus any allied tiles reachable
-    /// via contiguous owned/allied chains.
-    pub fn friendly_reach_mask(&self, nation_idx: usize) -> Vec<bool> {
+    /// Allied Right of Passage reach bitset (zero heap allocs for maps <= 320 tiles).
+    pub fn friendly_reach_bitset(&self, nation_idx: usize) -> Bitset {
         let n = self.num_tiles();
-        let mut mask = vec![false; n];
+        let mut mask = Bitset::new(n);
         let mut queue = VecDeque::new();
-        for ti in 0..n {
-            if self.owner[ti] == Some(nation_idx) {
-                mask[ti] = true;
+        for (ti, &o) in self.owner.iter().enumerate().take(n) {
+            if o == Some(nation_idx) {
+                mask.set(ti);
                 queue.push_back(ti);
             }
         }
@@ -253,10 +498,10 @@ impl FastBoard {
         }
         while let Some(cur) = queue.pop_front() {
             for &nb in self.adj(cur) {
-                if !mask[nb] {
+                if !mask.contains(nb) {
                     if let Some(o) = self.owner[nb] {
                         if self.are_allied(nation_idx, o) {
-                            mask[nb] = true;
+                            mask.set(nb);
                             queue.push_back(nb);
                         }
                     }
@@ -266,25 +511,31 @@ impl FastBoard {
         mask
     }
 
-    /// Legal frontier targets for `nation_idx`: excludes owned tiles and allied tiles,
-    /// while respecting Allied Right of Passage transit.
+    /// Legacy `Vec<bool>` wrapper around `friendly_reach_bitset`.
+    pub fn friendly_reach_mask(&self, nation_idx: usize) -> Vec<bool> {
+        let bs = self.friendly_reach_bitset(nation_idx);
+        (0..self.num_tiles()).map(|i| bs.contains(i)).collect()
+    }
+
+    /// Legal frontier targets for `nation_idx`: excludes owned and allied tiles,
+    /// using stack-allocated `Bitset` for maps <= 320 tiles.
     pub fn legal_frontier(&self, nation_idx: usize) -> Vec<usize> {
         let n = self.num_tiles();
-        let passable = self.friendly_reach_mask(nation_idx);
-        let mut seen = vec![false; n];
+        let passable = self.friendly_reach_bitset(nation_idx);
+        let mut seen = Bitset::new(n);
         let mut out = Vec::new();
-        for (ti, &is_pass) in passable.iter().enumerate() {
-            if !is_pass {
+        for ti in 0..n {
+            if !passable.contains(ti) {
                 continue;
             }
             for &nb in self.adj(ti) {
-                if seen[nb] {
+                if seen.contains(nb) {
                     continue;
                 }
                 match self.owner[nb] {
                     Some(o) if o == nation_idx || self.are_allied(nation_idx, o) => continue,
                     _ => {
-                        seen[nb] = true;
+                        seen.set(nb);
                         out.push(nb);
                     }
                 }
@@ -303,8 +554,8 @@ impl FastBoard {
                 return false;
             }
         }
-        let passable = self.friendly_reach_mask(nation_idx);
-        self.adj(ti).iter().any(|&nb| passable[nb])
+        let passable = self.friendly_reach_bitset(nation_idx);
+        self.adj(ti).iter().any(|&nb| passable.contains(nb))
     }
 
     #[inline]
@@ -316,9 +567,62 @@ impl FastBoard {
         splitmix64((ti as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ tag)
     }
 
-    /// Applies an ownership change in place and updates `self.hash` in O(1).
-    /// Returns `(previous_owner, previous_is_capital)` for exact rollback via `undo_claim`.
+    /// Helper computing a tile's local contribution to `EvalState`.
     #[inline]
+    fn tile_local_stats(&self, ti: usize) -> (Option<usize>, bool, u16) {
+        let Some(ni) = self.owner[ti] else {
+            return (None, false, 0);
+        };
+        let mut enemy_nbs = 0u16;
+        for &nb in self.adj(ti) {
+            if let Some(other) = self.owner[nb] {
+                if other != ni && !self.are_allied(ni, other) {
+                    enemy_nbs += 1;
+                }
+            }
+        }
+        (Some(ni), self.is_capital[ti], enemy_nbs)
+    }
+
+    #[inline]
+    fn adjust_eval_tile(&mut self, ti: usize, sign: i32) {
+        let (owner, is_cap, enemy_nbs) = self.tile_local_stats(ti);
+        match owner {
+            None => {
+                if sign > 0 {
+                    self.eval_state.unclaimed_count += 1;
+                } else {
+                    self.eval_state.unclaimed_count -= 1;
+                }
+            }
+            Some(ni) => {
+                if sign > 0 {
+                    self.eval_state.territory_count[ni] += 1;
+                    if enemy_nbs > 0 {
+                        self.eval_state.frontier_count[ni] += 1;
+                        if is_cap {
+                            self.eval_state.exposed_cap_edges[ni] += enemy_nbs;
+                        }
+                    } else {
+                        self.eval_state.interior_count[ni] += 1;
+                    }
+                } else {
+                    self.eval_state.territory_count[ni] -= 1;
+                    if enemy_nbs > 0 {
+                        self.eval_state.frontier_count[ni] -= 1;
+                        if is_cap {
+                            self.eval_state.exposed_cap_edges[ni] -= enemy_nbs;
+                        }
+                    } else {
+                        self.eval_state.interior_count[ni] -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies an ownership change in place, updating both `self.hash` in O(1) and
+    /// `self.eval_state` in O(degree). Returns `(previous_owner, previous_is_capital)`.
     pub fn apply_claim(
         &mut self,
         ti: usize,
@@ -326,10 +630,28 @@ impl FastBoard {
         new_is_cap: bool,
     ) -> (Option<usize>, bool) {
         let prev = (self.owner[ti], self.is_capital[ti]);
+        if prev == (new_owner, new_is_cap) {
+            return prev;
+        }
+        // Subtract old local stats for `ti` and all neighbors.
+        self.adjust_eval_tile(ti, -1);
+        for k in 0..self.topology.adj[ti].len() {
+            let nb = self.topology.adj[ti][k];
+            self.adjust_eval_tile(nb, -1);
+        }
+
+        // Update owner, capital flag, and Zobrist hash in O(1).
         self.hash ^= Self::zobrist_entry(ti, prev.0, prev.1);
         self.owner[ti] = new_owner;
         self.is_capital[ti] = new_is_cap;
         self.hash ^= Self::zobrist_entry(ti, new_owner, new_is_cap);
+
+        // Add new local stats for `ti` and all neighbors.
+        self.adjust_eval_tile(ti, 1);
+        for k in 0..self.topology.adj[ti].len() {
+            let nb = self.topology.adj[ti][k];
+            self.adjust_eval_tile(nb, 1);
+        }
         prev
     }
 
@@ -349,7 +671,6 @@ impl FastBoard {
 
         if let Some(def_idx) = defender {
             if was_cap && self.mode == GameMode::Regicide {
-                // Regicide elimination: neutralize all remaining tiles of the defeated nation.
                 for idx in 0..self.num_tiles() {
                     if self.owner[idx] == Some(def_idx) {
                         let p = self.apply_claim(idx, None, false);
@@ -357,7 +678,6 @@ impl FastBoard {
                     }
                 }
             } else if was_cap {
-                // Conquest / Blitzkrieg: promote a remaining defender tile to capital if any exist.
                 let has_other_cap = (0..self.num_tiles())
                     .any(|idx| self.owner[idx] == Some(def_idx) && self.is_capital[idx]);
                 if !has_other_cap {
@@ -372,7 +692,7 @@ impl FastBoard {
         }
     }
 
-    /// Undoes an in-place claim made by `apply_claim`, restoring `self.hash` in O(1).
+    /// Undoes an in-place claim made by `apply_claim`, restoring `self.hash` and `self.eval_state`.
     #[inline]
     pub fn undo_claim(&mut self, ti: usize, prev_owner: Option<usize>, prev_is_cap: bool) {
         let _ = self.apply_claim(ti, prev_owner, prev_is_cap);
@@ -407,41 +727,33 @@ impl FastBoard {
         false
     }
 
-    /// Counts how many non-allied enemy tiles touch `nation_idx`'s capital(s).
+    /// O(1) read of non-allied enemy tiles touching `nation_idx`'s capital(s).
+    #[inline]
     pub fn capital_enemy_neighbors(&self, nation_idx: usize) -> usize {
-        let mut threats = 0usize;
-        for ti in 0..self.num_tiles() {
-            if self.owner[ti] == Some(nation_idx) && self.is_capital[ti] {
-                threats += self
-                    .adj(ti)
-                    .iter()
-                    .filter(|&&nb| {
-                        self.owner[nb]
-                            .is_some_and(|o| o != nation_idx && !self.are_allied(nation_idx, o))
-                    })
-                    .count();
-            }
-        }
-        threats
+        self.eval_state
+            .exposed_cap_edges
+            .get(nation_idx)
+            .copied()
+            .unwrap_or(0) as usize
     }
 
-    /// Counts connected components of `nation_idx`'s territories in O(V + E).
+    /// Counts connected components of `nation_idx`'s territories in O(V + E) using `Bitset`.
     pub fn connected_components(&self, nation_idx: usize) -> usize {
         let n = self.num_tiles();
-        let mut visited = vec![false; n];
+        let mut visited = Bitset::new(n);
         let mut queue = VecDeque::new();
         let mut comps = 0usize;
         for start in 0..n {
-            if self.owner[start] != Some(nation_idx) || visited[start] {
+            if self.owner[start] != Some(nation_idx) || visited.contains(start) {
                 continue;
             }
             comps += 1;
-            visited[start] = true;
+            visited.set(start);
             queue.push_back(start);
             while let Some(cur) = queue.pop_front() {
                 for &nb in self.adj(cur) {
-                    if self.owner[nb] == Some(nation_idx) && !visited[nb] {
-                        visited[nb] = true;
+                    if self.owner[nb] == Some(nation_idx) && !visited.contains(nb) {
+                        visited.set(nb);
                         queue.push_back(nb);
                     }
                 }
@@ -460,7 +772,6 @@ impl FastBoard {
         let mut is_ap = vec![false; n];
         let mut timer = 0u32;
 
-        // Iterative DFS to avoid stack overflow on huge maps.
         for root in 0..n {
             if self.owner[root] != Some(nation_idx) || disc[root] != 0 {
                 continue;
@@ -520,7 +831,7 @@ impl FastBoard {
             return 0;
         }
         let n = self.num_tiles();
-        let mut visited = vec![false; n];
+        let mut visited = Bitset::new(n);
         let mut queue = VecDeque::new();
         let mut owned_other = 0usize;
         for ti in 0..n {
@@ -529,7 +840,7 @@ impl FastBoard {
             }
             owned_other += 1;
             if self.is_capital[ti] {
-                visited[ti] = true;
+                visited.set(ti);
                 queue.push_back(ti);
             }
         }
@@ -539,8 +850,9 @@ impl FastBoard {
         let mut reached = queue.len();
         while let Some(cur) = queue.pop_front() {
             for &nb in self.adj(cur) {
-                if nb != target_idx && self.owner[nb] == Some(defender_idx) && !visited[nb] {
-                    visited[nb] = true;
+                if nb != target_idx && self.owner[nb] == Some(defender_idx) && !visited.contains(nb)
+                {
+                    visited.set(nb);
                     reached += 1;
                     queue.push_back(nb);
                 }
@@ -563,11 +875,17 @@ impl FastBoard {
         }
         let mut out = BTreeSet::new();
         for nid in &self.nation_ids {
-            let status = compute_supply_status_with_campaign(
+            let allies: BTreeSet<String> = if self.alliances_enabled {
+                game.allied_nation_ids(nid).into_iter().collect()
+            } else {
+                BTreeSet::new()
+            };
+            let status = compute_supply_status_with_allies(
                 nid,
                 &game.claims,
                 adjacency,
                 Some(&game.campaign),
+                &allies,
             );
             out.extend(status.unsupplied);
         }

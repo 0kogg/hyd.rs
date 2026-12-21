@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use poise::serenity_prelude as serenity;
-use risk_ai::{
-    accuracy_from_avg_loss, analyze_transition_with_topology, format_eval_badge, MoveGrade,
-};
+use risk_ai::{accuracy_from_avg_loss, analyze_transition_with_arc, format_eval_badge, MoveGrade};
 use risk_service::GENERIC_CMD_RGB;
 use risk_storage::{list_replays, load_replay, reconstruct_game_at};
 
@@ -157,13 +155,14 @@ pub async fn build_summary_embed(
         } else {
             frame.actor_name.clone()
         };
-        let analysis = analyze_transition_with_topology(
+        let analysis = analyze_transition_with_arc(
             &before,
             &after,
-            &bundle.topology,
+            std::sync::Arc::clone(&bundle.topology),
             &bundle.adjacency,
             &nation_id,
             &label,
+            frame.attempted_targets.as_deref(),
         );
         let entry = loss_by_player.entry(label.clone()).or_insert((0.0, 0));
         entry.0 += analysis.ev_loss;
@@ -299,18 +298,22 @@ pub async fn build_turn_payload(
                 .nation_by_leader(&frame.actor_id)
                 .map(|n| n.identifier.id.clone())
             {
-                let analysis = analyze_transition_with_topology(
+                let analysis = analyze_transition_with_arc(
                     &before,
                     &after,
-                    &bundle.topology,
+                    std::sync::Arc::clone(&bundle.topology),
                     &bundle.adjacency,
                     &nid,
                     &frame.actor_name,
+                    frame.attempted_targets.as_deref(),
                 );
                 desc.push_str(&format!(
                     "\n\n**Riskgine (Beta):** {}",
                     format_eval_badge(&analysis)
                 ));
+                if analysis.has_luck && analysis.luck.abs() >= 0.4 {
+                    desc.push_str(&format!(" · Luck: {:+.1}", analysis.luck));
+                }
                 if !analysis.tags.is_empty() {
                     desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
                 }
@@ -323,7 +326,7 @@ pub async fn build_turn_payload(
         .description(desc)
         .image(format!("attachment://{filename}"))
         .footer(serenity::CreateEmbedFooter::new(format!(
-            "Replay ID: {} · Riskgine v5 (Beta, Experimental)",
+            "Replay ID: {} · Riskgine v6 (Beta, Experimental)",
             replay.id
         )));
     let rows = replay_scrubber_buttons(gid, &replay.id, idx, max_turn);
