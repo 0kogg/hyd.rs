@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/risk-map",
     "crates/risk-core",
+    "crates/risk-ai",
     "crates/risk-render",
     "crates/risk-storage",
     "crates/risk-service",
@@ -22,6 +23,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 lru = "0.12"
 png = "0.17"
 rand = "0.8"
+risk-ai = { path = "crates/risk-ai" }
 risk-core = { path = "crates/risk-core" }
 risk-map = { path = "crates/risk-map" }
 risk-render = { path = "crates/risk-render" }

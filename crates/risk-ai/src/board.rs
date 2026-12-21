@@ -1,0 +1,163 @@
+use std::collections::{BTreeSet, HashMap};
+
+use risk_core::{
+    compute_supply_status_with_campaign, Feature, Game, GameConstants, GameMode, TerritoryType,
+};
+use risk_map::AdjacencyTable;
+
+/// Compact integer-indexed representation of a `Game` for fast Riskgine evaluation.
+#[derive(Clone, Debug)]
+pub struct FastBoard {
+    pub ids: Vec<String>,
+    pub id_to_idx: HashMap<String, usize>,
+    pub adj: Vec<Vec<usize>>,
+    /// Owner nation index (`0..nation_ids.len()`), or `None` if unclaimed.
+    pub owner: Vec<Option<usize>>,
+    pub is_capital: Vec<bool>,
+    pub nation_ids: Vec<String>,
+    pub mode: GameMode,
+    pub constants: GameConstants,
+    pub campaign_enabled: bool,
+    pub hash: u64,
+}
+
+impl FastBoard {
+    pub fn from_game(game: &Game, adjacency: &AdjacencyTable) -> Self {
+        let mut ids: Vec<String> = adjacency.territory_ids().map(str::to_owned).collect();
+        ids.sort();
+        let mut id_to_idx = HashMap::with_capacity(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            id_to_idx.insert(id.clone(), i);
+        }
+        let mut adj = vec![Vec::new(); ids.len()];
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(nbs) = adjacency.neighbors(id) {
+                for nb in nbs {
+                    if let Some(&j) = id_to_idx.get(nb) {
+                        adj[i].push(j);
+                    }
+                }
+            }
+        }
+        let nation_ids: Vec<String> = game
+            .nations
+            .iter()
+            .map(|n| n.identifier.id.clone())
+            .collect();
+        let mut nation_idx = HashMap::with_capacity(nation_ids.len());
+        for (ni, nid) in nation_ids.iter().enumerate() {
+            nation_idx.insert(nid.as_str(), ni);
+        }
+
+        let mut owner = vec![None; ids.len()];
+        let mut is_capital = vec![false; ids.len()];
+        for c in &game.claims {
+            if let (Some(&ti), Some(&ni)) = (
+                id_to_idx.get(&c.territory.identity.raw_value),
+                nation_idx.get(c.identifier.id.as_str()),
+            ) {
+                owner[ti] = Some(ni);
+                is_capital[ti] = c.territory.territory_type == TerritoryType::Capital;
+            }
+        }
+
+        let mut board = Self {
+            ids,
+            id_to_idx,
+            adj,
+            owner,
+            is_capital,
+            nation_ids,
+            mode: game.mode,
+            constants: game.constants,
+            campaign_enabled: game.is_feature_enabled(Feature::Campaign),
+            hash: 0,
+        };
+        board.hash = board.compute_zobrist();
+        board
+    }
+
+    pub fn nation_index(&self, nation_id: &str) -> Option<usize> {
+        self.nation_ids.iter().position(|n| n == nation_id)
+    }
+
+    pub fn territory_count(&self, nation_idx: usize) -> usize {
+        self.owner
+            .iter()
+            .filter(|&&o| o == Some(nation_idx))
+            .count()
+    }
+
+    pub fn compute_zobrist(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for (ti, &o) in self.owner.iter().enumerate() {
+            let tag = match o {
+                Some(ni) => ((ni as u64) + 1) << 1 | u64::from(self.is_capital[ti]),
+                None => 0,
+            };
+            h ^= splitmix64((ti as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ tag);
+        }
+        h
+    }
+
+    pub fn unsupplied_tiles(&self, game: &Game, adjacency: &AdjacencyTable) -> BTreeSet<String> {
+        if !self.campaign_enabled {
+            return BTreeSet::new();
+        }
+        let mut out = BTreeSet::new();
+        for nid in &self.nation_ids {
+            let status = compute_supply_status_with_campaign(
+                nid,
+                &game.claims,
+                adjacency,
+                Some(&game.campaign),
+            );
+            out.extend(status.unsupplied);
+        }
+        out
+    }
+
+    /// Computes exact capture probability for `nation_idx` attacking `target_idx`.
+    pub fn attack_win_prob(&self, nation_idx: usize, target_idx: usize) -> f64 {
+        let Some(defender_idx) = self.owner[target_idx] else {
+            return 1.0;
+        };
+        if defender_idx == nation_idx {
+            return 0.0;
+        }
+        if self.mode == GameMode::Blitzkrieg {
+            return 1.0;
+        }
+        let def_cap = self.is_capital[target_idx];
+        let mut atk_dice = 1u32;
+        let mut def_dice = 1u32;
+        let atk_sides = 8u32;
+        let mut def_sides = 6u32;
+        for &nb in &self.adj[target_idx] {
+            match self.owner[nb] {
+                Some(o) if o == nation_idx => {
+                    atk_dice += if self.is_capital[nb] {
+                        1 + self.constants.capital_attack_bonus
+                    } else {
+                        1
+                    };
+                }
+                Some(o) if o == defender_idx => {
+                    def_dice += 1;
+                    if def_cap {
+                        def_sides += 1 + self.constants.capital_defense_bonus;
+                    }
+                }
+                _ => {}
+            }
+        }
+        crate::dice_lut::win_probability(atk_dice, atk_sides, def_dice, def_sides)
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}

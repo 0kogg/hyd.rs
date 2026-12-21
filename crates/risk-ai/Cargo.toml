@@ -1,0 +1,9 @@
+[package]
+name = "risk-ai"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+risk-core.workspace = true
+risk-map.workspace = true

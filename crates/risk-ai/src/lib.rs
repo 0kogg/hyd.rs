@@ -1,0 +1,115 @@
+pub mod board;
+pub mod dice_lut;
+pub mod eval;
+pub mod search;
+
+pub use board::FastBoard;
+pub use dice_lut::win_probability;
+pub use eval::{evaluate_board, EvalResult};
+pub use search::{analyze_transition, format_eval_badge, recommend_move, MoveAnalysis, MoveGrade};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use risk_core::{
+        Game, GameConstants, GameMode, GamePhase, LegacyClaim, LegacyClaimedTerritory,
+        LegacyTerritoryIdentity, StringId, TerritoryType,
+    };
+    use risk_map::{AdjacencyTable, Border, RkmMap, Territory};
+
+    fn test_adj() -> AdjacencyTable {
+        let vertices = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|id| Territory {
+                id: id.to_owned(),
+                nuclei: vec![],
+            })
+            .collect();
+        let edges = [("A", "B"), ("B", "C"), ("C", "D")]
+            .into_iter()
+            .map(|(a, b)| Border {
+                from: a.to_owned(),
+                to: b.to_owned(),
+            })
+            .collect();
+        AdjacencyTable::from_map(&RkmMap {
+            codename: "ai-test".to_owned(),
+            display_name: "AI Test".to_owned(),
+            author: "test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        })
+    }
+
+    fn claim(nid: &str, tid: &str, kind: TerritoryType) -> LegacyClaim {
+        LegacyClaim {
+            identifier: StringId::new(nid),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: tid.to_owned(),
+                },
+                territory_type: kind,
+            },
+        }
+    }
+
+    #[test]
+    fn exact_dice_lut_matches_sanity_bounds() {
+        // Equal d6 vs d6 has ties going to defender, so attacker wins < 50%.
+        let p_eq = win_probability(1, 6, 1, 6);
+        assert!((p_eq - (15.0 / 36.0)).abs() < 1e-9);
+        // Stronger attacker (3d8 vs 1d6) wins ~83%.
+        let p_strong = win_probability(3, 8, 1, 6);
+        assert!(p_strong > 0.80 && p_strong < 0.90);
+        // Zero dice edge cases.
+        assert_eq!(win_probability(0, 8, 1, 6), 0.0);
+        assert_eq!(win_probability(1, 8, 0, 6), 1.0);
+    }
+
+    #[test]
+    fn riskgine_evaluates_recommends_and_grades_moves() {
+        let adj = test_adj();
+        let mut before = Game::new(
+            "g-ai",
+            GameMode::Conquest,
+            GameConstants::default(),
+            risk_core::palette_preset(None),
+            vec![],
+        )
+        .unwrap();
+        let pal = before.palette.clone();
+        before.map_codename = "ai-test".to_owned();
+        before.add_player("p1", "Alice").unwrap();
+        before
+            .create_nation(&pal.sorted_color_set[0], "p1")
+            .unwrap();
+        before.add_player("p2", "Bob").unwrap();
+        before
+            .create_nation(&pal.sorted_color_set[1], "p2")
+            .unwrap();
+        let n1 = before.nations[0].identifier.id.clone();
+        let n2 = before.nations[1].identifier.id.clone();
+        before.claims = vec![
+            claim(&n1, "A", TerritoryType::Capital),
+            claim(&n2, "D", TerritoryType::Capital),
+        ];
+        before.phase = GamePhase::Active;
+
+        let board = FastBoard::from_game(&before, &adj);
+        assert_ne!(board.hash, 0);
+        let recs = recommend_move(&before, &adj, &n1, 1);
+        assert_eq!(recs, vec!["B".to_owned()]);
+
+        let mut after = before.clone();
+        after.claims.push(claim(&n1, "B", TerritoryType::Plain));
+        after.claims.push(claim(&n1, "C", TerritoryType::Plain));
+
+        let analysis = analyze_transition(&before, &after, &adj, &n1, "Alice (@alice)");
+        assert!(analysis.eval_delta > 0.0);
+        assert!(analysis.after_win_prob > analysis.before_win_prob);
+        assert!(analysis.commentary.contains("Alice (@alice)"));
+    }
+}

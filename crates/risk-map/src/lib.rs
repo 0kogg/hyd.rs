@@ -142,6 +142,10 @@ impl AdjacencyTable {
     pub fn is_empty(&self) -> bool {
         self.neighbors.is_empty()
     }
+
+    pub fn territory_ids(&self) -> impl Iterator<Item = &str> {
+        self.neighbors.keys().map(String::as_str)
+    }
 }
 
 /// Sidecar metadata stored at `res/maps/metadata/<codename>.json`.
