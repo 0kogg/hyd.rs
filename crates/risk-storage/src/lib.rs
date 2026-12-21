@@ -103,7 +103,10 @@ mod tests {
         let file = std::fs::File::open(&created).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         assert_eq!(archive.len(), 1);
-        assert_eq!(archive.by_index(0).unwrap().name(), "g1/game1.json");
+        assert_eq!(
+            archive.by_index(0).unwrap().name().unwrap().as_ref(),
+            "g1/game1.json"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
