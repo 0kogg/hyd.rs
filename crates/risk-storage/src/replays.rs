@@ -311,6 +311,44 @@ pub fn list_replays(paths: &DataPaths, guild_id: &str, limit: usize) -> Vec<Repl
     out
 }
 
+/// Loads every completed replay whose server currently permits Riskgine training use.
+pub fn load_training_replays(paths: &DataPaths) -> Vec<MatchReplay> {
+    let root = paths.replays_dir();
+    let Ok(groups) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for group in groups.flatten() {
+        let group_path = group.path();
+        if !group_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&group_path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if stem.starts_with("active-") {
+                continue;
+            }
+            if let Ok(replay) = read_json::<MatchReplay>(&path) {
+                if replay.allows_training(paths) {
+                    out.push(replay);
+                }
+            }
+        }
+    }
+    out.sort_by_key(|r| r.ended_at);
+    out
+}
+
 /// Deletes finished replays older than `REPLAY_TTL_SECONDS`.
 pub fn prune_expired_replays(paths: &DataPaths, now_seconds: i64) -> usize {
     let root = paths.replays_dir();

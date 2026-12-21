@@ -17,11 +17,11 @@ pub use configs::{
 pub use env::load_dotenv;
 pub use migrate::{migrate_from_java, resolve_source_res_dir, MigrateOptions, MigrateReport};
 pub use paths::DataPaths;
-pub use replays::rounds_allowed_for_training;
 pub use replays::{
-    diff_claims, finalize_active_replay, list_replays, load_replay, prune_expired_replays,
-    reconstruct_game_at, record_active_replay_frame, record_active_replay_frame_with_attempts,
-    save_replay, ClaimDelta, MatchReplay, ReplayFrame, ReplaySummary, REPLAY_TTL_SECONDS,
+    diff_claims, finalize_active_replay, list_replays, load_replay, load_training_replays,
+    prune_expired_replays, reconstruct_game_at, record_active_replay_frame,
+    record_active_replay_frame_with_attempts, rounds_allowed_for_training, save_replay, ClaimDelta,
+    MatchReplay, ReplayFrame, ReplaySummary, REPLAY_TTL_SECONDS,
 };
 
 #[cfg(test)]
@@ -284,6 +284,13 @@ mod tests {
             "Alice",
             "Claimed 9Z",
         );
+        let rid = finalize_active_replay(&paths, "1", "c1", Some("Alice".to_owned())).unwrap();
+        let loaded = load_replay(&paths, "1", &rid).unwrap();
+        assert_eq!(loaded.frames.len(), 1);
+        assert!(loaded.allow_training_data);
+        assert!(loaded.allows_training(&paths));
+        assert_eq!(load_training_replays(&paths).len(), 1);
+
         let opted_out = ServerConfig {
             allow_training_data: false,
             ..ServerConfig::default_for(1)
@@ -291,12 +298,9 @@ mod tests {
         let cfg_path = paths.server_config_file(1);
         std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
         write_json_atomic(&cfg_path, &opted_out).unwrap();
-        let rid = finalize_active_replay(&paths, "1", "c1", Some("Alice".to_owned())).unwrap();
-        let loaded = load_replay(&paths, "1", &rid).unwrap();
-        assert_eq!(loaded.frames.len(), 1);
-        assert!(!loaded.allow_training_data);
         assert!(!loaded.allows_training(&paths));
         assert!(!rounds_allowed_for_training(&paths, "1"));
+        assert!(load_training_replays(&paths).is_empty());
 
         let g0 = reconstruct_game_at(&loaded, 0).unwrap();
         assert_eq!(g0.claims.len(), before.claims.len());

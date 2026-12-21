@@ -3,6 +3,7 @@ pub mod dice_lut;
 pub mod eval;
 pub mod mcts;
 pub mod search;
+pub mod train;
 
 pub use board::{
     splitmix64, Bitset, CampaignCache, EvalKey, EvalState, FastBoard, FastTopology,

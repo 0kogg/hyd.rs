@@ -7,3 +7,4 @@ version.workspace = true
 [dependencies]
 risk-core.workspace = true
 risk-map.workspace = true
+risk-storage.workspace = true
