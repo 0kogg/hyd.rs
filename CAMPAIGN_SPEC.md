@@ -41,6 +41,7 @@ All extra state lives in `LegacySave.extra["campaign"]` (omitted when empty) so 
 - `Repair Depot`: `10` funds, `8` mp | auto-repairs 1 damaged building on self or neighbor each turn (repair/demolish `5`).
 - `Ammo Camp`: `8` funds, `6` mp | `+8` ammo/turn (repair/demolish `4`).
 - `Research Center`: `14` funds, `12` mp | unlocks tech & upgrades to `Lv2` (`14` funds) and `Lv3 Nuclear Silo` (`18` funds). `Lv3` Silo has `3` funds/turn upkeep and shields itself and adjacent owned tiles like AA. Capturing or directly nuking a `Lv2`/`Lv3` degrades it 1 level and damages it.
+- `Spy Center`: `12` funds, `8` mp | unlocks `/spy` (`1` op/turn at `Lv1 Normal`, `2` at `Lv2 Stealth` [`12f`], `3` at `Lv3 Shadow` [`16f`]; repair/demolish `6`).
 
 ### 4. 3-Branch Tech Tree (`/research <branch>`)
 Requires an undamaged `Research Center` of at least the target tier (`Lv1 = 10`, `Lv2 = 14`, `Lv3 = 18` funds):
@@ -53,6 +54,14 @@ Requires an undamaged `Research Center` of at least the target tier (`Lv1 = 10`,
 - **`/nuke <target> <tier>`:**
   - `Nuclear Bomber` (needs undamaged `Research Center Lv2+` or `Airport`): `22` funds (`18` w/ Mil Lv2), `15` mp, `8` ammo. AA-interceptable (`80% -> 35%`, `20%` w/ Def Lv2). Hits target + up to 2 adjacent enemy tiles (`-1` claim penalty).
   - `Nuclear Missile` (needs undamaged `Lv3 Nuclear Silo`): `34` funds (`30` w/ Mil Lv2), `20` mp, `12` ammo. `100%` unshielded / `85%` vs AA. Hits target + all adjacent enemy tiles (`-2` claim penalty).
+  - `Stealth Missile` (needs `Military Lv3` + undamaged `Lv3 Nuclear Silo`): `48` funds (`44` w/ Mil Lv2), `25` mp, `16` ammo. Bypasses all detectors/AA (`100%` hit chance). Any missile striking a `Research Center` also drops the defender's highest unlocked tech branch by 1 level.
+- **`/spy <action> [player] [territory]` (covert, ephemeral results on success):**
+  - `View`: free public dossier (territories, settlements, building count); sensitive fields are `[REDACTED]`.
+  - `Intel` (`5f/3mp`): private report with exact funds, manpower, ammo, civilians, tech, building locations, and unsupplied tiles.
+  - `SabotageTile` (`12f/8mp`): privately damages an enemy building (or raids `-3` ammo).
+  - `SabotageResearch` (`14f/10mp`, needs `Spy Center Lv2+`): privately drops target's highest tech level by 1.
+  - `CounterIntel` (`8f/6mp`): `3` turns of `-20%` enemy spy success and higher expose risk.
+  - Caught spies trigger a public alert (Stealth/Shadow spies rarely expose the sender).
 - **Rails (`/build Rail`):** `8` funds (`6` w/ Ind Lv2), `5` mp. Connects two adjacent owned tiles for supply.
 - **Random events:** `10%` per turn small positive bonus (`+4` funds or `+1` settlement growth).
 
