@@ -14,7 +14,7 @@ Slash commands for returning later (within 7 days):
 ### Opt-In Realtime Analysis (`Feature::Analysis`)
 Enableable in `/create features:` (off by default, works in both standalone modes and `Campaign`):
 - **Game comes first:** Every move commits, saves, and posts the normal turn embed immediately with zero delay.
-- **Async commentary follow-up:** After the turn message is sent, Riskgine evaluates the before/after state in the background and posts a short playful reaction using `Nickname (@username)` (e.g. `"Oh, that's a blunder from Nick (@user)!"`, `"Brilliant move from Nick (@user)!"`, `"Inaccuracy from Nick (@user)."`).
+- **In-place embed edit (no spam):** After the turn message is sent, Riskgine evaluates the before/after state in the background and **edits that same turn message** to add a short playful line using `Nickname (@username)` (e.g. `"Oh, that's a blunder from Nick (@user)!"`, `"Brilliant move from Nick (@user)!"`, `"Inaccuracy from Nick (@user)."`).
 - **Fairness in Campaign:** Public realtime analysis only evaluates public board state (territories, supply lines, visible buildings/settlements, economy estimates) and never leaks hidden spy operations or private intel.
 
 ## 2. Compact 7-Day Match Replays
