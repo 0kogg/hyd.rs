@@ -1,6 +1,6 @@
 use poise::serenity_prelude as serenity;
 use risk_core::{AllianceStatus, EndReason, Feature};
-use risk_service::{sanitize_error_message, DEFAULT_BORDER_RGB};
+use risk_service::{parse_territories, sanitize_error_message, DEFAULT_BORDER_RGB};
 
 use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
 use crate::util::{format_player_bold, format_player_name, send_public_followup};
@@ -384,6 +384,117 @@ pub async fn graph(ctx: Context<'_>) -> Result<(), BotError> {
             .embed(embed)
             .attachment(serenity::CreateAttachment::bytes(png, "ally-graph.png"))
             .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Transfer one or more non-capital territories to a mutual ally.
+#[poise::command(slash_command, guild_only, aliases("cede"))]
+pub async fn give(
+    ctx: Context<'_>,
+    #[description = "Mutual ally to receive the territories"] player: serenity::User,
+    #[description = "Territories to give (e.g. 1A, 2A..4A)"] territories: String,
+) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+    let (gid, cid) = guild_and_channel(ctx)?;
+    let uid = ctx.author().id.get().to_string();
+    let tid = player.id.get().to_string();
+
+    let parsed = match parse_territories(&territories) {
+        Ok(list) if !list.is_empty() => list,
+        Ok(_) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_error_embed(
+                        "give",
+                        "Please specify at least one territory.",
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(e) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_error_embed("give", &e))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let lock = ctx.data().service.game_lock(&gid, &cid);
+    let _guard = lock.lock().await;
+    let Some(mut game) = ctx.data().service.load_game(&gid, &cid)? else {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed("give", "No game exists in this channel."))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    let (Some(n1), Some(n2)) = (
+        game.nation_by_leader(&uid).map(|n| n.identifier.id.clone()),
+        game.nation_by_leader(&tid).map(|n| n.identifier.id.clone()),
+    ) else {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "give",
+                    "One of the players provided is not in the game.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let ev = match game.give_territories(&n1, &n2, &parsed) {
+        Ok(e) => e,
+        Err(e) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .embed(make_error_embed(
+                        "give",
+                        &sanitize_error_message(&e.to_string()),
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    ctx.data().service.save_game(&gid, &game)?;
+    let from_lbl = format_player_bold(
+        &game,
+        ctx.cache(),
+        &ev.from_leader.identifier.id,
+        &ev.from_leader.name,
+    );
+    let to_lbl = format_player_bold(
+        &game,
+        ctx.cache(),
+        &ev.to_leader.identifier.id,
+        &ev.to_leader.name,
+    );
+    let tile_list = ev.transferred.join(", ");
+    let png = ctx.data().service.render_game(game).await?;
+    let embed = serenity::CreateEmbed::new()
+        .color(DEFAULT_BORDER_RGB)
+        .title("Territories Transferred")
+        .description(format!("{from_lbl} gave **{tile_list}** to {to_lbl}."))
+        .image("attachment://map.png");
+    send_public_followup(
+        ctx,
+        Some("Territories transferred."),
+        None,
+        embed,
+        Some(serenity::CreateAttachment::bytes((*png).clone(), "map.png")),
     )
     .await?;
     Ok(())

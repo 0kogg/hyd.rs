@@ -103,6 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 commands::alliances::ally(),
                 commands::alliances::unally(),
                 commands::alliances::alliances(),
+                commands::alliances::give(),
                 commands::admin::kick(),
                 commands::admin::end(),
                 commands::admin::analysis(),

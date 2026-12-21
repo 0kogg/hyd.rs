@@ -109,6 +109,13 @@ impl Dice {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct GiveEvent {
+    pub from_leader: LegacyPlayer,
+    pub to_leader: LegacyPlayer,
+    pub transferred: Vec<String>,
+}
+
 /// Combat resolver trait (mirrors `com.riskrieg.core.api.game.Attack`).
 pub trait AttackResolver {
     #[allow(clippy::too_many_arguments)]
@@ -892,24 +899,52 @@ impl Game {
             .collect()
     }
 
+    /// Allied Right of Passage: returns this nation's owned tiles plus any allied tiles
+    /// reachable from them through contiguous chains of owned/allied tiles.
+    fn friendly_reach_set(&self, nation_id: &str, adjacency: &AdjacencyTable) -> HashSet<String> {
+        let allies = self.allied_nation_ids(nation_id);
+        let mut owned: HashSet<&str> = HashSet::new();
+        let mut ally_tiles: HashSet<&str> = HashSet::new();
+        for c in &self.claims {
+            let tid = c.territory.identity.raw_value.as_str();
+            if c.identifier.id == nation_id {
+                owned.insert(tid);
+            } else if allies.contains(&c.identifier.id) {
+                ally_tiles.insert(tid);
+            }
+        }
+        let mut passable: HashSet<String> = owned.iter().map(|s| (*s).to_owned()).collect();
+        if ally_tiles.is_empty() {
+            return passable;
+        }
+        let mut queue: VecDeque<String> = passable.iter().cloned().collect();
+        while let Some(cur) = queue.pop_front() {
+            if let Some(neighbors) = adjacency.neighbors(&cur) {
+                for n in neighbors {
+                    if ally_tiles.contains(n.as_str()) && passable.insert(n.clone()) {
+                        queue.push_back(n.clone());
+                    }
+                }
+            }
+        }
+        passable
+    }
+
     pub fn claimable_territories(
         &self,
         nation_id: &str,
         adjacency: &AdjacencyTable,
     ) -> BTreeSet<String> {
         let allies = self.allied_nation_ids(nation_id);
-        let mut owned = HashSet::new();
         let mut blocked = HashSet::new();
         for c in &self.claims {
-            if c.identifier.id == nation_id {
-                owned.insert(c.territory.identity.raw_value.as_str());
-                blocked.insert(c.territory.identity.raw_value.as_str());
-            } else if allies.contains(&c.identifier.id) {
+            if c.identifier.id == nation_id || allies.contains(&c.identifier.id) {
                 blocked.insert(c.territory.identity.raw_value.as_str());
             }
         }
+        let passable = self.friendly_reach_set(nation_id, adjacency);
         let mut out = BTreeSet::new();
-        for id in owned {
+        for id in &passable {
             if let Some(neighbors) = adjacency.neighbors(id) {
                 for n in neighbors {
                     if !blocked.contains(n.as_str()) {
@@ -931,20 +966,17 @@ impl Game {
             return 0;
         }
         let allies = self.allied_nation_ids(nation_id);
-        let mut owned: HashSet<&str> = HashSet::new();
         let mut blocked: HashSet<&str> = HashSet::new();
         for c in &self.claims {
             let tid = c.territory.identity.raw_value.as_str();
-            if c.identifier.id == nation_id {
-                owned.insert(tid);
-                blocked.insert(tid);
-            } else if allies.contains(&c.identifier.id) {
+            if c.identifier.id == nation_id || allies.contains(&c.identifier.id) {
                 blocked.insert(tid);
             }
         }
+        let passable = self.friendly_reach_set(nation_id, adjacency);
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = VecDeque::new();
-        for id in owned {
+        for id in &passable {
             if let Some(neighbors) = adjacency.neighbors(id) {
                 for n in neighbors {
                     if !blocked.contains(n.as_str()) && visited.insert(n.clone()) {
@@ -1248,21 +1280,16 @@ impl Game {
                     )));
                 }
 
-                let mut owned_ids: HashSet<String> = self
-                    .claims
-                    .iter()
-                    .filter(|c| c.identifier.id == nation_id)
-                    .map(|c| c.territory.identity.raw_value.clone())
-                    .collect();
+                let mut passable_ids = self.friendly_reach_set(nation_id, adjacency);
                 let not_neighboring: Vec<&str> = if blitzkrieg {
-                    // Snaking: each target may neighbor an owned tile or an earlier target in this turn.
+                    // Snaking: each target may neighbor an owned/allied-passage tile or an earlier target in this turn.
                     let mut missing = Vec::new();
                     for t in &targets {
-                        let touches_owned = adjacency
+                        let touches_passable = adjacency
                             .neighbors(t)
-                            .is_some_and(|ns| ns.iter().any(|n| owned_ids.contains(n.as_str())));
-                        if touches_owned {
-                            owned_ids.insert(t.clone());
+                            .is_some_and(|ns| ns.iter().any(|n| passable_ids.contains(n.as_str())));
+                        if touches_passable {
+                            passable_ids.insert(t.clone());
                         } else {
                             missing.push(t.as_str());
                         }
@@ -1272,16 +1299,16 @@ impl Game {
                     targets
                         .iter()
                         .filter(|t| {
-                            !adjacency
-                                .neighbors(t)
-                                .is_some_and(|ns| ns.iter().any(|n| owned_ids.contains(n.as_str())))
+                            !adjacency.neighbors(t).is_some_and(|ns| {
+                                ns.iter().any(|n| passable_ids.contains(n.as_str()))
+                            })
                         })
                         .map(String::as_str)
                         .collect()
                 };
                 if !not_neighboring.is_empty() {
                     return Err(GameError::InvalidState(format!(
-                        "The following territories are not neighboring your nation: {}",
+                        "The following territories are not neighboring your nation (or connected allies): {}",
                         not_neighboring.join(", ")
                     )));
                 }
@@ -1367,10 +1394,10 @@ impl Game {
                                     .collect();
                                 while targets.len() < allowed {
                                     let mut frontier: BTreeSet<String> = BTreeSet::new();
-                                    for oid in &owned_ids {
+                                    for oid in &passable_ids {
                                         if let Some(ns) = adjacency.neighbors(oid) {
                                             for n in ns {
-                                                if !owned_ids.contains(n)
+                                                if !passable_ids.contains(n)
                                                     && !seen.contains(n)
                                                     && !ally_tiles.contains(n.as_str())
                                                 {
@@ -1386,7 +1413,7 @@ impl Game {
                                     }
                                     candidates.shuffle(rng);
                                     let chosen = candidates.swap_remove(0);
-                                    owned_ids.insert(chosen.clone());
+                                    passable_ids.insert(chosen.clone());
                                     seen.insert(chosen.clone());
                                     targets.push(chosen);
                                 }
@@ -1783,6 +1810,123 @@ impl Game {
                 })
             }
         }
+    }
+
+    /// Voluntarily transfer one or more non-capital territories to a mutual ally.
+    pub fn give_territories(
+        &mut self,
+        from_nation_id: &str,
+        to_nation_id: &str,
+        territories: &[String],
+    ) -> Result<GiveEvent, GameError> {
+        if self.phase != GamePhase::Active {
+            return Err(GameError::InvalidState(
+                "Territories can only be given during an active game.".to_owned(),
+            ));
+        }
+        if !self.is_feature_enabled(Feature::Alliances) {
+            return Err(GameError::InvalidState(
+                "Alliances are not enabled for this game.".to_owned(),
+            ));
+        }
+        if from_nation_id == to_nation_id {
+            return Err(GameError::InvalidState(
+                "You cannot give territories to yourself.".to_owned(),
+            ));
+        }
+        if !self
+            .allied_nation_ids(from_nation_id)
+            .contains(to_nation_id)
+        {
+            return Err(GameError::InvalidState(
+                "You can only give territories to a mutual ally.".to_owned(),
+            ));
+        }
+        if territories.is_empty() {
+            return Err(GameError::InvalidState(
+                "Please specify at least one territory.".to_owned(),
+            ));
+        }
+
+        let from_nation = self
+            .nation(from_nation_id)
+            .ok_or_else(|| GameError::InvalidState("Your nation was not found.".to_owned()))?
+            .clone();
+        let to_nation = self
+            .nation(to_nation_id)
+            .ok_or_else(|| GameError::InvalidState("Target ally nation was not found.".to_owned()))?
+            .clone();
+        let from_leader = self
+            .player(&from_nation.leader_identifier.id)
+            .cloned()
+            .ok_or_else(|| GameError::InvalidState("Your player was not found.".to_owned()))?;
+        let to_leader = self
+            .player(&to_nation.leader_identifier.id)
+            .cloned()
+            .ok_or_else(|| {
+                GameError::InvalidState("Target ally player was not found.".to_owned())
+            })?;
+
+        let mut unique: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw in territories {
+            let tid = raw.trim().to_ascii_uppercase();
+            if !tid.is_empty() && seen.insert(tid.clone()) {
+                unique.push(tid);
+            }
+        }
+        if unique.is_empty() {
+            return Err(GameError::InvalidState(
+                "Please specify at least one territory.".to_owned(),
+            ));
+        }
+
+        let owned_count = self
+            .claims
+            .iter()
+            .filter(|c| c.identifier.id == from_nation_id)
+            .count();
+        if unique.len() >= owned_count {
+            return Err(GameError::InvalidState(
+                "You must keep at least 1 territory.".to_owned(),
+            ));
+        }
+
+        for tid in &unique {
+            let Some(claim) = self
+                .claims
+                .iter()
+                .find(|c| c.territory.identity.raw_value == *tid)
+            else {
+                return Err(GameError::InvalidState(format!(
+                    "Territory `{tid}` is not claimed."
+                )));
+            };
+            if claim.identifier.id != from_nation_id {
+                return Err(GameError::InvalidState(format!(
+                    "You do not own territory `{tid}`."
+                )));
+            }
+            if claim.territory.territory_type == TerritoryType::Capital {
+                return Err(GameError::InvalidState(format!(
+                    "You cannot give away your capital (`{tid}`)."
+                )));
+            }
+        }
+
+        let to_ident = to_nation.identifier.clone();
+        for claim in &mut self.claims {
+            if seen.contains(&claim.territory.identity.raw_value) {
+                claim.identifier = to_ident.clone();
+            }
+        }
+        self.updated_time = LegacyInstant::now();
+
+        Ok(GiveEvent {
+            from_leader,
+            to_leader,
+            transferred: unique,
+        })
     }
 
     fn is_allied_victory(&self) -> bool {

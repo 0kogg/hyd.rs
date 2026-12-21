@@ -27,7 +27,8 @@ pub use campaign::{
 
 pub use game::{
     AllianceEvent, AllianceStatus, AttackResolver, BlitzAttack, BlitzPocketEvent, ClaimEvent,
-    ClaimOverride, Dice, EndReason, Game, GameError, StandardAttack, TurnOrder, UpdateEvent,
+    ClaimOverride, Dice, EndReason, Game, GameError, GiveEvent, StandardAttack, TurnOrder,
+    UpdateEvent,
 };
 pub use legacy::{
     Feature, GameConstants, GameMode, GamePhase, LegacyAlliance, LegacyClaim,
@@ -1287,5 +1288,97 @@ mod tests {
 
         // P3 has an undamaged Airport; stays Blue.
         assert_eq!(game.claim_by_territory("P3").unwrap().identifier.id, n_blue);
+    }
+
+    #[test]
+    fn allied_right_of_passage_and_give_territories() {
+        // Linear chain: A1 -- B1 -- B2 -- N1 -- C1
+        let adj = test_graph(
+            &["A1", "B1", "B2", "N1", "C1"],
+            &[("A1", "B1"), ("B1", "B2"), ("B2", "N1"), ("N1", "C1")],
+        );
+        let mut game = Game::new(
+            "g-ally-transit",
+            GameMode::Conquest,
+            GameConstants::default(),
+            palette_preset(None),
+            vec![LegacyFeatureFlag {
+                feature: Feature::Alliances,
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        game.map_codename = "ally-test".to_owned();
+        let pal = game.palette.clone();
+        game.add_player("p1", "Alice").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Bob").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        game.add_player("p3", "Charlie").unwrap();
+        game.create_nation(&pal.sorted_color_set[2], "p3").unwrap();
+        let n_a = game.nations[0].identifier.id.clone();
+        let n_b = game.nations[1].identifier.id.clone();
+        let n_c = game.nations[2].identifier.id.clone();
+
+        game.claims = vec![
+            make_claim(&n_a, "A1", TerritoryType::Capital),
+            make_claim(&n_b, "B1", TerritoryType::Capital),
+            make_claim(&n_b, "B2", TerritoryType::Plain),
+            make_claim(&n_c, "N1", TerritoryType::Plain),
+            make_claim(&n_c, "C1", TerritoryType::Capital),
+        ];
+        game.phase = GamePhase::Active;
+        // Mutual alliance between Alice and Bob.
+        game.ally(&n_a, &n_b).unwrap();
+        game.ally(&n_b, &n_a).unwrap();
+
+        // Alice is behind Bob's B1--B2 wall, yet N1 is claimable via Allied Right of Passage.
+        let claimable = game.claimable_territories(&n_a, &adj);
+        assert!(claimable.contains("N1"));
+        assert!(!claimable.contains("B1"));
+        assert!(!claimable.contains("B2"));
+
+        // Alice still cannot attack/claim Bob's own tile B2.
+        let mut rng = StdRng::seed_from_u64(42);
+        let err = game
+            .claim(
+                &n_a,
+                &["B2".to_owned()],
+                ClaimOverride::Exact,
+                &adj,
+                &AlwaysWin,
+                &mut rng,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("allies"), "unexpected error: {err}");
+
+        // Alice CAN claim N1 through Bob's connected territories.
+        game.claim(
+            &n_a,
+            &["N1".to_owned()],
+            ClaimOverride::Exact,
+            &adj,
+            &AlwaysWin,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(game.claim_by_territory("N1").unwrap().identifier.id, n_a);
+
+        // Bob cannot give away his capital B1.
+        assert!(game
+            .give_territories(&n_b, &n_a, &["B1".to_owned()])
+            .is_err());
+
+        // Bob CAN give non-capital B2 to Alice.
+        let give_ev = game
+            .give_territories(&n_b, &n_a, &["B2".to_owned()])
+            .unwrap();
+        assert_eq!(give_ev.transferred, vec!["B2".to_owned()]);
+        assert_eq!(game.claim_by_territory("B2").unwrap().identifier.id, n_a);
+
+        // Now Bob only owns 1 tile; cannot give away his last territory.
+        assert!(game
+            .give_territories(&n_b, &n_a, &["B1".to_owned()])
+            .is_err());
     }
 }
