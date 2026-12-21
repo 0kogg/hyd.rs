@@ -135,9 +135,7 @@ pub async fn help(
         serenity::CreateButton::new_link(SOURCE_URL).label("Source"),
         serenity::CreateButton::new_link(ISSUES_URL).label("Report bug"),
     ];
-    let invite = ctx
-        .data()
-        .upstream_invite_for(ctx.guild_id().map(|g| g.get()));
+    let invite = ctx.data().upstream_invite();
     if !invite.is_empty() {
         buttons.push(serenity::CreateButton::new_link(invite).label("Community"));
     }

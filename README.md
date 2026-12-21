@@ -115,7 +115,7 @@ Relative to `RISKRIEG_HOME` (auto-detects `./res` or `../res` if unset):
 - `RISKRIEG_HOME`: runtime data root (auto-detects `./res` or `../res`).
 - `DISCORD_TOKEN`: bot token (overrides `res/auth/auth.json`).
 - `DISCORD_OWNER_IDS`: comma-separated owner Discord user IDs.
-- `RISKRIEG_UPSTREAM_INVITE`: default community/server invite shown in `/help`. `/config server` overrides it per guild.
+- `RISKRIEG_UPSTREAM_INVITE`: default community/server invite shown in `/help`. `/config bot` overrides it globally (owner-only).
 - `RISKRIEG_UPTIME_KUMA_URL`: full Uptime Kuma push URL. Sends `status=up&msg=OK&ping=0` every 60 seconds. Leave blank to disable.
 - `RUST_LOG`: log level filter (default: `info`).
 

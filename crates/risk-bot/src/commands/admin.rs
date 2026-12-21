@@ -41,14 +41,14 @@ pub enum ServerConfigItem {
     KickOnServerExit,
     #[name = "Mention the next player on their turn"]
     MentionOnTurn,
-    #[name = "Community server invite (shown in /help)"]
-    UpstreamInvite,
 }
 
 #[derive(poise::ChoiceParameter)]
 pub enum BotConfigItem {
     #[name = "Register slash commands on startup"]
     RegisterCommandsOnStartup,
+    #[name = "Community server invite (shown in /help)"]
+    UpstreamInvite,
 }
 
 #[derive(poise::ChoiceParameter)]
@@ -310,8 +310,7 @@ pub async fn config(_ctx: Context<'_>) -> Result<(), BotError> {
 pub async fn server(
     ctx: Context<'_>,
     #[description = "Setting to change"] item: ServerConfigItem,
-    #[description = "Enable/disable toggle"] enabled: Option<bool>,
-    #[description = "Community invite URL"] invite: Option<String>,
+    #[description = "Enable or disable"] enabled: bool,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let has_manage = ctx
@@ -335,52 +334,15 @@ pub async fn server(
     let path = ctx.data().service.paths.server_config_file(gid);
     let mut cfg =
         read_json::<ServerConfig>(&path).unwrap_or_else(|_| ServerConfig::default_for(gid));
+    let state_word = if enabled { "enabled" } else { "disabled" };
     let status_msg = match item {
         ServerConfigItem::KickOnServerExit => {
-            let Some(val) = enabled else {
-                ctx.send(
-                    poise::CreateReply::default()
-                        .embed(make_error_embed(
-                            "config",
-                            "Please set `enabled` to `True` or `False`.",
-                        ))
-                        .ephemeral(true),
-                )
-                .await?;
-                return Ok(());
-            };
-            cfg.kick_on_server_exit = val;
-            format!(
-                "**kickOnServerExit** is now `{}`.",
-                if val { "enabled" } else { "disabled" }
-            )
+            cfg.kick_on_server_exit = enabled;
+            format!("**kickOnServerExit** is now `{state_word}`.")
         }
         ServerConfigItem::MentionOnTurn => {
-            let Some(val) = enabled else {
-                ctx.send(
-                    poise::CreateReply::default()
-                        .embed(make_error_embed(
-                            "config",
-                            "Please set `enabled` to `True` or `False`.",
-                        ))
-                        .ephemeral(true),
-                )
-                .await?;
-                return Ok(());
-            };
-            cfg.mention_on_turn = val;
-            format!(
-                "**mentionOnTurn** is now `{}`.",
-                if val { "enabled" } else { "disabled" }
-            )
-        }
-        ServerConfigItem::UpstreamInvite => {
-            cfg.upstream_invite = invite.unwrap_or_default().trim().to_owned();
-            if cfg.upstream_invite.is_empty() {
-                "**upstreamInvite** reset to default.".to_owned()
-            } else {
-                format!("**upstreamInvite** updated to `{}`.", cfg.upstream_invite)
-            }
+            cfg.mention_on_turn = enabled;
+            format!("**mentionOnTurn** is now `{state_word}`.")
         }
     };
     write_json_atomic(&path, &cfg)?;
@@ -397,8 +359,9 @@ pub async fn server(
 #[poise::command(slash_command, guild_only)]
 pub async fn bot(
     ctx: Context<'_>,
-    #[description = "Setting"] _item: BotConfigItem,
-    #[description = "Enable or disable"] enabled: bool,
+    #[description = "Setting to change"] item: BotConfigItem,
+    #[description = "Enable or disable"] enabled: Option<bool>,
+    #[description = "Community invite URL (blank resets to env default)"] invite: Option<String>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     if !ctx.data().is_owner(ctx.author().id.get()) {
@@ -410,13 +373,41 @@ pub async fn bot(
         .await?;
         return Ok(());
     }
-    let cfg = BotConfig {
-        register_commands_on_startup: enabled,
+    let path = ctx.data().service.paths.bot_config_file();
+    let mut cfg = read_json::<BotConfig>(&path).unwrap_or_default();
+    let status_msg = match item {
+        BotConfigItem::RegisterCommandsOnStartup => {
+            let Some(val) = enabled else {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .embed(make_error_embed(
+                            "config",
+                            "Please set `enabled` to `True` or `False`.",
+                        ))
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            };
+            cfg.register_commands_on_startup = val;
+            format!(
+                "**registerCommandsOnStartup** is now `{}`.",
+                if val { "enabled" } else { "disabled" }
+            )
+        }
+        BotConfigItem::UpstreamInvite => {
+            cfg.upstream_invite = invite.unwrap_or_default().trim().to_owned();
+            if cfg.upstream_invite.is_empty() {
+                "**upstreamInvite** reset to env default.".to_owned()
+            } else {
+                format!("**upstreamInvite** updated to `{}`.", cfg.upstream_invite)
+            }
+        }
     };
-    write_json_atomic(&ctx.data().service.paths.bot_config_file(), &cfg)?;
+    write_json_atomic(&path, &cfg)?;
     ctx.send(
         poise::CreateReply::default()
-            .embed(make_success_embed("config", "Bot configuration updated."))
+            .embed(make_success_embed("config", &status_msg))
             .ephemeral(true),
     )
     .await?;
@@ -431,21 +422,20 @@ pub async fn view(ctx: Context<'_>) -> Result<(), BotError> {
     let cfg = read_json::<ServerConfig>(&ctx.data().service.paths.server_config_file(gid))
         .unwrap_or_else(|_| ServerConfig::default_for(gid));
     let mut desc = format!(
-        "**kickOnServerExit:** `{}`\n**mentionOnTurn:** `{}`\n**upstreamInvite:** `{}`",
-        cfg.kick_on_server_exit,
-        cfg.mention_on_turn,
-        if cfg.upstream_invite.is_empty() {
-            "(default)"
-        } else {
-            &cfg.upstream_invite
-        }
+        "**kickOnServerExit:** `{}`\n**mentionOnTurn:** `{}`",
+        cfg.kick_on_server_exit, cfg.mention_on_turn,
     );
     if ctx.data().is_owner(ctx.author().id.get()) {
         let bot_cfg =
             read_json::<BotConfig>(&ctx.data().service.paths.bot_config_file()).unwrap_or_default();
         desc.push_str(&format!(
-            "\n\n**registerCommandsOnStartup:** `{}`",
-            bot_cfg.register_commands_on_startup
+            "\n\n**registerCommandsOnStartup:** `{}`\n**upstreamInvite:** `{}`",
+            bot_cfg.register_commands_on_startup,
+            if bot_cfg.upstream_invite.is_empty() {
+                "(env default)"
+            } else {
+                &bot_cfg.upstream_invite
+            }
         ));
     }
     ctx.send(

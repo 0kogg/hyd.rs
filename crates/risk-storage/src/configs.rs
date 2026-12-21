@@ -104,6 +104,8 @@ where
 pub struct BotConfig {
     #[serde(default = "default_true")]
     pub register_commands_on_startup: bool,
+    #[serde(default)]
+    pub upstream_invite: String,
 }
 
 fn default_true() -> bool {
@@ -114,6 +116,7 @@ impl Default for BotConfig {
     fn default() -> Self {
         Self {
             register_commands_on_startup: true,
+            upstream_invite: String::new(),
         }
     }
 }

@@ -83,15 +83,13 @@ impl BotState {
             .unwrap_or(true)
     }
 
-    pub fn upstream_invite_for(&self, guild_id: Option<u64>) -> String {
-        if let Some(gid) = guild_id {
-            if let Ok(cfg) = risk_storage::read_json::<risk_storage::ServerConfig>(
-                &self.service.paths.server_config_file(gid),
-            ) {
-                let trimmed = cfg.upstream_invite.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_owned();
-                }
+    pub fn upstream_invite(&self) -> String {
+        if let Ok(cfg) = risk_storage::read_json::<risk_storage::BotConfig>(
+            &self.service.paths.bot_config_file(),
+        ) {
+            let trimmed = cfg.upstream_invite.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
             }
         }
         self.upstream_invite_default.clone()
