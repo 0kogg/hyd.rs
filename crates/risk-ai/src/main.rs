@@ -1,22 +1,15 @@
 use std::time::Instant;
 
-use risk_ai::{analyze_transition, recommend_move, FastBoard, FastTopology};
+use risk_ai::{
+    analyze_transition, recommend_move, search_best_move_mcts, FastBoard, FastTopology, MctsConfig,
+};
 use risk_core::{
     palette_preset, Game, GameConstants, GameMode, GamePhase, LegacyClaim, LegacyClaimedTerritory,
     LegacyTerritoryIdentity, StringId, TerritoryType,
 };
 use risk_map::{AdjacencyTable, Border, RkmMap, Territory};
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = args.first().map(String::as_str).unwrap_or("bench");
-    if mode != "bench" && mode != "arena" {
-        eprintln!("Usage: risk-ai [bench|arena]");
-        std::process::exit(1);
-    }
-
-    // Build a 10x10 grid graph (100 territories) for fast deterministic benchmarking.
-    let size = 10usize;
+fn build_grid(size: usize) -> AdjacencyTable {
     let mut vertices = Vec::with_capacity(size * size);
     let mut edges = Vec::new();
     for r in 0..size {
@@ -40,7 +33,7 @@ fn main() {
             }
         }
     }
-    let adj = AdjacencyTable::from_map(&RkmMap {
+    AdjacencyTable::from_map(&RkmMap {
         codename: "grid10".to_owned(),
         display_name: "Grid 10x10".to_owned(),
         author: "risk-ai".to_owned(),
@@ -49,13 +42,15 @@ fn main() {
         base_layer_png: vec![],
         text_layer_png: None,
         checksum: [0; 64],
-    });
+    })
+}
 
+fn new_match(size: usize, mode: GameMode) -> (Game, String, String) {
     let mut game = Game::new(
-        "bench",
-        GameMode::Conquest,
+        "arena",
+        mode,
         GameConstants {
-            initial_claim_amount: 4,
+            initial_claim_amount: 3,
             ..Default::default()
         },
         palette_preset(None),
@@ -64,12 +59,13 @@ fn main() {
     .expect("game");
     game.map_codename = "grid10".to_owned();
     let pal = game.palette.clone();
-    game.add_player("p1", "Riskgine").unwrap();
+    game.add_player("p1", "Riskgine-MCTS").unwrap();
     game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
-    game.add_player("p2", "Opponent").unwrap();
+    game.add_player("p2", "Riskgine-Beam").unwrap();
     game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
     let n1 = game.nations[0].identifier.id.clone();
     let n2 = game.nations[1].identifier.id.clone();
+    let max = size - 1;
     game.claims = vec![
         LegacyClaim {
             identifier: StringId::new(n1.clone()),
@@ -81,17 +77,93 @@ fn main() {
             },
         },
         LegacyClaim {
-            identifier: StringId::new(n2),
+            identifier: StringId::new(n2.clone()),
             territory: LegacyClaimedTerritory {
                 identity: LegacyTerritoryIdentity {
-                    raw_value: "9_9".to_owned(),
+                    raw_value: format!("{max}_{max}"),
                 },
                 territory_type: TerritoryType::Capital,
             },
         },
     ];
     game.phase = GamePhase::Active;
+    (game, n1, n2)
+}
 
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = args.first().map(String::as_str).unwrap_or("bench");
+
+    if mode == "arena" {
+        let games = args
+            .get(1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(6);
+        let adj = build_grid(6);
+        let mut mcts_wins = 0usize;
+        let mut beam_wins = 0usize;
+        let mut draws = 0usize;
+        let t0 = Instant::now();
+        let cfg = MctsConfig {
+            budget_ms: 25,
+            max_iterations: 24,
+            rollout_plies: 3,
+            exploration: 1.15,
+        };
+        for g_idx in 0..games {
+            let (mut game, n1, n2) = new_match(6, GameMode::Blitzkrieg);
+            for turn in 0..40 {
+                let actor = if (turn + g_idx).is_multiple_of(2) {
+                    &n1
+                } else {
+                    &n2
+                };
+                let limit = game.allowed_claim_amount(actor, &adj) as usize;
+                if limit == 0 {
+                    break;
+                }
+                let targets = if actor == &n1 {
+                    search_best_move_mcts(&game, &adj, actor, limit, cfg).best_targets
+                } else {
+                    recommend_move(&game, &adj, actor, limit)
+                };
+                for tid in targets {
+                    game.claims
+                        .retain(|c| c.territory.identity.raw_value != tid);
+                    game.claims.push(LegacyClaim {
+                        identifier: StringId::new(actor.as_str()),
+                        territory: LegacyClaimedTerritory {
+                            identity: LegacyTerritoryIdentity { raw_value: tid },
+                            territory_type: TerritoryType::Plain,
+                        },
+                    });
+                }
+                let _ = game.resolve_blitzkrieg_pockets(actor, &adj);
+                let c1 = game.claims.iter().filter(|c| c.identifier.id == n1).count();
+                let c2 = game.claims.iter().filter(|c| c.identifier.id == n2).count();
+                if c1 == 0 || c2 == 0 {
+                    break;
+                }
+            }
+            let c1 = game.claims.iter().filter(|c| c.identifier.id == n1).count();
+            let c2 = game.claims.iter().filter(|c| c.identifier.id == n2).count();
+            if c1 > c2 {
+                mcts_wins += 1;
+            } else if c2 > c1 {
+                beam_wins += 1;
+            } else {
+                draws += 1;
+            }
+        }
+        println!(
+            "Riskgine Arena ({games} games in {:.2}s): MCTS {mcts_wins} - Beam {beam_wins} - Draws {draws}",
+            t0.elapsed().as_secs_f64()
+        );
+        return;
+    }
+
+    let adj = build_grid(10);
+    let (game, n1, _) = new_match(10, GameMode::Conquest);
     let topo = FastTopology::from_adjacency(&adj);
     let mut after = game.clone();
     let t0 = Instant::now();
@@ -114,8 +186,14 @@ fn main() {
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "Riskgine v2.1 {mode}: {iterations} full analyses on 100-tile grid in {elapsed_ms:.2} ms ({:.2} ms/move)",
+        "Riskgine v3 bench: {iterations} full analyses on 100-tile grid in {elapsed_ms:.2} ms ({:.2} ms/move)",
         elapsed_ms / iterations as f64
     );
-    println!("Top beam line: {}", recs.join(", "));
+    let mcts = search_best_move_mcts(&game, &adj, &n1, 4, MctsConfig::default());
+    println!(
+        "MCTS ({} iters, {} TT hits): {}",
+        mcts.iterations,
+        mcts.tt_hits,
+        mcts.best_targets.join(", ")
+    );
 }

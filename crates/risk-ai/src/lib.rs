@@ -1,13 +1,16 @@
 pub mod board;
 pub mod dice_lut;
 pub mod eval;
+pub mod mcts;
 pub mod search;
 
 pub use board::{FastBoard, FastTopology};
 pub use dice_lut::win_probability;
 pub use eval::{evaluate_board, EvalResult};
+pub use mcts::{search_best_move_mcts, MctsConfig, MctsResult};
 pub use search::{
-    analyze_transition, format_eval_badge, format_win_bar, recommend_move, MoveAnalysis, MoveGrade,
+    accuracy_from_avg_loss, analyze_transition, enemy_best_response_loss, format_eval_badge,
+    format_win_bar, recommend_move, recommend_move_with_board, MoveAnalysis, MoveGrade,
 };
 
 #[cfg(test)]
@@ -190,5 +193,25 @@ mod tests {
         // Win bar formatting produces exact width.
         let bar = format_win_bar(0.5, 10);
         assert_eq!(bar.chars().count(), 10);
+
+        // Accuracy curve monotonicity.
+        assert_eq!(accuracy_from_avg_loss(0.0).round() as i32, 100);
+        assert!(accuracy_from_avg_loss(1.0) > accuracy_from_avg_loss(3.0));
+
+        // MCTS search completes cleanly and returns a valid non-empty move.
+        let mcts = search_best_move_mcts(
+            &game,
+            &adj,
+            &n1,
+            3,
+            MctsConfig {
+                budget_ms: 40,
+                max_iterations: 16,
+                rollout_plies: 2,
+                exploration: 1.15,
+            },
+        );
+        assert!(mcts.iterations >= 1);
+        assert!(!mcts.best_targets.is_empty());
     }
 }

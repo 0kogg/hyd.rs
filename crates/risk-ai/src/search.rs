@@ -103,7 +103,7 @@ pub fn recommend_move(
     recommend_move_with_board(game, &board, nation_id, limit, &unsupplied)
 }
 
-fn recommend_move_with_board(
+pub fn recommend_move_with_board(
     game: &Game,
     board: &FastBoard,
     nation_id: &str,
@@ -315,7 +315,15 @@ pub fn analyze_transition(
     let a_score = after_eval.score_for(&after_board, actor_nation_id);
     let b_prob = before_eval.win_prob_for(&before_board, actor_nation_id);
     let a_prob = after_eval.win_prob_for(&after_board, actor_nation_id);
-    let eval_delta = a_score - b_score;
+    let reply_drop = enemy_best_response_loss(
+        after,
+        &after_board,
+        &topo,
+        adjacency,
+        actor_nation_id,
+        &mut tt,
+    );
+    let eval_delta = (a_score - b_score) - reply_drop * 0.18;
 
     let b_unsup_all = before_board.unsupplied_tiles(before, adjacency);
     let allowed = before
@@ -529,6 +537,80 @@ pub fn format_eval_badge(analysis: &MoveAnalysis) -> String {
         analysis.eval_delta,
         pct.clamp(0, 100)
     )
+}
+
+/// Computes a Chess.com-style Accuracy % (`0.0..=100.0`) from average expected-value loss.
+pub fn accuracy_from_avg_loss(avg_ev_loss: f32) -> f32 {
+    (100.0 * (-0.18 * avg_ev_loss.max(0.0)).exp()).clamp(0.0, 100.0)
+}
+
+/// Estimates the strongest neighboring enemy nation's best single-turn counter-attack EV
+/// against `actor_nation_id` on `after_board` (2-turn counter-play lookahead).
+pub fn enemy_best_response_loss(
+    after: &Game,
+    after_board: &FastBoard,
+    topo: &FastTopology,
+    adjacency: &AdjacencyTable,
+    actor_nation_id: &str,
+    tt: &mut HashMap<u64, f32>,
+) -> f32 {
+    let Some(actor_ni) = after_board.nation_index(actor_nation_id) else {
+        return 0.0;
+    };
+    let unsup = after_board.unsupplied_tiles(after, adjacency);
+    let actor_base = *tt.entry(after_board.hash).or_insert_with(|| {
+        evaluate_board(after_board, after, adjacency).score_for(after_board, actor_nation_id)
+    });
+
+    let mut worst_drop = 0.0f32;
+    for (ei, enemy_id) in after_board.nation_ids.iter().enumerate() {
+        if ei == actor_ni || after_board.territory_count(ei) == 0 {
+            continue;
+        }
+        let enemy_limit = after.allowed_claim_amount(enemy_id, adjacency).min(4) as usize;
+        if enemy_limit == 0 {
+            continue;
+        }
+        let enemy_plan =
+            recommend_move_with_board(after, after_board, enemy_id, enemy_limit, &unsup);
+        let mut sim = after.clone();
+        let mut changed = false;
+        for tid in &enemy_plan {
+            let Some(&ti) = after_board.id_to_idx.get(tid) else {
+                continue;
+            };
+            if after_board.owner[ti] != Some(actor_ni) {
+                continue;
+            }
+            let p = after_board.attack_win_prob_with_game(after, ei, ti, &unsup);
+            if p >= 0.55 {
+                changed = true;
+                sim.claims
+                    .retain(|c| c.territory.identity.raw_value != *tid);
+                sim.claims.push(risk_core::LegacyClaim {
+                    identifier: risk_core::StringId::new(enemy_id.as_str()),
+                    territory: risk_core::LegacyClaimedTerritory {
+                        identity: risk_core::LegacyTerritoryIdentity {
+                            raw_value: tid.clone(),
+                        },
+                        territory_type: TerritoryType::Plain,
+                    },
+                });
+            }
+        }
+        if !changed {
+            continue;
+        }
+        let sim_board = FastBoard::from_game_with_topology(&sim, topo);
+        let actor_after_reply = *tt.entry(sim_board.hash).or_insert_with(|| {
+            evaluate_board(&sim_board, &sim, adjacency).score_for(&sim_board, actor_nation_id)
+        });
+        let drop = (actor_base - actor_after_reply).max(0.0);
+        if drop > worst_drop {
+            worst_drop = drop;
+        }
+    }
+    worst_drop
 }
 
 /// Renders a compact unicode win-probability bar (e.g. `🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜`).
