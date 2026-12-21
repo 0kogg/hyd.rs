@@ -1541,6 +1541,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "risk-ai"
+version = "0.1.0"
+dependencies = [
+ "risk-core",
+ "risk-map",
+]
+
+[[package]]
 name = "risk-bot"
 version = "0.1.0"
 dependencies = [
@@ -1548,6 +1556,7 @@ dependencies = [
  "poise",
  "rand",
  "reqwest 0.12.28",
+ "risk-ai",
  "risk-core",
  "risk-map",
  "risk-render",
