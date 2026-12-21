@@ -12,9 +12,9 @@ pub use messages::{
 };
 pub use metrics::Metrics;
 pub use parse::{
-    is_trusted_attachment_url, levenshtein, parse_color, parse_enable, parse_features,
-    parse_game_mode, parse_hex_color, parse_territories, to_title_case, MAX_MAP_BYTES,
-    MAX_PALETTE_BYTES, MAX_PARSED_TERRITORIES,
+    is_trusted_attachment_url, levenshtein, parse_color, parse_enable, parse_feature_selection,
+    parse_features, parse_game_mode, parse_hex_color, parse_territories, resolve_features,
+    to_title_case, FeatureSelection, MAX_MAP_BYTES, MAX_PALETTE_BYTES, MAX_PARSED_TERRITORIES,
 };
 pub use service::{GameService, MapBundle};
 

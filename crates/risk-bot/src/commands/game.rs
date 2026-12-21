@@ -1,5 +1,6 @@
 use poise::serenity_prelude as serenity;
 use rand::rngs::OsRng;
+use rand::seq::SliceRandom;
 use risk_core::{
     compute_all_unsupplied_with_campaign, BlitzAttack, BlitzPocketEvent, CampaignAttack,
     ClaimOverride, EndReason, Feature, Game, GameMode, GamePhase, StandardAttack, TerritoryType,
@@ -9,7 +10,7 @@ use risk_service::{
     DEFAULT_BORDER_RGB, MAX_PALETTE_BYTES,
 };
 
-use crate::commands::setup::PaletteChoice;
+use crate::commands::setup::{PaletteChoice, PALETTE_PRESETS};
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
@@ -473,6 +474,27 @@ pub async fn palette(
         return Ok(());
     }
 
+    if matches!(palette, Some(PaletteChoice::Random)) && file.is_some() {
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(make_error_embed(
+                    "palette",
+                    "Do not use both random and a custom file at once.",
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut rng = OsRng;
+
+    let (resolved_palette, palette_random) = match palette.as_ref() {
+        Some(PaletteChoice::Random) => (PALETTE_PRESETS.choose(&mut rng).copied(), true),
+        Some(other) => (other.as_str(), false),
+        None => (None, false),
+    };
+
     let bytes = if let Some(att) = file {
         Some(
             download_trusted_attachment(&ctx.data().http_client, &att.url, MAX_PALETTE_BYTES)
@@ -483,7 +505,7 @@ pub async fn palette(
     };
     let next_pal = parse_rkp_or_preset(
         &ctx.data().service.paths,
-        palette.as_ref().map(PaletteChoice::as_str),
+        resolved_palette,
         bytes.as_deref(),
     )?;
     if let Err(e) = game.set_palette(next_pal.clone()) {
@@ -513,8 +535,9 @@ pub async fn palette(
         make_success_embed(
             "palette",
             &format!(
-                "The palette was successfully updated to **{}**.",
-                next_pal.name
+                "The palette was successfully updated to **{}**{}.",
+                next_pal.name,
+                if palette_random { " (random)" } else { "" }
             ),
         )
         .image("attachment://palette-display.png"),

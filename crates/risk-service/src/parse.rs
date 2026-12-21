@@ -1,3 +1,4 @@
+use rand::seq::SliceRandom;
 use risk_core::{Feature, GameMode, LegacyColor, LegacyFeatureFlag, LegacyPalette};
 
 pub const MAX_PARSED_TERRITORIES: usize = 1000;
@@ -31,6 +32,87 @@ pub fn parse_enable(input: &str) -> Option<bool> {
 
 pub fn parse_game_mode(input: &str) -> Option<GameMode> {
     GameMode::from_type_name(input.trim())
+}
+
+/// Holds what the user asked for before any randomness runs.
+#[derive(Debug, Default)]
+pub struct FeatureSelection {
+    alliances: bool,
+    campaign: bool,
+    all: bool,
+    random: bool,
+}
+
+/// Pure, deterministic feature parser.
+pub fn parse_feature_selection(input: &str) -> FeatureSelection {
+    let mut selected_features = FeatureSelection::default();
+    for token in input.split(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '/' | '\\')) {
+        if token.is_empty() {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        // don't check levenshtein here, they're short words and all is 3 edits away from anything.
+        if &lower == "all" {
+            selected_features.all = true;
+        } else if &lower == "random" {
+            selected_features.random = true;
+        } else if levenshtein(&lower, "alliances") < 3 {
+            selected_features.alliances = true;
+        } else if levenshtein(&lower, "campaign") < 3 {
+            selected_features.campaign = true;
+        }
+    }
+    selected_features
+}
+
+/// Turns a FeatureSelection into concrete flags + whether randomness actually changed the result.
+pub fn resolve_features(input: &str, rng: &mut impl rand::Rng) -> (Vec<LegacyFeatureFlag>, bool) {
+    const ALL_FEATURES: &[Feature] = &[Feature::Alliances, Feature::Campaign];
+    let selection = parse_feature_selection(input);
+    let mut flags: Vec<LegacyFeatureFlag> = Vec::new();
+    if selection.all {
+        for &feature in ALL_FEATURES {
+            flags.push(LegacyFeatureFlag {
+                feature,
+                enabled: true,
+            });
+        }
+        return (flags, false);
+    }
+    let mut enabled: Vec<Feature> = Vec::new();
+    if selection.alliances {
+        enabled.push(Feature::Alliances);
+    }
+    if selection.campaign {
+        enabled.push(Feature::Campaign);
+    }
+    if !selection.random || ALL_FEATURES.iter().all(|f| enabled.contains(f)) {
+        for feature in enabled {
+            flags.push(LegacyFeatureFlag {
+                feature,
+                enabled: true,
+            });
+        }
+        return (flags, false);
+    }
+    // If it's empty, pick one guaranteed feature.
+    if enabled.is_empty() {
+        if let Some(&picked) = ALL_FEATURES.choose(rng) {
+            enabled.push(picked);
+        }
+    }
+    for &feature in ALL_FEATURES {
+        if !enabled.contains(&feature) && rng.gen_bool(0.5) {
+            enabled.push(feature);
+        }
+    }
+    for feature in enabled {
+        flags.push(LegacyFeatureFlag {
+            feature,
+            enabled: true,
+        });
+    }
+    (flags, true)
 }
 
 pub fn parse_features(input: &str) -> Vec<LegacyFeatureFlag> {
