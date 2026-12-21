@@ -37,7 +37,7 @@ impl Default for EvalWeights {
     }
 }
 
-/// Result of a Riskgine v6 static + counter-threat evaluation across all surviving nations.
+/// Result of a Riskgine v6.1 static + counter-threat evaluation across all surviving nations.
 #[derive(Clone, Debug)]
 pub struct EvalResult {
     /// Raw heuristic score per nation (indexed matching `board.nation_ids`).

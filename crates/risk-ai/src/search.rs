@@ -1,13 +1,23 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use risk_core::{Game, GameMode};
 use risk_map::AdjacencyTable;
 
-use crate::board::{EvalKey, FastBoard, FastTopology};
+use crate::board::{splitmix64, Bitset, EvalKey, FastBoard, FastTopology};
 use crate::eval::{evaluate_board, evaluate_fast_board, EvalWeights};
 
-/// Chess-style move classification emitted by Riskgine v5 (Beta, Experimental).
+/// Maximum uncertain binary outcomes evaluated exactly before switching to budgeted sampling.
+const MAX_EXACT_UNCERTAIN: usize = 6;
+/// Deterministic sampling budget used when a turn has more than `MAX_EXACT_UNCERTAIN` branches.
+const EXACT_ADAPTIVE_SAMPLES: usize = 64;
+/// Lighter sampling budget for state-aware beam re-ranking.
+const BEAM_STATE_SAMPLES: usize = 16;
+/// Shared absolute deadline for a full move-grade analysis (suggestion + enemy replies).
+const ANALYSIS_BUDGET_MS: u64 = 80;
+
+/// Chess-style move classification emitted by Riskgine v6.1 (Beta, Experimental).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MoveGrade {
     Brilliant,
@@ -133,7 +143,18 @@ pub fn recommend_move_with_board(
     limit: usize,
     unsupplied: &BTreeSet<String>,
 ) -> Vec<String> {
-    recommend_move_beam_all(game, board, nation_id, limit, unsupplied, 1)
+    recommend_move_with_board_and_deadline(game, board, nation_id, limit, unsupplied, None)
+}
+
+pub(crate) fn recommend_move_with_board_and_deadline(
+    game: &Game,
+    board: &FastBoard,
+    nation_id: &str,
+    limit: usize,
+    unsupplied: &BTreeSet<String>,
+    deadline: Option<Instant>,
+) -> Vec<String> {
+    recommend_move_beam_all_with_deadline(game, board, nation_id, limit, unsupplied, 1, deadline)
         .into_iter()
         .next()
         .unwrap_or_default()
@@ -148,6 +169,43 @@ pub fn recommend_move_beam_all(
     limit: usize,
     unsupplied: &BTreeSet<String>,
     max_plans: usize,
+) -> Vec<Vec<String>> {
+    recommend_move_beam_all_with_deadline(
+        game, board, nation_id, limit, unsupplied, max_plans, None,
+    )
+}
+
+/// Deduplication key for beam candidates: order-independent deterministic claim sets
+/// collapse to a sorted set, while orders containing uncertain enemy captures are preserved
+/// because sequential probabilities and capital rules can depend on ordering.
+#[inline]
+fn plan_dedup_key(seq: &[usize], board: &FastBoard) -> Vec<usize> {
+    let order_matters =
+        board.mode != GameMode::Blitzkrieg && seq.iter().any(|&ti| board.owner[ti].is_some());
+    if order_matters {
+        seq.to_vec()
+    } else {
+        let mut key = seq.to_vec();
+        key.sort_unstable();
+        key
+    }
+}
+
+/// State-aware adaptive beam search (Riskgine v6.1):
+/// 1. Expand plans with a cheap additive prior.
+/// 2. Deduplicate equivalent action sets *before* sorting.
+/// 3. Re-evaluate only the top candidates on the resulting board using the unified
+///    incremental evaluator and probability-weighted adaptive Expectimax.
+/// 4. Respect an optional absolute deadline, falling back to the cheap prior if exceeded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recommend_move_beam_all_with_deadline(
+    game: &Game,
+    board: &FastBoard,
+    nation_id: &str,
+    limit: usize,
+    unsupplied: &BTreeSet<String>,
+    max_plans: usize,
+    deadline: Option<Instant>,
 ) -> Vec<Vec<String>> {
     if limit == 0 || max_plans == 0 {
         return Vec::new();
@@ -171,26 +229,32 @@ pub fn recommend_move_beam_all(
         }
     }
 
+    let weights = EvalWeights::default();
+    let mut tt: HashMap<EvalKey, f32> = HashMap::new();
+    let expired = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
+
     if board.mode == GameMode::Blitzkrieg {
-        // Progressive beam search for diverse Blitzkrieg snake chains obeying Right of Passage.
-        let base_passable = board.friendly_reach_mask(ni);
+        // Progressive state-aware beam search for diverse Blitzkrieg snake chains.
+        let base_passable = board.friendly_reach_bitset(ni);
         let initial_frontier = board.legal_frontier(ni);
         if initial_frontier.is_empty() {
             return Vec::new();
         }
         let beam_width = adaptive_beam_width(initial_frontier.len(), limit).max(max_plans);
-        let mut beam: Vec<(f64, Vec<usize>, Vec<bool>)> = vec![(0.0, Vec::new(), base_passable)];
+        // (state_ev, cheap_prior, seq, passable_mask)
+        let mut beam: Vec<(f32, f64, Vec<usize>, Bitset)> =
+            vec![(0.0, 0.0, Vec::new(), base_passable)];
         for _step in 0..limit {
-            let mut next_beam: Vec<(f64, Vec<usize>, Vec<bool>)> = Vec::new();
-            for (score, seq, passable) in &beam {
-                let mut seen = vec![false; n_tiles];
+            let mut raw: Vec<(f64, Vec<usize>, Bitset)> = Vec::new();
+            for (_, parent_cheap, seq, passable) in &beam {
+                let mut seen = Bitset::new(n_tiles);
                 let mut candidates = Vec::new();
-                for (ti, &is_p) in passable.iter().enumerate() {
-                    if !is_p {
+                for ti in 0..n_tiles {
+                    if !passable.contains(ti) {
                         continue;
                     }
                     for &nb in board.adj(ti) {
-                        if seen[nb] || passable[nb] {
+                        if seen.contains(nb) || passable.contains(nb) {
                             continue;
                         }
                         if let Some(o) = board.owner[nb] {
@@ -198,12 +262,11 @@ pub fn recommend_move_beam_all(
                                 continue;
                             }
                         }
-                        seen[nb] = true;
+                        seen.set(nb);
                         candidates.push(nb);
                     }
                 }
                 if candidates.is_empty() {
-                    next_beam.push((*score, seq.clone(), passable.clone()));
                     continue;
                 }
                 for nb in candidates {
@@ -211,33 +274,63 @@ pub fn recommend_move_beam_all(
                     let mut nseq = seq.clone();
                     nseq.push(nb);
                     let mut npass = passable.clone();
-                    npass[nb] = true;
-                    next_beam.push((score + val, nseq, npass));
+                    npass.set(nb);
+                    raw.push((parent_cheap + val, nseq, npass));
                 }
             }
-            if next_beam.is_empty() {
+            if raw.is_empty() {
                 break;
             }
-            next_beam.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut seen_sets: BTreeSet<Vec<usize>> = BTreeSet::new();
-            let mut deduped = Vec::with_capacity(beam_width);
-            for item in next_beam {
-                let mut key = item.1.clone();
-                key.sort_unstable();
-                if seen_sets.insert(key) {
-                    deduped.push(item);
-                    if deduped.len() >= beam_width {
-                        break;
+            // Deduplicate equivalent action sets before sorting/state evaluation.
+            let mut unique: HashMap<Vec<usize>, (f64, Vec<usize>, Bitset)> =
+                HashMap::with_capacity(raw.len());
+            for (cheap, seq, pass) in raw {
+                let key = plan_dedup_key(&seq, board);
+                match unique.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if cheap > e.get().0 {
+                            e.insert((cheap, seq, pass));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert((cheap, seq, pass));
                     }
                 }
             }
-            beam = deduped;
+            let mut cands: Vec<(f64, Vec<usize>, Bitset)> = unique.into_values().collect();
+            let recheck = (beam_width * 2).min(cands.len());
+            if recheck < cands.len() {
+                cands.select_nth_unstable_by(recheck, |a, b| b.0.total_cmp(&a.0));
+                cands.truncate(recheck);
+            }
+            let use_cheap_fallback = expired(deadline);
+            let mut scored: Vec<(f32, f64, Vec<usize>, Bitset)> = Vec::with_capacity(cands.len());
+            for (cheap, seq, pass) in cands {
+                let ev = if use_cheap_fallback || expired(deadline) {
+                    cheap as f32
+                } else {
+                    expected_delta_for_indices(
+                        Some(game),
+                        board,
+                        ni,
+                        &seq,
+                        unsupplied,
+                        &weights,
+                        &mut tt,
+                        BEAM_STATE_SAMPLES,
+                    )
+                };
+                scored.push((ev, cheap, seq, pass));
+            }
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            scored.truncate(beam_width);
+            beam = scored;
         }
         return beam
             .into_iter()
-            .filter(|(_, seq, _)| !seq.is_empty())
+            .filter(|(_, _, seq, _)| !seq.is_empty())
             .take(max_plans)
-            .map(|(_, seq, _)| {
+            .map(|(_, _, seq, _)| {
                 seq.into_iter()
                     .map(|idx| board.ids()[idx].clone())
                     .collect()
@@ -250,18 +343,20 @@ pub fn recommend_move_beam_all(
     if frontier.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(f64, usize)> = frontier
+    let mut scored_frontier: Vec<(f64, usize)> = frontier
         .iter()
         .map(|&nb| (tile_ev(game, board, ni, nb, unsupplied, &enemy_choke), nb))
         .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let beam_width = adaptive_beam_width(scored.len(), limit).max(max_plans);
-    let pool: Vec<(f64, usize)> = scored.into_iter().take(limit.max(6) + 10).collect();
+    scored_frontier.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let beam_width = adaptive_beam_width(scored_frontier.len(), limit).max(max_plans);
+    let pool_len = limit.max(6).saturating_add(10).min(scored_frontier.len());
+    let pool: Vec<(f64, usize)> = scored_frontier.into_iter().take(pool_len).collect();
 
-    let mut beam: Vec<(f64, Vec<usize>)> = vec![(0.0, Vec::new())];
+    // (state_ev, cheap_prior, seq)
+    let mut beam: Vec<(f32, f64, Vec<usize>)> = vec![(0.0, 0.0, Vec::new())];
     for _step in 0..limit {
-        let mut next_beam: Vec<(f64, Vec<usize>)> = Vec::new();
-        for (score, seq) in &beam {
+        let mut raw: Vec<(f64, Vec<usize>)> = Vec::new();
+        for (_, parent_cheap, seq) in &beam {
             for &(ev, nb) in &pool {
                 if seq.contains(&nb) {
                     continue;
@@ -273,32 +368,61 @@ pub fn recommend_move_beam_all(
                     * 0.14;
                 let mut nseq = seq.clone();
                 nseq.push(nb);
-                next_beam.push((score + ev + adj_synergy, nseq));
+                raw.push((parent_cheap + ev + adj_synergy, nseq));
             }
         }
-        if next_beam.is_empty() {
+        if raw.is_empty() {
             break;
         }
-        next_beam.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut seen_sets: BTreeSet<Vec<usize>> = BTreeSet::new();
-        let mut deduped = Vec::with_capacity(beam_width);
-        for item in next_beam {
-            let mut key = item.1.clone();
-            key.sort_unstable();
-            if seen_sets.insert(key) {
-                deduped.push(item);
-                if deduped.len() >= beam_width {
-                    break;
+        // Deduplicate equivalent action sets before sorting/state evaluation.
+        let mut unique: HashMap<Vec<usize>, (f64, Vec<usize>)> = HashMap::with_capacity(raw.len());
+        for (cheap, seq) in raw {
+            let key = plan_dedup_key(&seq, board);
+            match unique.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if cheap > e.get().0 {
+                        e.insert((cheap, seq));
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((cheap, seq));
                 }
             }
         }
-        beam = deduped;
+        let mut cands: Vec<(f64, Vec<usize>)> = unique.into_values().collect();
+        let recheck = (beam_width * 2).min(cands.len());
+        if recheck < cands.len() {
+            cands.select_nth_unstable_by(recheck, |a, b| b.0.total_cmp(&a.0));
+            cands.truncate(recheck);
+        }
+        let use_cheap_fallback = expired(deadline);
+        let mut scored: Vec<(f32, f64, Vec<usize>)> = Vec::with_capacity(cands.len());
+        for (cheap, seq) in cands {
+            let ev = if use_cheap_fallback || expired(deadline) {
+                cheap as f32
+            } else {
+                expected_delta_for_indices(
+                    Some(game),
+                    board,
+                    ni,
+                    &seq,
+                    unsupplied,
+                    &weights,
+                    &mut tt,
+                    BEAM_STATE_SAMPLES,
+                )
+            };
+            scored.push((ev, cheap, seq));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored.truncate(beam_width);
+        beam = scored;
     }
 
     beam.into_iter()
-        .filter(|(_, seq)| !seq.is_empty())
+        .filter(|(_, _, seq)| !seq.is_empty())
         .take(max_plans)
-        .map(|(_, seq)| {
+        .map(|(_, _, seq)| {
             seq.into_iter()
                 .map(|idx| board.ids()[idx].clone())
                 .collect()
@@ -408,6 +532,7 @@ pub fn analyze_transition_with_arc(
     display_label: &str,
     attempted_targets: Option<&[String]>,
 ) -> MoveAnalysis {
+    let analysis_deadline = Instant::now() + Duration::from_millis(ANALYSIS_BUDGET_MS);
     let before_board = FastBoard::from_game_with_arc(before, Arc::clone(&topo));
     let after_board = FastBoard::from_game_with_arc(after, topo);
     let before_eval = evaluate_board(&before_board, before, adjacency);
@@ -425,21 +550,27 @@ pub fn analyze_transition_with_arc(
 
     let b_prob = before_eval.win_prob_for(&before_board, actor_nation_id);
     let a_prob = after_eval.win_prob_for(&after_board, actor_nation_id);
-    let reply_drop =
-        enemy_best_response_loss_keyed(after, &after_board, adjacency, actor_nation_id, &mut tt);
-    let actual_delta = (a_score - b_score) - reply_drop * 0.16;
 
     let b_unsup_all = before_board.unsupplied_tiles(before, adjacency);
-    let allowed = before
-        .allowed_claim_amount(actor_nation_id, adjacency)
-        .min(6) as usize;
-    let suggested_targets = recommend_move_with_board(
+    let allowed = before.allowed_claim_amount(actor_nation_id, adjacency) as usize;
+    let suggested_targets = recommend_move_with_board_and_deadline(
         before,
         &before_board,
         actor_nation_id,
         allowed,
         &b_unsup_all,
+        Some(analysis_deadline),
     );
+
+    let reply_drop = enemy_best_response_loss_keyed(
+        after,
+        &after_board,
+        adjacency,
+        actor_nation_id,
+        &mut tt,
+        Some(analysis_deadline),
+    );
+    let actual_delta = (a_score - b_score) - reply_drop * 0.16;
 
     let weights = EvalWeights::default();
     let best_ev = exact_expected_delta_for_targets(
@@ -671,8 +802,199 @@ pub fn analyze_campaign_action_with_topology(
     )
 }
 
-/// Exact probability-weighted Expectimax EV for a turn's targets (`0..=6` claims = at most 64
-/// binary outcome branches). Eliminates the old `p >= 0.50` step discontinuity completely!
+#[inline]
+fn cached_nation_score(
+    board: &FastBoard,
+    weights: &EvalWeights,
+    nation_idx: usize,
+    tt: &mut HashMap<EvalKey, f32>,
+) -> f32 {
+    let key = board.eval_key(nation_idx);
+    *tt.entry(key)
+        .or_insert_with(|| evaluate_fast_board(board, weights, nation_idx))
+}
+
+/// Exact recursive Expectimax over a plan, recomputing each claim's probability from the
+/// current simulated state so conditional outcomes and retries are handled correctly.
+#[allow(clippy::too_many_arguments)]
+fn expectimax_exact_sequential(
+    pos: usize,
+    work: &mut FastBoard,
+    game: Option<&Game>,
+    nation_idx: usize,
+    targets: &[usize],
+    unsupplied: &BTreeSet<String>,
+    weights: &EvalWeights,
+    tt: &mut HashMap<EvalKey, f32>,
+    undo: &mut Vec<(usize, Option<usize>, bool)>,
+) -> f64 {
+    if pos >= targets.len() {
+        return cached_nation_score(work, weights, nation_idx, tt) as f64;
+    }
+    let ti = targets[pos];
+    let p = match game {
+        Some(g) => work.attack_win_prob_with_game(g, nation_idx, ti, unsupplied),
+        None => work.attack_win_prob(nation_idx, ti),
+    };
+    if p <= 0.0 {
+        return expectimax_exact_sequential(
+            pos + 1,
+            work,
+            game,
+            nation_idx,
+            targets,
+            unsupplied,
+            weights,
+            tt,
+            undo,
+        );
+    }
+    if p >= 1.0 {
+        let mark = undo.len();
+        work.apply_capture_with_rules(ti, nation_idx, undo);
+        let value = expectimax_exact_sequential(
+            pos + 1,
+            work,
+            game,
+            nation_idx,
+            targets,
+            unsupplied,
+            weights,
+            tt,
+            undo,
+        );
+        work.rollback_to(undo, mark);
+        return value;
+    }
+    let fail = expectimax_exact_sequential(
+        pos + 1,
+        work,
+        game,
+        nation_idx,
+        targets,
+        unsupplied,
+        weights,
+        tt,
+        undo,
+    );
+    let mark = undo.len();
+    work.apply_capture_with_rules(ti, nation_idx, undo);
+    let success = expectimax_exact_sequential(
+        pos + 1,
+        work,
+        game,
+        nation_idx,
+        targets,
+        unsupplied,
+        weights,
+        tt,
+        undo,
+    );
+    work.rollback_to(undo, mark);
+    (1.0 - p) * fail + p * success
+}
+
+/// Budgeted deterministic sequential sampling for plans with more uncertain claims than the
+/// exact branch budget. Guaranteed claims still resolve deterministically.
+#[allow(clippy::too_many_arguments)]
+fn expectimax_sampled_sequential(
+    work: &mut FastBoard,
+    game: Option<&Game>,
+    nation_idx: usize,
+    targets: &[usize],
+    unsupplied: &BTreeSet<String>,
+    weights: &EvalWeights,
+    tt: &mut HashMap<EvalKey, f32>,
+    undo: &mut Vec<(usize, Option<usize>, bool)>,
+    samples: usize,
+    seed: u64,
+) -> f64 {
+    let mark_base = undo.len();
+    let samples = samples.max(1);
+    let mut sum = 0.0f64;
+    for s in 0..samples {
+        let mut rng = seed ^ (s as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for &ti in targets {
+            let p = match game {
+                Some(g) => work.attack_win_prob_with_game(g, nation_idx, ti, unsupplied),
+                None => work.attack_win_prob(nation_idx, ti),
+            };
+            if p <= 0.0 {
+                continue;
+            }
+            rng = splitmix64(rng);
+            let roll = (rng >> 11) as f64 / ((1u64 << 53) as f64);
+            if p >= 1.0 || roll < p {
+                work.apply_capture_with_rules(ti, nation_idx, undo);
+            }
+        }
+        sum += cached_nation_score(work, weights, nation_idx, tt) as f64;
+        work.rollback_to(undo, mark_base);
+    }
+    sum / samples as f64
+}
+
+/// Adaptive Expectimax EV for an ordered plan over integer tile indices:
+/// deterministic claims resolve once, up to `MAX_EXACT_UNCERTAIN` uncertain claims are
+/// enumerated exactly (<= 64 leaves), and larger uncertain turns use budgeted deterministic
+/// sampling. All branches reuse apply/undo state and the shared transposition table.
+#[allow(clippy::too_many_arguments)]
+fn expected_delta_for_indices(
+    game: Option<&Game>,
+    board: &FastBoard,
+    nation_idx: usize,
+    targets: &[usize],
+    unsupplied: &BTreeSet<String>,
+    weights: &EvalWeights,
+    tt: &mut HashMap<EvalKey, f32>,
+    sample_budget: usize,
+) -> f32 {
+    if targets.is_empty() {
+        return 0.0;
+    }
+    let base_score = cached_nation_score(board, weights, nation_idx, tt);
+    let uncertain = targets
+        .iter()
+        .filter(|&&ti| {
+            let p = match game {
+                Some(g) => board.attack_win_prob_with_game(g, nation_idx, ti, unsupplied),
+                None => board.attack_win_prob(nation_idx, ti),
+            };
+            p > 0.0 && p < 1.0
+        })
+        .count();
+    let mut work = board.clone();
+    let mut undo: Vec<(usize, Option<usize>, bool)> =
+        Vec::with_capacity(targets.len().saturating_mul(3).max(4));
+    let expected = if uncertain <= MAX_EXACT_UNCERTAIN {
+        expectimax_exact_sequential(
+            0, &mut work, game, nation_idx, targets, unsupplied, weights, tt, &mut undo,
+        )
+    } else {
+        let seed = board.hash
+            ^ (nation_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ targets.iter().fold(0u64, |acc, &ti| {
+                acc.rotate_left(7) ^ (ti as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            });
+        expectimax_sampled_sequential(
+            &mut work,
+            game,
+            nation_idx,
+            targets,
+            unsupplied,
+            weights,
+            tt,
+            &mut undo,
+            sample_budget,
+            seed,
+        )
+    };
+    expected as f32 - base_score
+}
+
+/// Adaptive probability-weighted Expectimax EV for a turn's ordered targets.
+/// Handles any legal claim allowance: deterministic claims collapse, <= 64 uncertain branches
+/// are exact, and larger uncertain turns switch to budgeted deterministic sampling.
 pub fn exact_expected_delta_for_targets(
     before: &Game,
     before_board: &FastBoard,
@@ -685,85 +1007,23 @@ pub fn exact_expected_delta_for_targets(
     if targets.is_empty() {
         return 0.0;
     }
-
-    // Group repeated targets (Campaign concentrated attacks): combined success prob = 1 - (1 - p)^k.
-    let mut grouped: Vec<(usize, f64)> = Vec::new();
-    let mut counts: HashMap<usize, usize> = HashMap::new();
-    for tid in targets {
-        if let Some(&ti) = before_board.id_to_idx().get(tid) {
-            *counts.entry(ti).or_insert(0) += 1;
-        }
-    }
-    let mut order: Vec<usize> = counts.keys().copied().collect();
-    order.sort_unstable();
-    for ti in order {
-        let p_single = before_board.attack_win_prob_with_game(before, nation_idx, ti, unsupplied);
-        if p_single <= 0.0 {
-            continue;
-        }
-        let k = counts[&ti].min(8) as i32;
-        let p_combined = (1.0 - (1.0 - p_single).powi(k)).clamp(0.0, 1.0);
-        grouped.push((ti, p_combined));
-    }
-    if grouped.is_empty() {
+    let indices: Vec<usize> = targets
+        .iter()
+        .filter_map(|tid| before_board.id_to_idx().get(tid).copied())
+        .collect();
+    if indices.is_empty() {
         return 0.0;
     }
-
-    let base_key = before_board.eval_key(nation_idx);
-    let base_score = *tt
-        .entry(base_key)
-        .or_insert_with(|| evaluate_fast_board(before_board, weights, nation_idx));
-
-    // Exact 2^k Expectimax branch enumeration for up to 6 targets (64 branches max).
-    let mut work = before_board.clone();
-    let mut undo_stack: Vec<(usize, Option<usize>, bool)> = Vec::with_capacity(grouped.len() + 4);
-
-    if grouped.len() <= 6 {
-        let m = grouped.len();
-        let total_branches = 1usize << m;
-        let mut expected_delta = 0.0f64;
-
-        for mask in 0..total_branches {
-            let mut branch_prob = 1.0f64;
-            for (bit, &(_, p)) in grouped.iter().enumerate() {
-                if (mask >> bit) & 1 == 1 {
-                    branch_prob *= p;
-                } else {
-                    branch_prob *= 1.0 - p;
-                }
-            }
-            if branch_prob < 1e-9 {
-                continue;
-            }
-            let mark = undo_stack.len();
-            for (bit, &(ti, _)) in grouped.iter().enumerate() {
-                if (mask >> bit) & 1 == 1 {
-                    work.apply_capture_with_rules(ti, nation_idx, &mut undo_stack);
-                }
-            }
-            let key = work.eval_key(nation_idx);
-            let branch_score = *tt
-                .entry(key)
-                .or_insert_with(|| evaluate_fast_board(&work, weights, nation_idx));
-            expected_delta += branch_prob * (branch_score - base_score) as f64;
-            work.rollback_to(&mut undo_stack, mark);
-        }
-        return expected_delta as f32;
-    }
-
-    // Fallback for > 6 unique targets: probability-weighted marginal sum (still smooth, no 50% cliff!).
-    let mut expected_delta = 0.0f64;
-    for &(ti, p) in &grouped {
-        let mark = undo_stack.len();
-        work.apply_capture_with_rules(ti, nation_idx, &mut undo_stack);
-        let key = work.eval_key(nation_idx);
-        let s = *tt
-            .entry(key)
-            .or_insert_with(|| evaluate_fast_board(&work, weights, nation_idx));
-        expected_delta += p * (s - base_score) as f64;
-        work.rollback_to(&mut undo_stack, mark);
-    }
-    expected_delta as f32
+    expected_delta_for_indices(
+        Some(before),
+        before_board,
+        nation_idx,
+        &indices,
+        unsupplied,
+        weights,
+        tt,
+        EXACT_ADAPTIVE_SAMPLES,
+    )
 }
 
 fn count_owned_unsupplied(unsupplied: &BTreeSet<String>, board: &FastBoard, ni: usize) -> usize {
@@ -825,7 +1085,14 @@ pub fn enemy_best_response_loss(
     _legacy_tt: &mut HashMap<u64, f32>,
 ) -> f32 {
     let mut tt = HashMap::new();
-    enemy_best_response_loss_keyed(after, after_board, adjacency, actor_nation_id, &mut tt)
+    enemy_best_response_loss_keyed(
+        after,
+        after_board,
+        adjacency,
+        actor_nation_id,
+        &mut tt,
+        None,
+    )
 }
 
 fn enemy_best_response_loss_keyed(
@@ -834,84 +1101,63 @@ fn enemy_best_response_loss_keyed(
     adjacency: &AdjacencyTable,
     actor_nation_id: &str,
     tt: &mut HashMap<EvalKey, f32>,
+    deadline: Option<Instant>,
 ) -> f32 {
     let Some(actor_ni) = after_board.nation_index(actor_nation_id) else {
         return 0.0;
     };
     let unsup = after_board.unsupplied_tiles(after, adjacency);
     let weights = EvalWeights::default();
-    let base_key = after_board.eval_key(actor_ni);
-    let actor_base = *tt
-        .entry(base_key)
-        .or_insert_with(|| evaluate_fast_board(after_board, &weights, actor_ni));
+    // Warm the shared TT with the actor's base score.
+    let _ = cached_nation_score(after_board, &weights, actor_ni, tt);
 
     let mut worst_drop = 0.0f32;
-    let mut work = after_board.clone();
-    let mut undo_stack: Vec<(usize, Option<usize>, bool)> = Vec::with_capacity(16);
 
     for (ei, enemy_id) in after_board.nation_ids.iter().enumerate() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         if ei == actor_ni
             || after_board.are_allied(actor_ni, ei)
             || after_board.territory_count(ei) == 0
         {
             continue;
         }
-        let enemy_limit = after.allowed_claim_amount(enemy_id, adjacency).min(4) as usize;
+        // Model the enemy's real legal claim allowance instead of a hardcoded 3-4 cap.
+        let enemy_limit = after.allowed_claim_amount(enemy_id, adjacency) as usize;
         if enemy_limit == 0 {
             continue;
         }
-        let enemy_plan =
-            recommend_move_with_board(after, after_board, enemy_id, enemy_limit, &unsup);
-        let hits_actor: Vec<String> = enemy_plan
-            .into_iter()
-            .filter(|tid| {
-                after_board
-                    .id_to_idx()
-                    .get(tid)
-                    .is_some_and(|&ti| after_board.owner[ti] == Some(actor_ni))
-            })
+        let enemy_plan = recommend_move_with_board_and_deadline(
+            after,
+            after_board,
+            enemy_id,
+            enemy_limit,
+            &unsup,
+            deadline,
+        );
+        let hits_actor: Vec<usize> = enemy_plan
+            .iter()
+            .filter_map(|tid| after_board.id_to_idx().get(tid).copied())
+            .filter(|&ti| after_board.owner[ti] == Some(actor_ni))
             .collect();
         if hits_actor.is_empty() {
             continue;
         }
-        // Joint 2^k Expectimax over the enemy's actual reply targets against `actor_ni`.
-        let mut grouped: Vec<(usize, f64)> = Vec::new();
-        for tid in &hits_actor {
-            if let Some(&ti) = after_board.id_to_idx().get(tid) {
-                let p = after_board.attack_win_prob_with_game(after, ei, ti, &unsup);
-                if p > 0.0 {
-                    grouped.push((ti, p));
-                }
-            }
-        }
-        if grouped.is_empty() {
-            continue;
-        }
-        let m = grouped.len().min(4);
-        let mut exp_drop = 0.0f64;
-        for mask in 1usize..(1usize << m) {
-            let mut bprob = 1.0f64;
-            for (bit, &(_, p)) in grouped.iter().take(m).enumerate() {
-                bprob *= if (mask >> bit) & 1 == 1 { p } else { 1.0 - p };
-            }
-            if bprob < 1e-9 {
-                continue;
-            }
-            let mark = undo_stack.len();
-            for (bit, &(ti, _)) in grouped.iter().take(m).enumerate() {
-                if (mask >> bit) & 1 == 1 {
-                    work.apply_capture_with_rules(ti, ei, &mut undo_stack);
-                }
-            }
-            let k = work.eval_key(actor_ni);
-            let after_s = *tt
-                .entry(k)
-                .or_insert_with(|| evaluate_fast_board(&work, &weights, actor_ni));
-            exp_drop += bprob * (actor_base - after_s).max(0.0) as f64;
-            work.rollback_to(&mut undo_stack, mark);
-        }
-        if (exp_drop as f32) > worst_drop {
-            worst_drop = exp_drop as f32;
+        // Joint adaptive Expectimax over the enemy's actual reply targets against `actor_ni`.
+        let actor_delta = expected_delta_for_indices(
+            Some(after),
+            after_board,
+            actor_ni,
+            &hits_actor,
+            &unsup,
+            &weights,
+            tt,
+            EXACT_ADAPTIVE_SAMPLES,
+        );
+        let drop = (-actor_delta).max(0.0);
+        if drop > worst_drop {
+            worst_drop = drop;
         }
     }
     worst_drop

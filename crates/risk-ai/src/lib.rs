@@ -26,6 +26,12 @@ pub use search::{
     recommend_move_beam_all, recommend_move_with_board, MoveAnalysis, MoveGrade,
 };
 
+/// Riskgine engine version label shown in embeds and CLI output.
+pub const RISKGINE_VERSION: &str = "v6.1";
+
+/// Small-print disclaimer shown on Riskgine analysis embeds.
+pub const RISKGINE_FINEPRINT: &str = "Please don't rage, it might be inaccurate";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +459,182 @@ mod tests {
         fb.rollback_to(&mut undo, 0);
         assert_eq!(fb.hash, base_hash);
         assert_eq!(fb.eval_state, base_state);
+    }
+
+    fn star_adjacency(leaves: usize, enemy_tail: bool) -> AdjacencyTable {
+        let mut vertices: Vec<Territory> = Vec::new();
+        let mut edges: Vec<Border> = Vec::new();
+        vertices.push(Territory {
+            id: "C".to_owned(),
+            nuclei: vec![],
+        });
+        for i in 0..leaves {
+            let id = format!("L{i}");
+            vertices.push(Territory {
+                id: id.clone(),
+                nuclei: vec![],
+            });
+            edges.push(Border {
+                from: "C".to_owned(),
+                to: id,
+            });
+        }
+        if enemy_tail {
+            vertices.push(Territory {
+                id: "T".to_owned(),
+                nuclei: vec![],
+            });
+            edges.push(Border {
+                from: format!("L{}", leaves.saturating_sub(1)),
+                to: "T".to_owned(),
+            });
+        }
+        AdjacencyTable::from_map(&RkmMap {
+            codename: "v61-star".to_owned(),
+            display_name: "V6.1 Star".to_owned(),
+            author: "test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        })
+    }
+
+    #[test]
+    fn v6_1_version_fineprint_and_adaptive_expectimax_beyond_six_claims() {
+        assert_eq!(RISKGINE_VERSION, "v6.1");
+        assert_eq!(
+            RISKGINE_FINEPRINT,
+            "Please don't rage, it might be inaccurate"
+        );
+        assert_eq!(EVALUATOR_VERSION, 61);
+
+        let leaves = 8usize;
+        let adj = star_adjacency(leaves, false);
+        let mut game = Game::new(
+            "g-v61-det",
+            GameMode::Conquest,
+            GameConstants {
+                initial_claim_amount: leaves as u32,
+                claim_increase_threshold: 100,
+                ..Default::default()
+            },
+            risk_core::palette_preset(None),
+            vec![],
+        )
+        .unwrap();
+        let pal = game.palette.clone();
+        game.map_codename = "v61-star".to_owned();
+        game.add_player("p1", "Alice").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Bob").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        let n1 = game.nations[0].identifier.id.clone();
+        let n2 = game.nations[1].identifier.id.clone();
+        game.claims = vec![
+            claim(&n1, "C", TerritoryType::Capital),
+            claim(&n2, "L0", TerritoryType::Plain),
+        ];
+        game.phase = GamePhase::Active;
+
+        let board = FastBoard::from_game(&game, &adj);
+        assert_eq!(board.claim_allowance(0), leaves);
+        let frontier = board.legal_frontier(0);
+        assert!(frontier.len() > 6);
+        let targets: Vec<String> = frontier
+            .iter()
+            .skip(1)
+            .take(leaves - 1)
+            .map(|&ti| board.ids()[ti].clone())
+            .collect();
+        assert!(targets.len() > 6);
+        let weights = EvalWeights::default();
+        let unsup = board.unsupplied_tiles(&game, &adj);
+        let mut tt = std::collections::HashMap::new();
+        let base = evaluate_fast_board(&board, &weights, 0);
+        let ev =
+            exact_expected_delta_for_targets(&game, &board, 0, &targets, &unsup, &weights, &mut tt);
+        let mut work = board.clone();
+        let mut undo = Vec::new();
+        for tid in &targets {
+            let ti = *board.id_to_idx().get(tid).unwrap();
+            work.apply_capture_with_rules(ti, 0, &mut undo);
+        }
+        let manual = evaluate_fast_board(&work, &weights, 0) - base;
+        assert!((ev - manual).abs() < 1e-4, "ev={ev} manual={manual}");
+        assert!(ev > 0.0);
+
+        // More than 6 uncertain claims uses budgeted deterministic sampling and stays finite.
+        let adj_u = star_adjacency(leaves, true);
+        let mut game_u = Game::new(
+            "g-v61-unc",
+            GameMode::Conquest,
+            GameConstants {
+                initial_claim_amount: leaves as u32,
+                claim_increase_threshold: 100,
+                ..Default::default()
+            },
+            risk_core::palette_preset(None),
+            vec![],
+        )
+        .unwrap();
+        let pal_u = game_u.palette.clone();
+        game_u.map_codename = "v61-star".to_owned();
+        game_u.add_player("p1", "Alice").unwrap();
+        game_u
+            .create_nation(&pal_u.sorted_color_set[0], "p1")
+            .unwrap();
+        game_u.add_player("p2", "Bob").unwrap();
+        game_u
+            .create_nation(&pal_u.sorted_color_set[1], "p2")
+            .unwrap();
+        let a1 = game_u.nations[0].identifier.id.clone();
+        let a2 = game_u.nations[1].identifier.id.clone();
+        let mut claims = vec![claim(&a1, "C", TerritoryType::Capital)];
+        for i in 0..leaves {
+            let kind = if i + 1 == leaves {
+                TerritoryType::Capital
+            } else {
+                TerritoryType::Plain
+            };
+            claims.push(claim(&a2, &format!("L{i}"), kind));
+        }
+        claims.push(claim(&a2, "T", TerritoryType::Plain));
+        game_u.claims = claims;
+        game_u.phase = GamePhase::Active;
+        let board_u = FastBoard::from_game(&game_u, &adj_u);
+        assert!(board_u.legal_frontier(0).len() > 6);
+        let targets_u: Vec<String> = (0..leaves).map(|i| format!("L{i}")).collect();
+        let unsup_u = board_u.unsupplied_tiles(&game_u, &adj_u);
+        let mut tt_u = std::collections::HashMap::new();
+        let ev_a = exact_expected_delta_for_targets(
+            &game_u, &board_u, 0, &targets_u, &unsup_u, &weights, &mut tt_u,
+        );
+        let ev_b = exact_expected_delta_for_targets(
+            &game_u, &board_u, 0, &targets_u, &unsup_u, &weights, &mut tt_u,
+        );
+        assert!(ev_a.is_finite() && ev_a > 0.0);
+        assert_eq!(ev_a, ev_b);
+        let recs = recommend_move(&game_u, &adj_u, &a1, 7);
+        assert_eq!(recs.len(), 7);
+        assert!(recs.iter().all(|tid| tid != "C"));
+
+        // MCTS exercises the state-keyed stochastic tree when the frontier is not tiny.
+        let mcts = search_best_move_mcts(
+            &game_u,
+            &adj_u,
+            &a1,
+            3,
+            MctsConfig {
+                budget_ms: 60,
+                max_iterations: 32,
+                rollout_plies: 2,
+                exploration: 1.15,
+            },
+        );
+        assert!(mcts.iterations >= 1);
+        assert!(!mcts.best_targets.is_empty());
+        assert!(mcts.expected_score.is_finite());
     }
 }

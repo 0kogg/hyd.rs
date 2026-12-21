@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use poise::serenity_prelude as serenity;
-use risk_ai::{accuracy_from_avg_loss, analyze_transition_with_arc, format_eval_badge, MoveGrade};
+use risk_ai::{
+    accuracy_from_avg_loss, analyze_transition_with_arc, format_eval_badge, MoveGrade,
+    RISKGINE_FINEPRINT, RISKGINE_VERSION,
+};
 use risk_service::GENERIC_CMD_RGB;
 use risk_storage::{list_replays, load_replay, reconstruct_game_at};
 
@@ -232,11 +235,14 @@ pub async fn build_summary_embed(
     );
     let mut embed = serenity::CreateEmbed::new()
         .color(GENERIC_CMD_RGB)
-        .title("Match Analysis (Riskgine v4 Beta)")
+        .title(format!(
+            "Match Analysis (Riskgine {} Beta)",
+            RISKGINE_VERSION
+        ))
         .description(desc)
         .footer(serenity::CreateEmbedFooter::new(format!(
-            "Replay ID: {} · Riskgine v4 (Beta, Experimental)",
-            replay.id
+            "Replay ID: {} · Riskgine {} (Beta, Experimental)",
+            replay.id, RISKGINE_VERSION
         )));
     if graph_png.is_some() {
         embed = embed.image("attachment://eval-graph.png");
@@ -326,8 +332,8 @@ pub async fn build_turn_payload(
         .description(desc)
         .image(format!("attachment://{filename}"))
         .footer(serenity::CreateEmbedFooter::new(format!(
-            "Replay ID: {} · Riskgine v6 (Beta, Experimental)",
-            replay.id
+            "Replay ID: {} · Riskgine {} (Beta, Experimental) · {}",
+            replay.id, RISKGINE_VERSION, RISKGINE_FINEPRINT
         )));
     let rows = replay_scrubber_buttons(gid, &replay.id, idx, max_turn);
     Ok((embed, (*png).clone(), filename, rows))
@@ -454,9 +460,10 @@ pub async fn replays(ctx: Context<'_>) -> Result<(), BotError> {
         .color(GENERIC_CMD_RGB)
         .title("Recent Match Replays (7 days)")
         .description(lines.join("\n\n"))
-        .footer(serenity::CreateEmbedFooter::new(
-            "Use /replay id:<id> to view analysis or any turn · Riskgine v3 (Beta, Experimental)",
-        ));
+        .footer(serenity::CreateEmbedFooter::new(format!(
+            "Use /replay id:<id> to view analysis or any turn · Riskgine {} (Beta, Experimental)",
+            RISKGINE_VERSION
+        )));
 
     ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
         .await?;

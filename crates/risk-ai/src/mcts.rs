@@ -7,7 +7,9 @@ use risk_map::AdjacencyTable;
 
 use crate::board::{splitmix64, CampaignCache, EvalKey, FastBoard, FastTopology};
 use crate::eval::{evaluate_board, evaluate_fast_board_with_campaign, EvalWeights};
-use crate::search::{exact_expected_delta_for_targets, recommend_move_beam_all, tile_ev};
+use crate::search::{
+    exact_expected_delta_for_targets, recommend_move_beam_all_with_deadline, tile_ev,
+};
 
 /// Configuration for clone-free recursive multiplayer MCTS / Expectimax search.
 #[derive(Clone, Copy, Debug)]
@@ -56,13 +58,23 @@ impl FastRng {
     }
 }
 
-/// Arena-allocated node in the multiplayer Max^n MCTS tree.
+/// One stochastic outcome edge under a decision move, keyed by the full resulting board hash.
+struct OutcomeEdge {
+    state_hash: u64,
+    child_id: usize,
+}
+
+/// Decision node in the multiplayer Max^n MCTS tree. Each candidate plan owns a chance layer
+/// of state-keyed outcome children so different dice results never share statistics.
 struct TreeNode {
     actor_idx: usize,
-    /// Candidate moves at this node (`Vec<tile_idx>`), generated lazily.
+    /// Candidate plans at this node (`Vec<tile_idx>`), generated lazily.
     moves: Vec<Vec<usize>>,
-    /// Paired child node indices (parallel to expanded prefix of `moves`).
-    children: Vec<usize>,
+    /// State-keyed chance outcomes parallel to `moves`.
+    outcomes: Vec<Vec<OutcomeEdge>>,
+    /// Optional prior EV / virtual visits (used for exact root seeding).
+    prior_ev: Vec<f32>,
+    prior_visits: Vec<u32>,
     visits: u32,
     /// Per-nation accumulated delta vector (Max^n: each actor maximizes its own slot).
     value_sum: Vec<f32>,
@@ -74,16 +86,25 @@ impl TreeNode {
         Self {
             actor_idx,
             moves: Vec::new(),
-            children: Vec::new(),
+            outcomes: Vec::new(),
+            prior_ev: Vec::new(),
+            prior_visits: Vec::new(),
             visits: 0,
             value_sum: vec![0.0; n_nations],
             depth,
         }
     }
+
+    fn set_moves(&mut self, moves: Vec<Vec<usize>>, prior_ev: Vec<f32>, prior_visits: Vec<u32>) {
+        self.outcomes = (0..moves.len()).map(|_| Vec::new()).collect();
+        self.prior_ev = prior_ev;
+        self.prior_visits = prior_visits;
+        self.moves = moves;
+    }
 }
 
 const MAX_TREE_DEPTH: u8 = 3;
-const MAX_TREE_NODES: usize = 512;
+const MAX_TREE_NODES: usize = 1024;
 
 /// True exact small-endgame Expectimax solver: when `<= 6` legal frontier tiles exist,
 /// enumerates every subset of size `limit.min(f)` and evaluates exact probability-weighted
@@ -196,7 +217,8 @@ pub fn search_best_move_mcts_with_topology(
 }
 
 /// Zero-copy recursive multiplayer Max^n MCTS with progressive widening, Campaign-cached
-/// leaf evaluation, legal alliance-aware rollouts (70/20/10 policy), and absolute deadline.
+/// leaf evaluation, state-keyed chance outcomes, legal alliance-aware rollouts (70/20/10
+/// policy), and a shared absolute deadline enforced throughout the search.
 pub fn search_best_move_mcts_with_arc(
     game: &Game,
     topo: Arc<FastTopology>,
@@ -237,19 +259,6 @@ pub fn search_best_move_mcts_with_arc(
         };
     }
 
-    let unsupplied = root_board.unsupplied_tiles(game, adjacency);
-    let camp_cache = CampaignCache::build(game, &root_board, &unsupplied);
-    let root_candidates = build_root_candidates(game, &root_board, nation_id, limit, &unsupplied);
-    if root_candidates.is_empty() {
-        return MctsResult {
-            best_targets: Vec::new(),
-            expected_score: 0.0,
-            iterations: 0,
-            tt_hits: 0,
-            extended_quiescence: false,
-        };
-    }
-
     let extended_quiescence = root_board.is_tactical_position(game);
     let effective_budget = if extended_quiescence {
         cfg.budget_ms.saturating_mul(2)
@@ -266,7 +275,27 @@ pub fn search_best_move_mcts_with_arc(
     } else {
         cfg.rollout_plies
     };
-    let deadline = Duration::from_millis(effective_budget);
+    let deadline_at = start + Duration::from_millis(effective_budget);
+
+    let unsupplied = root_board.unsupplied_tiles(game, adjacency);
+    let camp_cache = CampaignCache::build(game, &root_board, &unsupplied);
+    let root_candidates = build_root_candidates(
+        game,
+        &root_board,
+        nation_id,
+        limit,
+        &unsupplied,
+        deadline_at,
+    );
+    if root_candidates.is_empty() {
+        return MctsResult {
+            best_targets: Vec::new(),
+            expected_score: 0.0,
+            iterations: 0,
+            tt_hits: 0,
+            extended_quiescence: false,
+        };
+    }
 
     let root_moves: Vec<Vec<usize>> = root_candidates
         .iter()
@@ -288,17 +317,10 @@ pub fn search_best_move_mcts_with_arc(
         local_tt.insert(root_board.eval_key(ni), bs);
     }
 
-    let mut arena: Vec<TreeNode> = Vec::with_capacity(64);
-    let mut root_node = TreeNode::new(root_ni, num_nations, 0);
-    root_node.moves = root_moves;
-    arena.push(root_node);
-
-    // Pre-expand all root arms and seed each with exact analytical root Expectimax EV.
-    for cand in root_candidates.iter().take(arena[0].moves.len()) {
-        let next_actor = next_alive_actor(&root_board, root_ni);
-        let child_id = arena.len();
-        let mut child = TreeNode::new(next_actor, num_nations, 1);
-        let root_ev = exact_expected_delta_for_targets(
+    // Exact analytical root priors (virtual visit = 1) so good plans get explored immediately.
+    let mut root_prior_ev: Vec<f32> = Vec::with_capacity(root_moves.len());
+    for cand in &root_candidates {
+        let ev = exact_expected_delta_for_targets(
             game,
             &root_board,
             root_ni,
@@ -307,100 +329,144 @@ pub fn search_best_move_mcts_with_arc(
             &weights,
             &mut local_tt,
         );
-        child.visits = 1;
-        child.value_sum[root_ni] = root_ev;
-        arena.push(child);
-        arena[0].children.push(child_id);
-        arena[0].visits += 1;
-        arena[0].value_sum[root_ni] += root_ev;
+        root_prior_ev.push(ev);
     }
+    let root_prior_visits = vec![1u32; root_moves.len()];
+
+    let mut arena: Vec<TreeNode> = Vec::with_capacity(128);
+    let mut root_node = TreeNode::new(root_ni, num_nations, 0);
+    root_node.set_moves(root_moves, root_prior_ev, root_prior_visits);
+    arena.push(root_node);
 
     let mut tt_hits = 0usize;
     let mut rng = FastRng(root_board.hash ^ root_board.rules_hash ^ 0x517c_c1b7_2722_0a95);
     let mut work_board = root_board.clone();
-    let mut undo_stack: Vec<(usize, Option<usize>, bool)> = Vec::with_capacity(96);
-    let mut path: Vec<usize> = Vec::with_capacity(8);
+    let mut undo_stack: Vec<(usize, Option<usize>, bool)> = Vec::with_capacity(160);
+    let mut path: Vec<usize> = Vec::with_capacity(10);
     let mut iters = 0usize;
 
-    while iters < effective_max_iters && start.elapsed() < deadline {
+    'search: while iters < effective_max_iters && Instant::now() < deadline_at {
         path.clear();
         let mark = undo_stack.len();
         let mut cur_id = 0usize;
         path.push(cur_id);
 
-        // Selection + Progressive Widening down the Max^n tree.
+        // Selection + Progressive Widening through decision moves and state-keyed chance outcomes.
+        let mut rollout_actor = root_ni;
+        let mut rollout_depth = 0u8;
+        let _ = (rollout_actor, rollout_depth);
+        // Decision moves -> state-keyed chance outcomes down the Max^n tree.
         loop {
             let depth = arena[cur_id].depth;
             let actor = arena[cur_id].actor_idx;
-            if depth >= MAX_TREE_DEPTH || num_nations < 2 {
+            rollout_actor = actor;
+            rollout_depth = depth;
+            if depth >= MAX_TREE_DEPTH || num_nations < 2 || Instant::now() >= deadline_at {
+                if Instant::now() >= deadline_at {
+                    work_board.rollback_to(&mut undo_stack, mark);
+                    break 'search;
+                }
                 break;
             }
             if arena[cur_id].moves.is_empty() && cur_id != 0 {
-                let step_cap = work_board.claim_allowance(actor).min(3);
-                arena[cur_id].moves =
-                    generate_node_moves(game, &work_board, actor, step_cap, &unsupplied, 4);
+                if Instant::now() >= deadline_at {
+                    work_board.rollback_to(&mut undo_stack, mark);
+                    break 'search;
+                }
+                let step_cap = work_board.claim_allowance(actor);
+                let moves = generate_node_moves(
+                    game,
+                    &work_board,
+                    actor,
+                    step_cap,
+                    &unsupplied,
+                    4,
+                    deadline_at,
+                );
+                arena[cur_id].set_moves(moves, Vec::new(), Vec::new());
             }
             if arena[cur_id].moves.is_empty() {
                 break;
             }
-            let max_expanded = progressive_widening_limit(
-                arena[cur_id].visits,
-                arena[cur_id].moves.len(),
-                cur_id == 0,
-            );
-            if arena[cur_id].children.len() < max_expanded && arena.len() < MAX_TREE_NODES {
-                // Expand next unvisited candidate move.
-                let m_idx = arena[cur_id].children.len();
-                let move_tiles = arena[cur_id].moves[m_idx].clone();
-                for &ti in &move_tiles {
-                    let p = work_board.attack_win_prob_with_game(game, actor, ti, &unsupplied);
-                    if p > 0.0 && rng.next_f64() < p {
-                        work_board.apply_capture_with_rules(ti, actor, &mut undo_stack);
-                    }
-                }
-                let next_actor = next_alive_actor(&work_board, actor);
-                let child_id = arena.len();
-                arena.push(TreeNode::new(next_actor, num_nations, depth + 1));
-                arena[cur_id].children.push(child_id);
-                path.push(child_id);
-                break;
-            }
+            let num_moves = arena[cur_id].moves.len();
+            let allowed = progressive_widening_limit(arena[cur_id].visits, num_moves, cur_id == 0)
+                .max(1)
+                .min(num_moves);
 
-            // Select existing child via UCB1 using the current actor's own value slot (Max^n).
+            // Choose a move by UCB1 over aggregated chance outcomes + virtual priors.
             let parent_log = (arena[cur_id].visits.max(1) as f32).ln().max(1.0);
-            let mut best_pos = 0usize;
+            let mut best_m = 0usize;
             let mut best_ucb = f32::NEG_INFINITY;
-            for (pos, &cid) in arena[cur_id].children.iter().enumerate() {
-                let c = &arena[cid];
-                let v = c.visits.max(1) as f32;
-                let mean = c.value_sum[actor] / v;
-                let ucb = mean + cfg.exploration * (parent_log / v).sqrt();
+            for m in 0..allowed {
+                let prior_v = arena[cur_id].prior_visits.get(m).copied().unwrap_or(0) as f32;
+                let prior_ev = arena[cur_id].prior_ev.get(m).copied().unwrap_or(0.0);
+                let mut v = prior_v;
+                let mut sum = prior_ev * prior_v;
+                for edge in &arena[cur_id].outcomes[m] {
+                    let child = &arena[edge.child_id];
+                    v += child.visits as f32;
+                    sum += child.value_sum[actor];
+                }
+                let ucb = if v <= 0.0 {
+                    f32::INFINITY
+                } else {
+                    let mean = sum / v;
+                    mean + cfg.exploration * (parent_log / v).sqrt()
+                };
                 if ucb > best_ucb {
                     best_ucb = ucb;
-                    best_pos = pos;
+                    best_m = m;
                 }
             }
-            let move_tiles = arena[cur_id].moves[best_pos].clone();
+
+            // Resolve the selected plan sequentially on the mutable simulation board.
+            let move_tiles = arena[cur_id].moves[best_m].clone();
             for &ti in &move_tiles {
                 let p = work_board.attack_win_prob_with_game(game, actor, ti, &unsupplied);
-                if p > 0.0 && rng.next_f64() < p {
+                if p > 0.0 && (p >= 1.0 || rng.next_f64() < p) {
                     work_board.apply_capture_with_rules(ti, actor, &mut undo_stack);
                 }
             }
-            cur_id = arena[cur_id].children[best_pos];
-            path.push(cur_id);
+            let state_hash = work_board.hash;
+            let next_actor = next_alive_actor(&work_board, actor);
+            rollout_actor = next_actor;
+            rollout_depth = depth + 1;
+
+            // Chance layer: find or create the child for this exact resulting state.
+            let existing_child = arena[cur_id].outcomes[best_m]
+                .iter()
+                .find(|edge| edge.state_hash == state_hash)
+                .map(|edge| edge.child_id);
+            if let Some(child_id) = existing_child {
+                cur_id = child_id;
+                path.push(cur_id);
+                continue;
+            }
+            if arena.len() < MAX_TREE_NODES {
+                let child_id = arena.len();
+                arena.push(TreeNode::new(next_actor, num_nations, depth + 1));
+                arena[cur_id].outcomes[best_m].push(OutcomeEdge {
+                    state_hash,
+                    child_id,
+                });
+                path.push(child_id);
+            }
+            break;
         }
 
         // Legal ranked policy rollouts (70% #1 / 20% #2 / 10% #3-#4) from the leaf.
-        let mut cursor_actor = arena[cur_id].actor_idx;
-        let remaining_plies = effective_plies.saturating_sub(arena[cur_id].depth as usize);
+        let mut cursor_actor = rollout_actor;
+        let remaining_plies = effective_plies.saturating_sub(rollout_depth as usize);
         for _ply in 0..remaining_plies {
-            if num_nations < 2 {
+            if num_nations < 2 || Instant::now() >= deadline_at {
                 break;
             }
-            let step_cap = work_board.claim_allowance(cursor_actor).min(4);
+            let step_cap = work_board.claim_allowance(cursor_actor);
             if step_cap > 0 {
                 for _s in 0..step_cap {
+                    if Instant::now() >= deadline_at {
+                        break;
+                    }
                     let mut frontier = work_board.legal_frontier(cursor_actor);
                     if frontier.is_empty() {
                         break;
@@ -419,7 +485,7 @@ pub fn search_best_move_mcts_with_arc(
                     let ti = ranked[pick_idx].1;
                     let p =
                         work_board.attack_win_prob_with_game(game, cursor_actor, ti, &unsupplied);
-                    if p > 0.0 && rng.next_f64() < p {
+                    if p > 0.0 && (p >= 1.0 || rng.next_f64() < p) {
                         work_board.apply_capture_with_rules(ti, cursor_actor, &mut undo_stack);
                     }
                 }
@@ -428,8 +494,15 @@ pub fn search_best_move_mcts_with_arc(
         }
 
         // Multi-nation delta vector backup (Max^n).
-        let mut deltas = vec![0.0f32; num_nations];
-        for (ni, delta_slot) in deltas.iter_mut().enumerate() {
+        let mut deltas = [0.0f32; 8];
+        let mut deltas_vec: Vec<f32>;
+        let delta_slice: &mut [f32] = if num_nations <= 8 {
+            &mut deltas[..num_nations]
+        } else {
+            deltas_vec = vec![0.0f32; num_nations];
+            &mut deltas_vec
+        };
+        for (ni, delta_slot) in delta_slice.iter_mut().enumerate() {
             let key = work_board.eval_key(ni);
             let abs_score = if let Some(&cached) = local_tt.get(&key) {
                 tt_hits += 1;
@@ -447,27 +520,35 @@ pub fn search_best_move_mcts_with_arc(
         for &nid in &path {
             let node = &mut arena[nid];
             node.visits += 1;
-            for (ni, &d) in deltas.iter().enumerate() {
+            for (ni, &d) in delta_slice.iter().enumerate() {
                 node.value_sum[ni] += d;
             }
         }
         iters += 1;
     }
 
-    // Pick root child with highest mean delta (robust tie-break on visit count).
+    // Pick root move with highest aggregate mean delta (priors + sampled outcomes).
     let mut best_pos = 0usize;
     let mut best_mean = f32::NEG_INFINITY;
-    let mut best_visits = 0u32;
-    for (pos, &cid) in arena[0].children.iter().enumerate() {
-        let c = &arena[cid];
-        if c.visits == 0 {
+    let mut best_visits = 0f32;
+    for m in 0..arena[0].moves.len() {
+        let prior_v = arena[0].prior_visits.get(m).copied().unwrap_or(0) as f32;
+        let prior_ev = arena[0].prior_ev.get(m).copied().unwrap_or(0.0);
+        let mut v = prior_v;
+        let mut sum = prior_ev * prior_v;
+        for edge in &arena[0].outcomes[m] {
+            let c = &arena[edge.child_id];
+            v += c.visits as f32;
+            sum += c.value_sum[root_ni];
+        }
+        if v <= 0.0 {
             continue;
         }
-        let mean = c.value_sum[root_ni] / c.visits as f32;
-        if mean > best_mean + 1e-4 || ((mean - best_mean).abs() <= 1e-4 && c.visits > best_visits) {
+        let mean = sum / v;
+        if mean > best_mean + 1e-4 || ((mean - best_mean).abs() <= 1e-4 && v > best_visits) {
             best_mean = mean;
-            best_visits = c.visits;
-            best_pos = pos;
+            best_visits = v;
+            best_pos = m;
         }
     }
 
@@ -516,12 +597,21 @@ fn generate_node_moves(
     limit: usize,
     unsupplied: &BTreeSet<String>,
     max_plans: usize,
+    deadline: Instant,
 ) -> Vec<Vec<usize>> {
     if limit == 0 || actor_idx >= board.nation_ids.len() {
         return Vec::new();
     }
     let nid = &board.nation_ids[actor_idx];
-    let plans = recommend_move_beam_all(game, board, nid, limit, unsupplied, max_plans);
+    let plans = recommend_move_beam_all_with_deadline(
+        game,
+        board,
+        nid,
+        limit,
+        unsupplied,
+        max_plans,
+        Some(deadline),
+    );
     plans
         .into_iter()
         .map(|list| {
@@ -557,8 +647,17 @@ fn build_root_candidates(
     nation_id: &str,
     limit: usize,
     unsupplied: &BTreeSet<String>,
+    deadline: Instant,
 ) -> Vec<Vec<String>> {
-    let mut out = recommend_move_beam_all(game, board, nation_id, limit, unsupplied, 6);
+    let mut out = recommend_move_beam_all_with_deadline(
+        game,
+        board,
+        nation_id,
+        limit,
+        unsupplied,
+        6,
+        Some(deadline),
+    );
     if out.is_empty() || board.mode == risk_core::GameMode::Blitzkrieg {
         return out;
     }

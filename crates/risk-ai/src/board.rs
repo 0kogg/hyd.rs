@@ -8,7 +8,7 @@ use risk_core::{
 use risk_map::AdjacencyTable;
 
 /// Bump whenever evaluation logic or weights change so cached `EvalKey`s cannot go stale.
-pub const EVALUATOR_VERSION: u32 = 6;
+pub const EVALUATOR_VERSION: u32 = 61;
 
 /// Inline stack capacity in 64-bit words (`5 * 64 = 320` territories, covering all 17 bundled
 /// maps including `europe` at 303 with zero heap allocations).

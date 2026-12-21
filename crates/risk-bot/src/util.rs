@@ -333,7 +333,7 @@ pub async fn send_public_followup_with_components(
     Ok(Some(sent))
 }
 
-/// Builds the dedicated color-coded Riskgine v5 evaluation card embed.
+/// Builds the dedicated color-coded Riskgine v6.1 evaluation card embed.
 pub fn build_riskgine_embed(analysis: &risk_ai::MoveAnalysis) -> serenity::CreateEmbed {
     let color = match analysis.grade {
         risk_ai::MoveGrade::Brilliant => 0x26C6DA,
@@ -369,12 +369,14 @@ pub fn build_riskgine_embed(analysis: &risk_ai::MoveAnalysis) -> serenity::Creat
         .color(color)
         .title(title)
         .description(desc)
-        .footer(serenity::CreateEmbedFooter::new(
-            "Riskgine v6 (Beta, Experimental)",
-        ))
+        .footer(serenity::CreateEmbedFooter::new(format!(
+            "Riskgine {} (Beta, Experimental)\n{}",
+            risk_ai::RISKGINE_VERSION,
+            risk_ai::RISKGINE_FINEPRINT
+        )))
 }
 
-/// Runs Riskgine v5 evaluation in the background for `/claim` turns (with exact attempted targets
+/// Runs Riskgine v6.1 evaluation in the background for `/claim` turns (with exact attempted targets
 /// so decision EV and dice luck are separated cleanly).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_riskgine_card_edit(
@@ -418,7 +420,7 @@ pub fn spawn_riskgine_card_edit(
     });
 }
 
-/// Runs Riskgine v5 evaluation for non-`/claim` Campaign actions (`/build`, `/research`,
+/// Runs Riskgine v6.1 evaluation for non-`/claim` Campaign actions (`/build`, `/research`,
 /// `/strike`, `/nuke`) without comparing them against `/claim` targets.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_riskgine_campaign_card_edit(

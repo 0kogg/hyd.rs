@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use risk_core::{LegacyInstant, StringId};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::StorageError;
+use crate::atomic::{read_json, StorageError};
+use crate::paths::DataPaths;
 
 /// Exact Rust equivalent of `com.riskrieg.bot.auth.DefaultAuth`.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
@@ -130,6 +131,10 @@ pub struct ServerConfig {
     pub kick_on_server_exit: bool,
     #[serde(default = "default_true")]
     pub mention_on_turn: bool,
+    /// Whether finished rounds in this server may be used to train Riskgine.
+    /// Opt-out: defaults to `true` for legacy configs that predate the setting.
+    #[serde(default = "default_true")]
+    pub allow_training_data: bool,
     #[serde(default)]
     pub upstream_invite: String,
 }
@@ -140,8 +145,20 @@ impl ServerConfig {
             guild_id,
             kick_on_server_exit: false,
             mention_on_turn: true,
+            allow_training_data: true,
             upstream_invite: String::new(),
         }
+    }
+
+    /// Reads this guild's config and reports whether its rounds may be used for training.
+    /// Missing/corrupt configs default to allowed (the setting is an opt-out).
+    pub fn training_allowed_for(paths: &DataPaths, guild_id: &str) -> bool {
+        let Ok(gid) = guild_id.parse::<u64>() else {
+            return true;
+        };
+        read_json::<Self>(&paths.server_config_file(gid))
+            .map(|cfg| cfg.allow_training_data)
+            .unwrap_or(true)
     }
 }
 

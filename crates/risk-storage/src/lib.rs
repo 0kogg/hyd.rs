@@ -17,6 +17,7 @@ pub use configs::{
 pub use env::load_dotenv;
 pub use migrate::{migrate_from_java, resolve_source_res_dir, MigrateOptions, MigrateReport};
 pub use paths::DataPaths;
+pub use replays::rounds_allowed_for_training;
 pub use replays::{
     diff_claims, finalize_active_replay, list_replays, load_replay, prune_expired_replays,
     reconstruct_game_at, record_active_replay_frame, record_active_replay_frame_with_attempts,
@@ -219,6 +220,34 @@ mod tests {
     }
 
     #[test]
+    fn server_config_training_opt_out_defaults_on_and_roundtrips() {
+        let legacy: ServerConfig =
+            serde_json::from_str(r#"{"guildId":100,"mentionOnTurn":true}"#).unwrap();
+        assert!(legacy.allow_training_data);
+        assert!(legacy.mention_on_turn);
+
+        let opted_out: ServerConfig =
+            serde_json::from_str(r#"{"guildId":100,"allowTrainingData":false}"#).unwrap();
+        assert!(!opted_out.allow_training_data);
+
+        let base = std::env::temp_dir().join(format!(
+            "hyd_training_optout_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = DataPaths::new(&base);
+        let cfg_path = paths.server_config_file(100);
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        assert!(ServerConfig::training_allowed_for(&paths, "100"));
+        write_json_atomic(&cfg_path, &opted_out).unwrap();
+        assert!(!ServerConfig::training_allowed_for(&paths, "100"));
+        assert!(!rounds_allowed_for_training(&paths, "100"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn replays_round_trip_reconstruct_and_prune() {
         let base = std::env::temp_dir().join(format!(
             "hyd_replay_test_{}",
@@ -246,7 +275,7 @@ mod tests {
 
         record_active_replay_frame(
             &paths,
-            "g1",
+            "1",
             "c1",
             "Europe",
             &before,
@@ -255,9 +284,19 @@ mod tests {
             "Alice",
             "Claimed 9Z",
         );
-        let rid = finalize_active_replay(&paths, "g1", "c1", Some("Alice".to_owned())).unwrap();
-        let loaded = load_replay(&paths, "g1", &rid).unwrap();
+        let opted_out = ServerConfig {
+            allow_training_data: false,
+            ..ServerConfig::default_for(1)
+        };
+        let cfg_path = paths.server_config_file(1);
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        write_json_atomic(&cfg_path, &opted_out).unwrap();
+        let rid = finalize_active_replay(&paths, "1", "c1", Some("Alice".to_owned())).unwrap();
+        let loaded = load_replay(&paths, "1", &rid).unwrap();
         assert_eq!(loaded.frames.len(), 1);
+        assert!(!loaded.allow_training_data);
+        assert!(!loaded.allows_training(&paths));
+        assert!(!rounds_allowed_for_training(&paths, "1"));
 
         let g0 = reconstruct_game_at(&loaded, 0).unwrap();
         assert_eq!(g0.claims.len(), before.claims.len());
@@ -265,14 +304,14 @@ mod tests {
         assert_eq!(g1.claims.len(), after.claims.len());
         assert!(g1.claim_by_territory("9Z").is_some());
 
-        let listed = list_replays(&paths, "g1", 10);
+        let listed = list_replays(&paths, "1", 10);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].winner_name.as_deref(), Some("Alice"));
 
         // Future timestamp past TTL prunes the replay.
         let future = loaded.ended_at + REPLAY_TTL_SECONDS + 10;
         assert_eq!(prune_expired_replays(&paths, future), 1);
-        assert!(list_replays(&paths, "g1", 10).is_empty());
+        assert!(list_replays(&paths, "1", 10).is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

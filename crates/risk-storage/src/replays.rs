@@ -7,7 +7,12 @@ use risk_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::{read_json, write_json_atomic, StorageError};
+use crate::configs::ServerConfig;
 use crate::paths::DataPaths;
+
+fn default_training_allowed() -> bool {
+    true
+}
 
 /// Finished match replays are retained for 7 days.
 pub const REPLAY_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -52,9 +57,25 @@ pub struct MatchReplay {
     pub winner_name: Option<String>,
     pub started_at: i64,
     pub ended_at: i64,
+    /// Snapshot of the server's training opt-out setting at finalization time.
+    #[serde(default = "default_training_allowed")]
+    pub allow_training_data: bool,
     pub initial_state: LegacySave,
     #[serde(default)]
     pub frames: Vec<ReplayFrame>,
+}
+
+impl MatchReplay {
+    /// True only if the replay was recorded while training was allowed AND the
+    /// server's current config still allows its rounds to be used for training.
+    pub fn allows_training(&self, paths: &DataPaths) -> bool {
+        self.allow_training_data && ServerConfig::training_allowed_for(paths, &self.guild_id)
+    }
+}
+
+/// Whether finished rounds in `guild_id` may be used to train Riskgine.
+pub fn rounds_allowed_for_training(paths: &DataPaths, guild_id: &str) -> bool {
+    ServerConfig::training_allowed_for(paths, guild_id)
 }
 
 /// Lightweight metadata entry for `/replays` listing without loading full claim diffs.
@@ -198,10 +219,12 @@ pub fn record_active_replay_frame_with_attempts(
             winner_name: None,
             started_at: now,
             ended_at: 0,
+            allow_training_data: ServerConfig::training_allowed_for(paths, guild_id),
             initial_state: before.to_legacy_save(),
             frames: Vec::new(),
         }
     });
+    replay.allow_training_data = ServerConfig::training_allowed_for(paths, guild_id);
     let deltas = diff_claims(&before.claims, &after.claims);
     let turn = (replay.frames.len() + 1) as u32;
     replay.frames.push(ReplayFrame {
@@ -230,6 +253,7 @@ pub fn finalize_active_replay(
     replay.id = id.clone();
     replay.ended_at = now;
     replay.winner_name = winner_name;
+    replay.allow_training_data = ServerConfig::training_allowed_for(paths, guild_id);
     let final_path = paths.replay_file(guild_id, &id);
     if write_json_atomic(&final_path, &replay).is_ok() {
         let _ = std::fs::remove_file(&active_path);

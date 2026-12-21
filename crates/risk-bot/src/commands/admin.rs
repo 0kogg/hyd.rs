@@ -41,6 +41,8 @@ pub enum ServerConfigItem {
     KickOnServerExit,
     #[name = "Mention the next player on their turn"]
     MentionOnTurn,
+    #[name = "Allow this server's rounds to train Riskgine"]
+    AllowTrainingData,
 }
 
 #[derive(poise::ChoiceParameter)]
@@ -401,6 +403,14 @@ pub async fn server(
             cfg.mention_on_turn = enabled;
             format!("**mentionOnTurn** is now `{state_word}`.")
         }
+        ServerConfigItem::AllowTrainingData => {
+            cfg.allow_training_data = enabled;
+            if enabled {
+                "**allowTrainingData** is now `enabled` — finished rounds in this server may be used to train Riskgine.".to_owned()
+            } else {
+                "**allowTrainingData** is now `disabled` — finished rounds in this server will NOT be used to train Riskgine.".to_owned()
+            }
+        }
     };
     write_json_atomic(&path, &cfg)?;
     ctx.send(
@@ -479,8 +489,15 @@ pub async fn view(ctx: Context<'_>) -> Result<(), BotError> {
     let cfg = read_json::<ServerConfig>(&ctx.data().service.paths.server_config_file(gid))
         .unwrap_or_else(|_| ServerConfig::default_for(gid));
     let mut desc = format!(
-        "**kickOnServerExit:** `{}`\n**mentionOnTurn:** `{}`",
-        cfg.kick_on_server_exit, cfg.mention_on_turn,
+        "**kickOnServerExit:** `{}`\n**mentionOnTurn:** `{}`\n**allowTrainingData:** `{}`{}",
+        cfg.kick_on_server_exit,
+        cfg.mention_on_turn,
+        cfg.allow_training_data,
+        if cfg.allow_training_data {
+            ""
+        } else {
+            " (opted out of Riskgine training)"
+        },
     );
     if ctx.data().is_owner(ctx.author().id.get()) {
         let bot_cfg =
