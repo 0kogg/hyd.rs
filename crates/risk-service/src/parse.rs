@@ -38,6 +38,7 @@ pub fn parse_game_mode(input: &str) -> Option<GameMode> {
 pub struct FeatureSelection {
     pub alliances: bool,
     pub campaign: bool,
+    pub analysis: bool,
     pub all: bool,
     pub random: bool,
 }
@@ -55,6 +56,9 @@ pub fn parse_feature_selection(input: &str) -> FeatureSelection {
             selected_features.all = true;
         } else if lower == "random" {
             selected_features.random = true;
+        } else if lower == "analysis" || lower == "riskgine" || levenshtein(&lower, "analysis") < 3
+        {
+            selected_features.analysis = true;
         } else if levenshtein(&lower, "alliances") < 3 {
             selected_features.alliances = true;
         } else if levenshtein(&lower, "campaign") < 3 {
@@ -66,7 +70,7 @@ pub fn parse_feature_selection(input: &str) -> FeatureSelection {
 
 /// Turns a FeatureSelection into concrete flags + whether randomness actually applied.
 pub fn resolve_features(input: &str, rng: &mut impl rand::Rng) -> (Vec<LegacyFeatureFlag>, bool) {
-    const ALL_FEATURES: &[Feature] = &[Feature::Alliances, Feature::Campaign];
+    const ALL_FEATURES: &[Feature] = &[Feature::Alliances, Feature::Campaign, Feature::Analysis];
     let selection = parse_feature_selection(input);
     let mut flags: Vec<LegacyFeatureFlag> = Vec::new();
     if selection.all {
@@ -85,6 +89,9 @@ pub fn resolve_features(input: &str, rng: &mut impl rand::Rng) -> (Vec<LegacyFea
     if selection.campaign {
         enabled.push(Feature::Campaign);
     }
+    if selection.analysis {
+        enabled.push(Feature::Analysis);
+    }
     if !selection.random || ALL_FEATURES.iter().all(|f| enabled.contains(f)) {
         for feature in enabled {
             flags.push(LegacyFeatureFlag {
@@ -95,7 +102,7 @@ pub fn resolve_features(input: &str, rng: &mut impl rand::Rng) -> (Vec<LegacyFea
         return (flags, false);
     }
     if enabled.is_empty() {
-        // Pick uniformly among all non-empty subsets so combinations are not skewed toward "both".
+        // Pick uniformly among all non-empty subsets so combinations are not skewed toward "all".
         let total_subsets = (1usize << ALL_FEATURES.len()) - 1;
         let mask = rng.gen_range(1..=total_subsets);
         for (idx, &feature) in ALL_FEATURES.iter().enumerate() {
@@ -131,6 +138,12 @@ pub fn parse_features(input: &str) -> Vec<LegacyFeatureFlag> {
     if selection.campaign {
         out.push(LegacyFeatureFlag {
             feature: Feature::Campaign,
+            enabled: true,
+        });
+    }
+    if selection.analysis {
+        out.push(LegacyFeatureFlag {
+            feature: Feature::Analysis,
             enabled: true,
         });
     }

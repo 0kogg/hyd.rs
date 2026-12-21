@@ -5,6 +5,7 @@ pub mod configs;
 pub mod env;
 pub mod migrate;
 pub mod paths;
+pub mod replays;
 
 pub use atomic::{read_json, write_bytes_atomic, write_json_atomic, StorageError};
 pub use backup::{create_saves_backup, DEFAULT_RETENTION};
@@ -16,6 +17,11 @@ pub use configs::{
 pub use env::load_dotenv;
 pub use migrate::{migrate_from_java, resolve_source_res_dir, MigrateOptions, MigrateReport};
 pub use paths::DataPaths;
+pub use replays::{
+    diff_claims, finalize_active_replay, list_replays, load_replay, prune_expired_replays,
+    reconstruct_game_at, record_active_replay_frame, save_replay, ClaimDelta, MatchReplay,
+    ReplayFrame, ReplaySummary, REPLAY_TTL_SECONDS,
+};
 
 #[cfg(test)]
 mod tests {
@@ -208,6 +214,65 @@ mod tests {
         assert!(
             migrate_from_java(&base.join("missing"), &dst, &MigrateOptions::default()).is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replays_round_trip_reconstruct_and_prune() {
+        let base = std::env::temp_dir().join(format!(
+            "hyd_replay_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = DataPaths::new(&base);
+        let fixture = repo_root().join("src/test/resources/fixtures/conquest.json");
+        let raw = std::fs::read_to_string(&fixture).unwrap();
+        let save: risk_core::LegacySave = serde_json::from_str(&raw).unwrap();
+        let before = risk_core::Game::from_legacy_save(save).unwrap();
+        let mut after = before.clone();
+        let nation_id = after.nations[0].identifier.id.clone();
+        after.claims.push(risk_core::LegacyClaim {
+            identifier: risk_core::StringId::new(nation_id),
+            territory: risk_core::LegacyClaimedTerritory {
+                identity: risk_core::LegacyTerritoryIdentity {
+                    raw_value: "9Z".to_owned(),
+                },
+                territory_type: risk_core::TerritoryType::Plain,
+            },
+        });
+
+        record_active_replay_frame(
+            &paths,
+            "g1",
+            "c1",
+            "Europe",
+            &before,
+            &after,
+            "p1",
+            "Alice",
+            "Claimed 9Z",
+        );
+        let rid = finalize_active_replay(&paths, "g1", "c1", Some("Alice".to_owned())).unwrap();
+        let loaded = load_replay(&paths, "g1", &rid).unwrap();
+        assert_eq!(loaded.frames.len(), 1);
+
+        let g0 = reconstruct_game_at(&loaded, 0).unwrap();
+        assert_eq!(g0.claims.len(), before.claims.len());
+        let g1 = reconstruct_game_at(&loaded, 1).unwrap();
+        assert_eq!(g1.claims.len(), after.claims.len());
+        assert!(g1.claim_by_territory("9Z").is_some());
+
+        let listed = list_replays(&paths, "g1", 10);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].winner_name.as_deref(), Some("Alice"));
+
+        // Future timestamp past TTL prunes the replay.
+        let future = loaded.ended_at + REPLAY_TTL_SECONDS + 10;
+        assert_eq!(prune_expired_replays(&paths, future), 1);
+        assert!(list_replays(&paths, "g1", 10).is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

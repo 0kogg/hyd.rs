@@ -129,4 +129,22 @@ impl DataPaths {
     pub fn lang_command_dir(&self) -> PathBuf {
         self.root.join("res/lang/command")
     }
+
+    pub fn replays_dir(&self) -> PathBuf {
+        self.root.join("res/replays")
+    }
+
+    pub fn guild_replays_dir(&self, guild_id: &str) -> PathBuf {
+        self.replays_dir().join(guild_id)
+    }
+
+    pub fn replay_file(&self, guild_id: &str, replay_id: &str) -> PathBuf {
+        self.guild_replays_dir(guild_id)
+            .join(format!("{replay_id}.json"))
+    }
+
+    pub fn active_replay_file(&self, guild_id: &str, channel_id: &str) -> PathBuf {
+        self.guild_replays_dir(guild_id)
+            .join(format!("active-{channel_id}.json"))
+    }
 }

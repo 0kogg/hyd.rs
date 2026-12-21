@@ -1,0 +1,295 @@
+use std::collections::BTreeMap;
+
+use risk_core::{
+    Game, LegacyClaim, LegacyClaimedTerritory, LegacyInstant, LegacySave, LegacyTerritoryIdentity,
+    StringId, TerritoryType,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::atomic::{read_json, write_json_atomic, StorageError};
+use crate::paths::DataPaths;
+
+/// Finished match replays are retained for 7 days.
+pub const REPLAY_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
+
+/// Compact per-territory ownership change between consecutive turns.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaimDelta {
+    pub t: String,
+    /// `None` means the territory became neutral/unclaimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub o: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub c: bool,
+}
+
+/// Single recorded action/turn inside a `MatchReplay`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReplayFrame {
+    pub turn: u32,
+    pub actor_id: String,
+    pub actor_name: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltas: Vec<ClaimDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_tag: Option<String>,
+}
+
+/// Compact action-delta match replay stored under `res/replays/<guild_id>/<id>.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MatchReplay {
+    pub id: String,
+    pub guild_id: String,
+    pub channel_id: String,
+    pub map_codename: String,
+    pub map_display_name: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_name: Option<String>,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub initial_state: LegacySave,
+    #[serde(default)]
+    pub frames: Vec<ReplayFrame>,
+}
+
+/// Lightweight metadata entry for `/replays` listing without loading full claim diffs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplaySummary {
+    pub id: String,
+    pub map_display_name: String,
+    pub mode: String,
+    pub winner_name: Option<String>,
+    pub turns: usize,
+    pub ended_at: i64,
+}
+
+/// Computes compact claim deltas going from `before` to `after`.
+pub fn diff_claims(before: &[LegacyClaim], after: &[LegacyClaim]) -> Vec<ClaimDelta> {
+    let mut prev: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    for c in before {
+        prev.insert(
+            c.territory.identity.raw_value.as_str(),
+            (
+                c.identifier.id.as_str(),
+                c.territory.territory_type == TerritoryType::Capital,
+            ),
+        );
+    }
+    let mut next: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    for c in after {
+        next.insert(
+            c.territory.identity.raw_value.as_str(),
+            (
+                c.identifier.id.as_str(),
+                c.territory.territory_type == TerritoryType::Capital,
+            ),
+        );
+    }
+
+    let mut deltas = Vec::new();
+    for (&tid, &(owner, is_cap)) in &next {
+        if prev.get(tid) != Some(&(owner, is_cap)) {
+            deltas.push(ClaimDelta {
+                t: tid.to_owned(),
+                o: Some(owner.to_owned()),
+                c: is_cap,
+            });
+        }
+    }
+    for &tid in prev.keys() {
+        if !next.contains_key(tid) {
+            deltas.push(ClaimDelta {
+                t: tid.to_owned(),
+                o: None,
+                c: false,
+            });
+        }
+    }
+    deltas
+}
+
+/// Reconstructs the `Game` state after applying `frames[0..=frame_index]`.
+/// Passing `frame_index = 0` returns the initial starting board before any frame deltas,
+/// and `frame_index = frames.len()` returns the final board.
+pub fn reconstruct_game_at(replay: &MatchReplay, frame_index: usize) -> Result<Game, String> {
+    let mut game = Game::from_legacy_save(replay.initial_state.clone())
+        .map_err(|e| format!("Failed to load replay base state: {e}"))?;
+    let limit = frame_index.min(replay.frames.len());
+    for frame in &replay.frames[..limit] {
+        for d in &frame.deltas {
+            game.claims
+                .retain(|c| c.territory.identity.raw_value != d.t);
+            if let Some(ref owner) = d.o {
+                game.claims.push(LegacyClaim {
+                    identifier: StringId::new(owner.as_str()),
+                    territory: LegacyClaimedTerritory {
+                        identity: LegacyTerritoryIdentity {
+                            raw_value: d.t.clone(),
+                        },
+                        territory_type: if d.c {
+                            TerritoryType::Capital
+                        } else {
+                            TerritoryType::Plain
+                        },
+                    },
+                });
+            }
+        }
+    }
+    Ok(game)
+}
+
+/// Appends a single turn delta to the channel's active sidecar replay file.
+#[allow(clippy::too_many_arguments)]
+pub fn record_active_replay_frame(
+    paths: &DataPaths,
+    guild_id: &str,
+    channel_id: &str,
+    map_display_name: &str,
+    before: &Game,
+    after: &Game,
+    actor_id: &str,
+    actor_name: &str,
+    summary: &str,
+) {
+    let path = paths.active_replay_file(guild_id, channel_id);
+    let mut replay = read_json::<MatchReplay>(&path).unwrap_or_else(|_| {
+        let now = LegacyInstant::now().seconds;
+        MatchReplay {
+            id: format!("active-{channel_id}"),
+            guild_id: guild_id.to_owned(),
+            channel_id: channel_id.to_owned(),
+            map_codename: before.map_codename.clone(),
+            map_display_name: map_display_name.to_owned(),
+            mode: before.mode.display_name().to_owned(),
+            winner_name: None,
+            started_at: now,
+            ended_at: 0,
+            initial_state: before.to_legacy_save(),
+            frames: Vec::new(),
+        }
+    });
+    let deltas = diff_claims(&before.claims, &after.claims);
+    let turn = (replay.frames.len() + 1) as u32;
+    replay.frames.push(ReplayFrame {
+        turn,
+        actor_id: actor_id.to_owned(),
+        actor_name: actor_name.to_owned(),
+        summary: summary.trim().to_owned(),
+        deltas,
+        eval_tag: None,
+    });
+    let _ = write_json_atomic(&path, &replay);
+}
+
+/// Finalizes the channel's active replay into a 7-day persisted replay file and returns its ID.
+pub fn finalize_active_replay(
+    paths: &DataPaths,
+    guild_id: &str,
+    channel_id: &str,
+    winner_name: Option<String>,
+) -> Option<String> {
+    let active_path = paths.active_replay_file(guild_id, channel_id);
+    let mut replay = read_json::<MatchReplay>(&active_path).ok()?;
+    let now = LegacyInstant::now().seconds;
+    let id = format!("{now}-{channel_id}");
+    replay.id = id.clone();
+    replay.ended_at = now;
+    replay.winner_name = winner_name;
+    let final_path = paths.replay_file(guild_id, &id);
+    if write_json_atomic(&final_path, &replay).is_ok() {
+        let _ = std::fs::remove_file(&active_path);
+        Some(id)
+    } else {
+        None
+    }
+}
+
+pub fn load_replay(
+    paths: &DataPaths,
+    guild_id: &str,
+    replay_id: &str,
+) -> Result<MatchReplay, StorageError> {
+    read_json(&paths.replay_file(guild_id, replay_id))
+}
+
+pub fn save_replay(paths: &DataPaths, replay: &MatchReplay) -> Result<(), StorageError> {
+    write_json_atomic(&paths.replay_file(&replay.guild_id, &replay.id), replay)
+}
+
+/// Lists finished replays for `guild_id`, newest first (up to `limit`).
+pub fn list_replays(paths: &DataPaths, guild_id: &str, limit: usize) -> Vec<ReplaySummary> {
+    let dir = paths.guild_replays_dir(guild_id);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if stem.starts_with("active-") {
+            continue;
+        }
+        let Ok(replay) = read_json::<MatchReplay>(&path) else {
+            continue;
+        };
+        out.push(ReplaySummary {
+            id: replay.id,
+            map_display_name: replay.map_display_name,
+            mode: replay.mode,
+            winner_name: replay.winner_name,
+            turns: replay.frames.len(),
+            ended_at: replay.ended_at,
+        });
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.ended_at));
+    out.truncate(limit);
+    out
+}
+
+/// Deletes finished replays older than `REPLAY_TTL_SECONDS`.
+pub fn prune_expired_replays(paths: &DataPaths, now_seconds: i64) -> usize {
+    let root = paths.replays_dir();
+    let Ok(groups) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for group in groups.flatten() {
+        let group_path = group.path();
+        if !group_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(group_path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if stem.starts_with("active-") {
+                continue;
+            }
+            if let Ok(replay) = read_json::<MatchReplay>(&path) {
+                if now_seconds.saturating_sub(replay.ended_at) > REPLAY_TTL_SECONDS
+                    && std::fs::remove_file(&path).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}

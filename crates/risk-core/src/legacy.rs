@@ -209,6 +209,7 @@ pub struct LegacyFeatureFlag {
 pub enum Feature {
     Alliances,
     Campaign,
+    Analysis,
     #[serde(other)]
     Unknown,
 }

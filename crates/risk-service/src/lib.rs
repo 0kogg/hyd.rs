@@ -84,6 +84,7 @@ mod tests {
             FeatureSelection {
                 alliances: true,
                 campaign: false,
+                analysis: false,
                 all: false,
                 random: true,
             }
@@ -94,12 +95,13 @@ mod tests {
         // "all" always enables every feature and reports was_random = false.
         let (all_flags, was_random) = resolve_features("all, random", &mut rng);
         assert!(!was_random);
-        assert_eq!(all_flags.len(), 2);
+        assert_eq!(all_flags.len(), 3);
 
-        // Both explicitly selected + random reports was_random = false.
-        let (both_flags, was_random) = resolve_features("alliances, campaign, random", &mut rng);
+        // All explicitly selected + random reports was_random = false.
+        let (both_flags, was_random) =
+            resolve_features("alliances, campaign, analysis, random", &mut rng);
         assert!(!was_random);
-        assert_eq!(both_flags.len(), 2);
+        assert_eq!(both_flags.len(), 3);
 
         // Pure random always returns at least 1 feature and reports was_random = true.
         let (rand_flags, was_random) = resolve_features("random", &mut rng);
