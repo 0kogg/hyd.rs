@@ -54,7 +54,7 @@ async fn autocomplete_features<'a>(
     let p = partial.to_ascii_lowercase();
     let choices = [
         ("Alliances", "alliances"),
-        ("Campaign (supply lines + terrain)", "campaign"),
+        ("Campaign", "campaign"),
         ("Alliances + Campaign", "alliances,campaign"),
     ];
     choices
