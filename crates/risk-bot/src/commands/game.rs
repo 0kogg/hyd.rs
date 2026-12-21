@@ -218,7 +218,8 @@ pub async fn claim(
     .await?;
 
     let actor_display = format_player_name(&game, ctx.cache(), &uid, &claim_ev.leader.name);
-    if analysis_enabled && !ended {
+    if analysis_enabled && before_game.phase == GamePhase::Active && game.phase == GamePhase::Active
+    {
         if let Some(msg) = sent_msg {
             spawn_riskgine_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
