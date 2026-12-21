@@ -158,14 +158,23 @@ pub fn spawn_background_services(
         });
     }
 
-    // 3. AutomaticPingService + 2-hour idle setup round expiry (60s poll)
+    // 3. AutomaticPingService + 2-hour idle setup round expiry + 7-day replay pruning (60s poll)
     {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            let mut ticks = 0u64;
             loop {
                 ticker.tick().await;
                 sweep_expired_setup_rounds(&state, &http).await;
+                if ticks.is_multiple_of(60) {
+                    let now_s = LegacyInstant::now().seconds;
+                    let removed = risk_storage::prune_expired_replays(&state.service.paths, now_s);
+                    if removed > 0 {
+                        info!(removed, "Pruned expired 7-day match replays");
+                    }
+                }
+                ticks = ticks.wrapping_add(1);
                 if state.ping_paused.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
                 }

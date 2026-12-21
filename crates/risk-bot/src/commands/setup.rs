@@ -75,7 +75,9 @@ async fn autocomplete_features<'a>(
     let choices = [
         ("Alliances", "alliances"),
         ("Campaign", "campaign"),
+        ("Analysis (Beta, Experimental)", "analysis"),
         ("Alliances + Campaign", "alliances,campaign"),
+        ("Campaign + Analysis (Beta)", "campaign,analysis"),
         ("All", "all"),
         ("Random", "random"),
     ];

@@ -251,6 +251,19 @@ pub async fn send_public_followup(
     embed: serenity::CreateEmbed,
     file: Option<serenity::CreateAttachment>,
 ) -> Result<(), crate::state::BotError> {
+    let _ = send_public_followup_returning(ctx, ack_text, content, embed, file).await?;
+    Ok(())
+}
+
+/// Same as `send_public_followup`, returning the sent Discord message so opt-in realtime
+/// Riskgine analysis can edit that same embed in place after the move is already posted.
+pub async fn send_public_followup_returning(
+    ctx: crate::state::Context<'_>,
+    ack_text: Option<&str>,
+    content: Option<String>,
+    embed: serenity::CreateEmbed,
+    file: Option<serenity::CreateAttachment>,
+) -> Result<Option<serenity::Message>, crate::state::BotError> {
     if let poise::Context::Application(app_ctx) = ctx {
         if let Some(ack) = ack_text {
             let ack_embed = crate::state::make_success_embed(&ctx.command().name, ack);
@@ -278,8 +291,8 @@ pub async fn send_public_followup(
             .create_followup(ctx.http(), followup)
             .await
         {
-            Ok(_) => {
-                return Ok(());
+            Ok(msg) => {
+                return Ok(Some(msg));
             }
             Err(err) => {
                 tracing::warn!(
@@ -298,6 +311,6 @@ pub async fn send_public_followup(
     if let Some(att) = file {
         msg = msg.add_file(att);
     }
-    ctx.channel_id().send_message(ctx.http(), msg).await?;
-    Ok(())
+    let sent = ctx.channel_id().send_message(ctx.http(), msg).await?;
+    Ok(Some(sent))
 }

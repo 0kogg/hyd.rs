@@ -14,8 +14,8 @@ use crate::commands::setup::{PaletteChoice, PALETTE_PRESETS};
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
-    format_player_name, parse_rkp_or_preset, send_public_followup, turn_mention_for,
-    turn_spec_to_embed,
+    format_player_name, parse_rkp_or_preset, send_public_followup, send_public_followup_returning,
+    turn_mention_for, turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -92,6 +92,9 @@ pub async fn claim(
         return Ok(());
     };
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
+    let before_game = game.clone();
+    let actor_display = format_player_name(&game, ctx.cache(), &uid, &ctx.author().name);
+    let analysis_enabled = game.is_feature_enabled(Feature::Analysis);
     let mut rng = OsRng;
     let claim_res = if game.mode == GameMode::Blitzkrieg {
         game.claim(
@@ -163,6 +166,29 @@ pub async fn claim(
     let mut summary = risk_service::format_claim_summary(&claim_ev, &update_ev, &game);
     summary.push_str(&blitz_notes);
     append_campaign_report(&mut summary, &camp_report);
+
+    risk_storage::record_active_replay_frame(
+        &ctx.data().service.paths,
+        &gid,
+        &cid,
+        &bundle.rkm.display_name,
+        &before_game,
+        &game,
+        &uid,
+        &claim_ev.leader.name,
+        &summary,
+    );
+    if ended {
+        let winner_name = game.players.front().map(|p| p.name.clone());
+        if let Some(rid) =
+            risk_storage::finalize_active_replay(&ctx.data().service.paths, &gid, &cid, winner_name)
+        {
+            summary.push_str(&format!(
+                "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
+            ));
+        }
+    }
+
     let png = ctx.data().service.render_game(game.clone()).await?;
     let mut spec = build_turn_embed(
         &game,
@@ -178,14 +204,49 @@ pub async fn claim(
         .image_filename
         .clone()
         .unwrap_or_else(|| "map.png".to_owned());
-    send_public_followup(
+    let base_embed = turn_spec_to_embed(&spec);
+    let sent_msg = send_public_followup_returning(
         ctx,
         Some("Claim successfully processed."),
         mention,
-        turn_spec_to_embed(&spec),
+        base_embed.clone(),
         Some(serenity::CreateAttachment::bytes((*png).clone(), filename)),
     )
     .await?;
+
+    if analysis_enabled && !ended {
+        if let Some(mut msg) = sent_msg {
+            let http = std::sync::Arc::clone(&ctx.serenity_context().http);
+            let adj = bundle.adjacency.clone();
+            let after_game = game;
+            let nid = nation_id;
+            let label = actor_display;
+            tokio::spawn(async move {
+                let Ok(analysis) = tokio::task::spawn_blocking(move || {
+                    risk_ai::analyze_transition(&before_game, &after_game, &adj, &nid, &label)
+                })
+                .await
+                else {
+                    return;
+                };
+                let updated = base_embed.field(
+                    "Riskgine (Beta, Experimental)",
+                    format!(
+                        "{}\n{}",
+                        risk_ai::format_eval_badge(&analysis),
+                        analysis.commentary
+                    ),
+                    false,
+                );
+                if let Err(e) = msg
+                    .edit(&http, serenity::EditMessage::new().embed(updated))
+                    .await
+                {
+                    tracing::warn!("Failed to edit turn embed with Riskgine analysis: {e}");
+                }
+            });
+        }
+    }
     Ok(())
 }
 
@@ -229,6 +290,8 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     }
 
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
+    let before_game = game.clone();
+    let skipped_player = game.current_player().cloned();
     let mut rng = OsRng;
     let skipped_nid = game
         .current_player()
@@ -253,6 +316,29 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
     let mut summary = risk_service::format_skip_summary(&update_ev);
     summary.push_str(&blitz_notes);
     append_campaign_report(&mut summary, &camp_report);
+    if let Some(ref sp) = skipped_player {
+        risk_storage::record_active_replay_frame(
+            &ctx.data().service.paths,
+            &gid,
+            &cid,
+            &bundle.rkm.display_name,
+            &before_game,
+            &game,
+            &sp.identifier.id,
+            &sp.name,
+            &summary,
+        );
+    }
+    if ended {
+        let winner_name = game.players.front().map(|p| p.name.clone());
+        if let Some(rid) =
+            risk_storage::finalize_active_replay(&ctx.data().service.paths, &gid, &cid, winner_name)
+        {
+            summary.push_str(&format!(
+                "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
+            ));
+        }
+    }
     let mut spec = build_turn_embed(
         &game,
         &bundle.rkm.display_name,
