@@ -175,14 +175,14 @@ pub fn render_game_png_with_campaign(
 
     if game.is_feature_enabled(Feature::Campaign) && !game.campaign.is_empty() {
         let centroids = template.territory_centroids();
-        let text_mask = template.padded_text_mask(4);
+        let text_mask = template.cached_text_mask();
         draw_campaign_rails_masked(
             &mut rgba,
             template.width,
             template.height,
             &game.campaign,
-            &centroids,
-            Some(&text_mask),
+            centroids,
+            Some(text_mask),
         );
         template.draw_text_layer(&mut rgba);
         draw_campaign_icons(

@@ -29,7 +29,7 @@ pub fn downscale(img: RgbaImage, target_width: u32) -> RgbaImage {
 
 /// Lossless PNG encoder using fast compression (matches Java ImageIO `quality=0.85f` intent).
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
-    let mut out = Vec::with_capacity(64 * 1024);
+    let mut out = Vec::with_capacity(256 * 1024);
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);

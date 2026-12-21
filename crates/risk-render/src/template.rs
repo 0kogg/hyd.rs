@@ -104,6 +104,8 @@ pub struct MapRenderTemplate {
     text_pixels: Vec<TextPixel>,
     text_has_translucent: bool,
     territories: HashMap<String, Vec<ComponentSpans>>,
+    cached_centroids: HashMap<String, (i32, i32)>,
+    cached_text_mask_4: Vec<bool>,
     pub estimated_bytes: usize,
 }
 
@@ -145,8 +147,12 @@ impl MapRenderTemplate {
             territories.insert(territory.id.clone(), components);
         }
 
-        let estimated_bytes =
-            base_rgba.len() + text_pixels.len() * std::mem::size_of::<TextPixel>() + span_bytes;
+        let cached_centroids = compute_territory_centroids(&territories);
+        let cached_text_mask_4 = build_padded_text_mask(width, height, &text_pixels, 4);
+        let estimated_bytes = base_rgba.len()
+            + text_pixels.len() * std::mem::size_of::<TextPixel>()
+            + span_bytes
+            + cached_text_mask_4.len();
 
         Ok(Self {
             codename: map.codename.clone(),
@@ -156,6 +162,8 @@ impl MapRenderTemplate {
             text_pixels,
             text_has_translucent,
             territories,
+            cached_centroids,
+            cached_text_mask_4,
             estimated_bytes,
         })
     }
@@ -173,31 +181,14 @@ impl MapRenderTemplate {
         self.territories.contains_key(id)
     }
 
-    /// Computes integer pixel centroids `(x, y)` for every territory in this template.
-    pub fn territory_centroids(&self) -> HashMap<String, (i32, i32)> {
-        let mut out = HashMap::with_capacity(self.territories.len());
-        for (id, comps) in &self.territories {
-            let mut sx = 0u64;
-            let mut sy = 0u64;
-            let mut count = 0u64;
-            for comp in comps {
-                for &span in &comp.spans {
-                    let y = unpack_y(span) as u64;
-                    let x_start = unpack_x_start(span) as u64;
-                    let len = unpack_len(span) as u64;
-                    if len == 0 {
-                        continue;
-                    }
-                    sx += (x_start + len / 2) * len;
-                    sy += y * len;
-                    count += len;
-                }
-            }
-            if let (Some(cx), Some(cy)) = (sx.checked_div(count), sy.checked_div(count)) {
-                out.insert(id.clone(), (cx as i32, cy as i32));
-            }
-        }
-        out
+    /// Returns precomputed integer pixel centroids `(x, y)` for every territory in this template.
+    pub fn territory_centroids(&self) -> &HashMap<String, (i32, i32)> {
+        &self.cached_centroids
+    }
+
+    /// Returns the precomputed 4px-padded text label mask for rail routing and badge placement.
+    pub fn cached_text_mask(&self) -> &[bool] {
+        &self.cached_text_mask_4
     }
 
     /// Finds an icon anchor `(x, y, radius)` strictly inside territory `id` that avoids covering
@@ -264,33 +255,7 @@ impl MapRenderTemplate {
             }
         }
         let w_u = self.width as usize;
-        let mut text_mask = vec![false; bw * bh];
-        for tp in &self.text_pixels {
-            let ty = tp.index / w_u;
-            let tx = tp.index % w_u;
-            if tx >= min_x as usize
-                && tx <= max_x as usize
-                && ty >= min_y as usize
-                && ty <= max_y as usize
-            {
-                let lx = (tx - min_x as usize) as i32;
-                let ly = (ty - min_y as usize) as i32;
-                // Pad text pixels slightly so badges stay completely clear of ID digits.
-                for oy in -3..=3 {
-                    let ny = ly + oy;
-                    if ny < 0 || ny as usize >= bh {
-                        continue;
-                    }
-                    let row = ny as usize * bw;
-                    for ox in -3..=3 {
-                        let nx = lx + ox;
-                        if nx >= 0 && (nx as usize) < bw {
-                            text_mask[row + nx as usize] = true;
-                        }
-                    }
-                }
-            }
-        }
+        let h_u = self.height as usize;
 
         let pref_x = cx;
         let pref_y = cy + if prefer_below { 24 } else { -24 };
@@ -307,16 +272,25 @@ impl MapRenderTemplate {
                 while dx <= r {
                     if dx * dx + dy * dy <= r2 {
                         total += 1;
-                        let lx = (gx + dx) - min_x as i32;
-                        let ly = (gy + dy) - min_y as i32;
-                        if lx >= 0 && ly >= 0 && (lx as usize) < bw && (ly as usize) < bh {
-                            let idx = (ly as usize) * bw + (lx as usize);
-                            if inside[idx] {
-                                in_cnt += 1;
-                            }
-                            if text_mask[idx] {
-                                text_cnt += 1;
-                            }
+                        let px = gx + dx;
+                        let py = gy + dy;
+                        let lx = px - min_x as i32;
+                        let ly = py - min_y as i32;
+                        if lx >= 0
+                            && ly >= 0
+                            && (lx as usize) < bw
+                            && (ly as usize) < bh
+                            && inside[(ly as usize) * bw + (lx as usize)]
+                        {
+                            in_cnt += 1;
+                        }
+                        if px >= 0
+                            && py >= 0
+                            && (px as usize) < w_u
+                            && (py as usize) < h_u
+                            && self.cached_text_mask_4[(py as usize) * w_u + (px as usize)]
+                        {
+                            text_cnt += 1;
                         }
                     }
                     dx += 2;
@@ -404,38 +378,10 @@ impl MapRenderTemplate {
     /// Builds a boolean mask covering all territory label pixels plus a `pad`-pixel halo so
     /// rail lines skip cleanly around text labels without obscuring them.
     pub fn padded_text_mask(&self, pad: i32) -> Vec<bool> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let mut mask = vec![false; w * h];
-        if self.text_pixels.is_empty() {
-            return mask;
+        if pad == 4 {
+            return self.cached_text_mask_4.clone();
         }
-        let wi = w as i32;
-        let hi = h as i32;
-        let r2 = pad * pad;
-        for tp in &self.text_pixels {
-            if tp.rgba[3] < 96 {
-                continue;
-            }
-            let cx = (tp.index % w) as i32;
-            let cy = (tp.index / w) as i32;
-            for dy in -pad..=pad {
-                let ny = cy + dy;
-                if ny < 0 || ny >= hi {
-                    continue;
-                }
-                for dx in -pad..=pad {
-                    if dx * dx + dy * dy > r2 {
-                        continue;
-                    }
-                    let nx = cx + dx;
-                    if nx >= 0 && nx < wi {
-                        mask[ny as usize * w + nx as usize] = true;
-                    }
-                }
-            }
-        }
-        mask
+        build_padded_text_mask(self.width, self.height, &self.text_pixels, pad)
     }
 
     /// Paints Campaign-mode occupied territories in an Unciv / WorldBox style:
@@ -1144,3 +1090,71 @@ impl<'a> SpanBuilder<'a> {
 /// Ensures `Cursor` isn't flagged unused if we extend with streaming helpers.
 #[allow(dead_code)]
 fn _dummy_cursor(_: Cursor<&[u8]>) {}
+
+fn compute_territory_centroids(
+    territories: &HashMap<String, Vec<ComponentSpans>>,
+) -> HashMap<String, (i32, i32)> {
+    let mut out = HashMap::with_capacity(territories.len());
+    for (id, comps) in territories {
+        let mut sx = 0u64;
+        let mut sy = 0u64;
+        let mut count = 0u64;
+        for comp in comps {
+            for &span in &comp.spans {
+                let y = unpack_y(span) as u64;
+                let x_start = unpack_x_start(span) as u64;
+                let len = unpack_len(span) as u64;
+                if len == 0 {
+                    continue;
+                }
+                sx += (x_start + len / 2) * len;
+                sy += y * len;
+                count += len;
+            }
+        }
+        if let (Some(cx), Some(cy)) = (sx.checked_div(count), sy.checked_div(count)) {
+            out.insert(id.clone(), (cx as i32, cy as i32));
+        }
+    }
+    out
+}
+
+fn build_padded_text_mask(
+    width: u32,
+    height: u32,
+    text_pixels: &[TextPixel],
+    pad: i32,
+) -> Vec<bool> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut mask = vec![false; w * h];
+    if text_pixels.is_empty() {
+        return mask;
+    }
+    let wi = w as i32;
+    let hi = h as i32;
+    let r2 = pad * pad;
+    for tp in text_pixels {
+        if tp.rgba[3] < 96 {
+            continue;
+        }
+        let cx = (tp.index % w) as i32;
+        let cy = (tp.index / w) as i32;
+        for dy in -pad..=pad {
+            let ny = cy + dy;
+            if ny < 0 || ny >= hi {
+                continue;
+            }
+            for dx in -pad..=pad {
+                if dx * dx + dy * dy > r2 {
+                    continue;
+                }
+                let nx = cx + dx;
+                if nx >= 0 && nx < wi {
+                    mask[ny as usize * w + nx as usize] = true;
+                }
+            }
+        }
+    }
+    mask
+}
