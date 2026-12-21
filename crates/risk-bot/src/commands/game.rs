@@ -490,7 +490,30 @@ pub async fn palette(
     let mut rng = OsRng;
 
     let (resolved_palette, palette_random) = match palette.as_ref() {
-        Some(PaletteChoice::Random) => (PALETTE_PRESETS.choose(&mut rng).copied(), true),
+        Some(PaletteChoice::Random) => {
+            let max_players = game.constants.maximum_players as usize;
+            let candidates: Vec<&'static str> = PALETTE_PRESETS
+                .iter()
+                .copied()
+                .filter(|name| {
+                    let preset = risk_core::palette_preset(Some(name));
+                    preset.sorted_color_set.len() == max_players && preset.name != game.palette.name
+                })
+                .collect();
+            let Some(&picked) = candidates.choose(&mut rng) else {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .embed(make_error_embed(
+                            "palette",
+                            "No other preset palette matches this game's player count.",
+                        ))
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            };
+            (Some(picked), true)
+        }
         Some(other) => (other.as_str(), false),
         None => (None, false),
     };

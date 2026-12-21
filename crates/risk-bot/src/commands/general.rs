@@ -19,8 +19,6 @@ pub enum ModeChoice {
     Brawl,
     #[name = "Blitzkrieg"]
     Blitzkrieg,
-    #[name = "Random"]
-    Random,
 }
 
 #[derive(poise::ChoiceParameter)]
@@ -119,9 +117,6 @@ pub async fn help(
             }
             ModeChoice::Blitzkrieg => {
                 "**Blitzkrieg**: every attack captures immediately and you can snake chains of tiles in a single `/claim`. Losing your capital relocates it. Cut-off pockets are annexed after 1 turn by the faction surrounding them most (ties turn neutral)."
-            }
-            ModeChoice::Random => {
-                "**Random**: Pick a random mode."
             }
         };
         embed = embed.field("Game mode", details, false);
