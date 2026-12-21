@@ -28,7 +28,7 @@ pub fn turn_spec_to_embed(spec: &TurnEmbedSpec) -> serenity::CreateEmbed {
 pub fn should_mention_on_turn(state: &BotState, guild_id: u64) -> bool {
     read_json::<ServerConfig>(&state.service.paths.server_config_file(guild_id))
         .map(|cfg| cfg.mention_on_turn)
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 /// Returns the `<@id> it is your turn.` ping text when `mentionOnTurn` is enabled for the guild

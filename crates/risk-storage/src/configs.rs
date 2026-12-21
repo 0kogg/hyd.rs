@@ -128,7 +128,7 @@ pub struct ServerConfig {
     pub guild_id: u64,
     #[serde(default)]
     pub kick_on_server_exit: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub mention_on_turn: bool,
     #[serde(default)]
     pub upstream_invite: String,
@@ -139,7 +139,7 @@ impl ServerConfig {
         Self {
             guild_id,
             kick_on_server_exit: false,
-            mention_on_turn: false,
+            mention_on_turn: true,
             upstream_invite: String::new(),
         }
     }
