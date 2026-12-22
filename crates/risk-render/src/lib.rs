@@ -226,10 +226,12 @@ mod tests {
     use std::path::PathBuf;
 
     fn repo_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..")
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = dir
+            .ancestors()
+            .nth(2)
+            .expect("crates/risk-render must sit under workspace root.");
+        root.to_path_buf()
     }
 
     #[test]

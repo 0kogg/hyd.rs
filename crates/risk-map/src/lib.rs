@@ -503,12 +503,12 @@ mod tests {
     use std::path::PathBuf;
 
     fn repo_maps_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..")
-            .join("res")
-            .join("maps")
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = dir
+            .ancestors()
+            .nth(2)
+            .expect("crates/risk-map must be under workspace root.");
+        root.join("res").join("maps")
     }
 
     #[test]
