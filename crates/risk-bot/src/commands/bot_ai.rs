@@ -12,8 +12,8 @@ use risk_service::{build_turn_embed, parse_color, DEFAULT_BORDER_RGB};
 
 use crate::state::{guild_and_channel, make_error_embed, BotError, BotState, Context};
 use crate::util::{
-    annotate_turn_spec_handles, send_public_followup, spawn_riskgine_card_edit,
-    turn_mention_for, turn_spec_to_embed,
+    annotate_turn_spec_handles, send_public_followup, spawn_riskgine_card_edit, turn_mention_for,
+    turn_spec_to_embed,
 };
 
 pub const BOT_ID_PREFIX: &str = "riskgine:";
