@@ -134,6 +134,30 @@ pub fn diff_claims(before: &[LegacyClaim], after: &[LegacyClaim]) -> Vec<ClaimDe
     deltas
 }
 
+/// Applies a single `ReplayFrame`'s claim deltas in place so callers can step through
+/// replays in O(frames) instead of calling `reconstruct_game_at` repeatedly (O(frames^2)).
+pub fn apply_replay_frame_deltas(game: &mut Game, frame: &ReplayFrame) {
+    for d in &frame.deltas {
+        game.claims
+            .retain(|c| c.territory.identity.raw_value != d.t);
+        if let Some(ref owner) = d.o {
+            game.claims.push(LegacyClaim {
+                identifier: StringId::new(owner.as_str()),
+                territory: LegacyClaimedTerritory {
+                    identity: LegacyTerritoryIdentity {
+                        raw_value: d.t.clone(),
+                    },
+                    territory_type: if d.c {
+                        TerritoryType::Capital
+                    } else {
+                        TerritoryType::Plain
+                    },
+                },
+            });
+        }
+    }
+}
+
 /// Reconstructs the `Game` state after applying `frames[0..=frame_index]`.
 /// Passing `frame_index = 0` returns the initial starting board before any frame deltas,
 /// and `frame_index = frames.len()` returns the final board.
@@ -142,25 +166,7 @@ pub fn reconstruct_game_at(replay: &MatchReplay, frame_index: usize) -> Result<G
         .map_err(|e| format!("Failed to load replay base state: {e}"))?;
     let limit = frame_index.min(replay.frames.len());
     for frame in &replay.frames[..limit] {
-        for d in &frame.deltas {
-            game.claims
-                .retain(|c| c.territory.identity.raw_value != d.t);
-            if let Some(ref owner) = d.o {
-                game.claims.push(LegacyClaim {
-                    identifier: StringId::new(owner.as_str()),
-                    territory: LegacyClaimedTerritory {
-                        identity: LegacyTerritoryIdentity {
-                            raw_value: d.t.clone(),
-                        },
-                        territory_type: if d.c {
-                            TerritoryType::Capital
-                        } else {
-                            TerritoryType::Plain
-                        },
-                    },
-                });
-            }
-        }
+        apply_replay_frame_deltas(&mut game, frame);
     }
     Ok(game)
 }

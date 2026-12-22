@@ -3,7 +3,10 @@ use risk_core::{AllianceStatus, EndReason, Feature};
 use risk_service::{parse_territories, sanitize_error_message, DEFAULT_BORDER_RGB};
 
 use crate::state::{guild_and_channel, make_error_embed, BotError, Context};
-use crate::util::{format_player_bold, format_player_name, send_public_followup};
+use crate::util::{
+    format_player_bold, format_player_name, send_public_followup,
+    send_public_followup_with_components,
+};
 
 /// Form or request an alliance with another player.
 #[poise::command(slash_command, guild_only, aliases("accept"))]
@@ -82,21 +85,41 @@ pub async fn ally(
             )
             .await?;
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
+        let winner_names: Vec<String> = game.players.iter().map(|p| p.name.clone()).collect();
+        let winner_label = if winner_names.is_empty() {
+            None
+        } else {
+            Some(winner_names.join(" & "))
+        };
+        let mut desc = format!(
+            "{a_lbl} and {b_lbl} have formed an alliance.\n\nAllied victory! The remaining players have won the game."
+        );
+        let mut final_components = Vec::new();
+        if let Some(rid) = risk_storage::finalize_active_replay(
+            &ctx.data().service.paths,
+            &gid,
+            &cid,
+            winner_label,
+        ) {
+            desc.push_str(&format!(
+                "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
+            ));
+            final_components = crate::commands::replays::victory_buttons(&gid, &rid);
+        }
         let png = ctx.data().service.render_game(game).await?;
         let embed = serenity::CreateEmbed::new()
             .color(DEFAULT_BORDER_RGB)
             .title("Allied Victory")
-            .description(format!(
-                "{a_lbl} and {b_lbl} have formed an alliance.\n\nAllied victory! The remaining players have won the game."
-            ))
+            .description(desc)
             .image("attachment://map.png")
             .footer(serenity::CreateEmbedFooter::new("Thank you for playing!"));
-        send_public_followup(
+        let _ = send_public_followup_with_components(
             ctx,
             Some("Command successfully processed."),
             None,
             embed,
             Some(serenity::CreateAttachment::bytes((*png).clone(), "map.png")),
+            final_components,
         )
         .await?;
     } else {
@@ -477,6 +500,7 @@ pub async fn give(
         return Ok(());
     };
 
+    let before_give = game.clone();
     let ev = match game.give_territories(&n1, &n2, &parsed) {
         Ok(e) => e,
         Err(e) => {
@@ -515,6 +539,20 @@ pub async fn give(
         &ev.to_leader.name,
     );
     let tile_list = ev.transferred.join(", ");
+    risk_storage::record_active_replay_frame(
+        &ctx.data().service.paths,
+        &gid,
+        &cid,
+        &game.map_codename,
+        &before_give,
+        &game,
+        &ev.from_leader.identifier.id,
+        &ev.from_leader.name,
+        &format!(
+            "{} gave {} to {}.",
+            ev.from_leader.name, tile_list, ev.to_leader.name
+        ),
+    );
     let png = ctx.data().service.render_game(game).await?;
     let embed = serenity::CreateEmbed::new()
         .color(DEFAULT_BORDER_RGB)

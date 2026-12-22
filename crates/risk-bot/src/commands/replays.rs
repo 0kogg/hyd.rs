@@ -7,7 +7,7 @@ use risk_ai::{
     RISKGINE_FINEPRINT, RISKGINE_VERSION,
 };
 use risk_service::GENERIC_CMD_RGB;
-use risk_storage::{list_replays, load_replay, reconstruct_game_at};
+use risk_storage::{apply_replay_frame_deltas, list_replays, load_replay, reconstruct_game_at};
 
 use crate::state::{guild_and_channel, make_error_embed, BotError, BotState, Context};
 
@@ -90,7 +90,25 @@ async fn autocomplete_replays<'a>(
         .collect()
 }
 
-/// Computes the Riskgine v4 match summary embed with per-player Accuracy % and eval graph PNG.
+/// True once every nation has at least one territory on the board (i.e. Setup is finished).
+fn is_active_board(game: &risk_core::Game) -> bool {
+    !game.nations.is_empty()
+        && game.nations.iter().all(|n| {
+            game.claims
+                .iter()
+                .any(|c| c.identifier.id == n.identifier.id)
+        })
+}
+
+/// True when a replay frame represents a gradable `/claim` turn (skips `/skip` and `/give`).
+fn is_claim_frame(frame: &risk_storage::ReplayFrame) -> bool {
+    if frame.attempted_targets.is_some() {
+        return true;
+    }
+    frame.summary.contains("has claimed:")
+}
+
+/// Computes the Riskgine match summary embed with per-player Accuracy %, average Luck, and eval graph PNG.
 pub async fn build_summary_embed(
     state: &BotState,
     gid: &str,
@@ -111,110 +129,155 @@ pub async fn build_summary_embed(
         .await
         .map_err(|e| format!("Failed to load map: {e}"))?;
 
-    let mut brilliant = 0usize;
-    let mut best = 0usize;
-    let mut good = 0usize;
-    let mut inaccuracy = 0usize;
-    let mut blunder = 0usize;
-    let mut biggest_swing: Option<(u32, String, f32)> = None;
-    let mut loss_by_player: BTreeMap<String, (f32, usize)> = BTreeMap::new();
-    let mut win_curves: BTreeMap<String, ([u8; 4], Vec<f32>)> = BTreeMap::new();
-    let mut markers: Vec<risk_render::EvalMarker> = Vec::new();
+    let replay_clone = replay.clone();
+    let topo = Arc::clone(&bundle.topology);
+    let adjacency = bundle.adjacency.clone();
+    let stats = tokio::task::spawn_blocking(move || {
+        let mut brilliant = 0usize;
+        let mut best = 0usize;
+        let mut good = 0usize;
+        let mut inaccuracy = 0usize;
+        let mut blunder = 0usize;
+        let mut biggest_swing: Option<(u32, String, f32)> = None;
+        // (sum_ev_loss, count, sum_luck, luck_count)
+        let mut stats_by_player: BTreeMap<String, (f32, usize, f32, usize)> = BTreeMap::new();
+        let mut win_curves: BTreeMap<String, ([u8; 4], Vec<f32>)> = BTreeMap::new();
+        let mut markers: Vec<risk_render::EvalMarker> = Vec::new();
 
-    let total_frames = replay.frames.len();
-    for i in 0..total_frames {
-        let frame = &replay.frames[i];
-        let (Ok(before), Ok(after)) = (
-            reconstruct_game_at(&replay, i),
-            reconstruct_game_at(&replay, i + 1),
-        ) else {
-            continue;
+        let Ok(mut rolling) = reconstruct_game_at(&replay_clone, 0) else {
+            return Err("Failed to load replay base state.".to_owned());
         };
-        let after_board = risk_ai::FastBoard::from_game_with_topology(&after, &bundle.topology);
-        let after_eval = risk_ai::evaluate_board(&after_board, &after, &bundle.adjacency);
-        for n in &after.nations {
-            let color = after
-                .palette
-                .color_by_id(n.color_id)
-                .map(|c| c.rgba())
-                .unwrap_or([180, 180, 180, 255]);
-            let wp = after_eval.win_prob_for(&after_board, &n.identifier.id);
-            win_curves
-                .entry(n.identifier.id.clone())
-                .or_insert_with(|| (color, Vec::new()))
-                .1
-                .push(wp);
+        for frame in &replay_clone.frames {
+            let before = rolling.clone();
+            apply_replay_frame_deltas(&mut rolling, frame);
+            let after = &rolling;
+
+            let ready = is_active_board(&before);
+            if !ready {
+                // Skip Setup capital placement so turn 1 doesn't distort graphs or Accuracy %.
+                continue;
+            }
+
+            let after_board = risk_ai::FastBoard::from_game_with_arc(after, Arc::clone(&topo));
+            let after_eval = risk_ai::evaluate_board(&after_board, after, &adjacency);
+            for n in &after.nations {
+                let color = after
+                    .palette
+                    .color_by_id(n.color_id)
+                    .map(|c| c.rgba())
+                    .unwrap_or([180, 180, 180, 255]);
+                let wp = after_eval.win_prob_for(&after_board, &n.identifier.id);
+                win_curves
+                    .entry(n.identifier.id.clone())
+                    .or_insert_with(|| (color, Vec::new()))
+                    .1
+                    .push(wp);
+            }
+
+            if !is_claim_frame(frame) {
+                markers.push(risk_render::EvalMarker::None);
+                continue;
+            }
+            let Some(nation_id) = before
+                .nation_by_leader(&frame.actor_id)
+                .map(|n| n.identifier.id.clone())
+            else {
+                markers.push(risk_render::EvalMarker::None);
+                continue;
+            };
+            let label = if let Some(handle) = before.player_handle(&frame.actor_id) {
+                format!("{} (@{handle})", frame.actor_name)
+            } else {
+                frame.actor_name.clone()
+            };
+            let analysis = analyze_transition_with_arc(
+                &before,
+                after,
+                Arc::clone(&topo),
+                &adjacency,
+                &nation_id,
+                &label,
+                frame.attempted_targets.as_deref(),
+            );
+            let entry = stats_by_player
+                .entry(label.clone())
+                .or_insert((0.0, 0, 0.0, 0));
+            entry.0 += analysis.ev_loss;
+            entry.1 += 1;
+            if analysis.has_luck {
+                entry.2 += analysis.luck;
+                entry.3 += 1;
+            }
+
+            let marker = match analysis.grade {
+                MoveGrade::Brilliant => {
+                    brilliant += 1;
+                    risk_render::EvalMarker::Brilliant
+                }
+                MoveGrade::Best => {
+                    best += 1;
+                    risk_render::EvalMarker::None
+                }
+                MoveGrade::Good => {
+                    good += 1;
+                    risk_render::EvalMarker::None
+                }
+                MoveGrade::Inaccuracy => {
+                    inaccuracy += 1;
+                    risk_render::EvalMarker::None
+                }
+                MoveGrade::Blunder => {
+                    blunder += 1;
+                    risk_render::EvalMarker::Blunder
+                }
+            };
+            markers.push(marker);
+            if biggest_swing
+                .as_ref()
+                .is_none_or(|(_, _, prev)| analysis.eval_delta.abs() > prev.abs())
+            {
+                biggest_swing = Some((frame.turn, label, analysis.eval_delta));
+            }
         }
 
-        let Some(nation_id) = before
-            .nation_by_leader(&frame.actor_id)
-            .map(|n| n.identifier.id.clone())
-        else {
-            markers.push(risk_render::EvalMarker::None);
-            continue;
-        };
-        let label = if let Some(handle) = before.player_handle(&frame.actor_id) {
-            format!("{} (@{handle})", frame.actor_name)
+        let series: Vec<([u8; 4], Vec<f32>)> = win_curves.into_values().collect();
+        let graph_png = if !series.is_empty() {
+            risk_render::render_eval_graph_png(&series, &markers).ok()
         } else {
-            frame.actor_name.clone()
+            None
         };
-        let analysis = analyze_transition_with_arc(
-            &before,
-            &after,
-            std::sync::Arc::clone(&bundle.topology),
-            &bundle.adjacency,
-            &nation_id,
-            &label,
-            frame.attempted_targets.as_deref(),
-        );
-        let entry = loss_by_player.entry(label.clone()).or_insert((0.0, 0));
-        entry.0 += analysis.ev_loss;
-        entry.1 += 1;
 
-        let marker = match analysis.grade {
-            MoveGrade::Brilliant => {
-                brilliant += 1;
-                risk_render::EvalMarker::Brilliant
-            }
-            MoveGrade::Best => {
-                best += 1;
-                risk_render::EvalMarker::None
-            }
-            MoveGrade::Good => {
-                good += 1;
-                risk_render::EvalMarker::None
-            }
-            MoveGrade::Inaccuracy => {
-                inaccuracy += 1;
-                risk_render::EvalMarker::None
-            }
-            MoveGrade::Blunder => {
-                blunder += 1;
-                risk_render::EvalMarker::Blunder
-            }
-        };
-        markers.push(marker);
-        if biggest_swing
-            .as_ref()
-            .is_none_or(|(_, _, prev)| analysis.eval_delta.abs() > prev.abs())
-        {
-            biggest_swing = Some((frame.turn, label, analysis.eval_delta));
-        }
-    }
+        Ok((
+            brilliant,
+            best,
+            good,
+            inaccuracy,
+            blunder,
+            biggest_swing,
+            stats_by_player,
+            graph_png,
+        ))
+    })
+    .await
+    .map_err(|e| format!("Analysis worker failed: {e}"))??;
 
-    let series: Vec<([u8; 4], Vec<f32>)> = win_curves.into_values().collect();
-    let graph_png = if !series.is_empty() {
-        risk_render::render_eval_graph_png(&series, &markers).ok()
-    } else {
-        None
-    };
+    let (brilliant, best, good, inaccuracy, blunder, biggest_swing, stats_by_player, graph_png) =
+        stats;
+    let total_frames = replay.frames.len();
 
-    let mut acc_lines: Vec<String> = loss_by_player
+    let mut acc_lines: Vec<String> = stats_by_player
         .into_iter()
-        .map(|(name, (sum_loss, cnt))| {
+        .map(|(name, (sum_loss, cnt, sum_luck, luck_cnt))| {
             let avg = if cnt > 0 { sum_loss / cnt as f32 } else { 0.0 };
             let acc = accuracy_from_avg_loss(avg);
-            format!("**{name}:** `{acc:.1}%` ({cnt} moves)")
+            if luck_cnt > 0 {
+                format!(
+                    "**{name}:** `{acc:.1}%` ({cnt} moves · Luck `{:+.1}`)",
+                    sum_luck
+                )
+            } else {
+                format!("**{name}:** `{acc:.1}%` ({cnt} moves)")
+            }
         })
         .collect();
     if acc_lines.is_empty() {
@@ -258,7 +321,7 @@ pub async fn build_summary_embed(
     Ok((embed, rows, graph_png))
 }
 
-/// Renders a single turn snapshot + Riskgine v3 badge + interactive scrubber buttons.
+/// Renders a single turn snapshot + Riskgine badge + interactive scrubber buttons.
 pub async fn build_turn_payload(
     state: &BotState,
     gid: &str,
@@ -300,28 +363,30 @@ pub async fn build_turn_payload(
             reconstruct_game_at(&replay, idx - 1),
             reconstruct_game_at(&replay, idx),
         ) {
-            if let Some(nid) = before
-                .nation_by_leader(&frame.actor_id)
-                .map(|n| n.identifier.id.clone())
-            {
-                let analysis = analyze_transition_with_arc(
-                    &before,
-                    &after,
-                    std::sync::Arc::clone(&bundle.topology),
-                    &bundle.adjacency,
-                    &nid,
-                    &frame.actor_name,
-                    frame.attempted_targets.as_deref(),
-                );
-                desc.push_str(&format!(
-                    "\n\n**Riskgine (Beta):** {}",
-                    format_eval_badge(&analysis)
-                ));
-                if analysis.has_luck && analysis.luck.abs() >= 0.4 {
-                    desc.push_str(&format!(" · Luck: {:+.1}", analysis.luck));
-                }
-                if !analysis.tags.is_empty() {
-                    desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
+            if is_active_board(&before) && is_claim_frame(frame) {
+                if let Some(nid) = before
+                    .nation_by_leader(&frame.actor_id)
+                    .map(|n| n.identifier.id.clone())
+                {
+                    let analysis = analyze_transition_with_arc(
+                        &before,
+                        &after,
+                        std::sync::Arc::clone(&bundle.topology),
+                        &bundle.adjacency,
+                        &nid,
+                        &frame.actor_name,
+                        frame.attempted_targets.as_deref(),
+                    );
+                    desc.push_str(&format!(
+                        "\n\n**Riskgine (Beta):** {}",
+                        format_eval_badge(&analysis)
+                    ));
+                    if analysis.has_luck && analysis.luck.abs() >= 0.4 {
+                        desc.push_str(&format!(" · Luck: {:+.1}", analysis.luck));
+                    }
+                    if !analysis.tags.is_empty() {
+                        desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
+                    }
                 }
             }
         }
@@ -357,25 +422,38 @@ pub async fn handle_replay_component(
     let gid = parts[2];
     let replay_id = parts[3];
 
-    let _ = interaction
-        .create_response(
-            &ctx.http,
-            serenity::CreateInteractionResponse::Defer(
-                serenity::CreateInteractionResponseMessage::new().ephemeral(true),
-            ),
-        )
-        .await;
+    // Update the existing ephemeral viewer in place while scrubbing; only open a new ephemeral
+    // message when clicking Analysis/Replay from a public Victory embed.
+    let in_place = interaction
+        .message
+        .flags
+        .is_some_and(|f| f.contains(serenity::MessageFlags::EPHEMERAL));
+    let _ = if in_place {
+        interaction
+            .create_response(&ctx.http, serenity::CreateInteractionResponse::Acknowledge)
+            .await
+    } else {
+        interaction
+            .create_response(
+                &ctx.http,
+                serenity::CreateInteractionResponse::Defer(
+                    serenity::CreateInteractionResponseMessage::new().ephemeral(true),
+                ),
+            )
+            .await
+    };
 
     match action {
         "summary" => match build_summary_embed(state, gid, replay_id).await {
             Ok((embed, rows, graph_png)) => {
-                let mut edit = serenity::EditInteractionResponse::new()
-                    .embed(embed)
-                    .components(rows);
+                let mut atts = serenity::EditAttachments::new();
                 if let Some(png) = graph_png {
-                    edit = edit
-                        .new_attachment(serenity::CreateAttachment::bytes(png, "eval-graph.png"));
+                    atts = atts.add(serenity::CreateAttachment::bytes(png, "eval-graph.png"));
                 }
+                let edit = serenity::EditInteractionResponse::new()
+                    .embed(embed)
+                    .components(rows)
+                    .attachments(atts);
                 let _ = interaction.edit_response(&ctx.http, edit).await;
             }
             Err(e) => {
@@ -396,13 +474,15 @@ pub async fn handle_replay_component(
             };
             match build_turn_payload(state, gid, replay_id, turn_opt).await {
                 Ok((embed, png, filename, rows)) => {
+                    let atts = serenity::EditAttachments::new()
+                        .add(serenity::CreateAttachment::bytes(png, filename));
                     let _ = interaction
                         .edit_response(
                             &ctx.http,
                             serenity::EditInteractionResponse::new()
                                 .embed(embed)
                                 .components(rows)
-                                .new_attachment(serenity::CreateAttachment::bytes(png, filename)),
+                                .attachments(atts),
                         )
                         .await;
                 }
