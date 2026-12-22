@@ -7,7 +7,7 @@ use risk_core::{
     ClaimOverride, Game, GameConstants, GameMode, LegacyColor, LegacyPalette, LegacySave,
     StandardAttack, TurnOrder,
 };
-use risk_map::{decode_rkm, AdjacencyTable, RkmMetadata};
+use risk_map::{decode_any_map, AdjacencyTable, RkmMetadata};
 use risk_render::{
     encode_png, golden_pixel_hash, render_game_png, CapitalMask, MapRenderTemplate,
     TypographyEngine, MAP_TARGET_WIDTH,
@@ -16,10 +16,12 @@ use risk_storage::read_json;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let repo_root = args
-        .get(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".."));
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("tools/soak must sit under workspace root")
+        .to_path_buf();
+    let repo_root = args.get(1).map(PathBuf::from).unwrap_or(manifest_root);
     let out_dir = args
         .get(2)
         .map(PathBuf::from)
@@ -30,16 +32,18 @@ fn main() {
     println!("repo_root = {}", repo_root.display());
 
     // 1. RKM decode benchmark (europe.rkm)
-    let rkm_bytes = std::fs::read(repo_root.join("res/maps/europe.rkm")).expect("europe.rkm");
+    let bytes = std::fs::read(repo_root.join("res/maps/europe.rsm")).expect("europe.rsm");
     let t0 = Instant::now();
-    let rkm = decode_rkm(&rkm_bytes).expect("decode europe.rkm");
+    let rkm = decode_any_map(&bytes)
+        .expect("decode europe.rsm")
+        .to_rkm_map();
     let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let t0 = Instant::now();
     let adj = AdjacencyTable::from_map(&rkm);
     let adj_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "RKM decode (europe.rkm, {} bytes, V={}, E={}): {:.2} ms | adjacency: {:.2} ms",
-        rkm_bytes.len(),
+        "RSM decode (europe.rsm, {} bytes, V={}, E={}): {:.2} ms | adjacency: {:.2} ms",
+        bytes.len(),
         rkm.vertices.len(),
         rkm.edges.len(),
         decode_ms,
