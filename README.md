@@ -6,6 +6,10 @@ Official instance: [add the bot to your server](https://discord.com/oauth2/autho
 
 A fork of Riskrieg, rewritten in Rust.
 
+## Documentation
+
+Comprehensive guides are in [`docs/`](docs/README.md): [architecture](docs/architecture.md), [installation & CLI](docs/installation.md), [configuration](docs/configuration.md), [game modes](docs/game-modes.md), [campaign](docs/campaign.md), [Riskgine AI](docs/riskgine.md), [map & palette formats](docs/formats.md), [commands](docs/commands.md), [migration](docs/migration.md), and [development](docs/development.md).
+
 ## Install
 
 ```bash
