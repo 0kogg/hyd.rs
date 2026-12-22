@@ -287,17 +287,23 @@ pub async fn inspect(ctx: Context<'_>, session: String) -> Result<(), BotError> 
 pub async fn notes(ctx: Context<'_>, session: Option<String>) -> Result<(), BotError> {
     require_owner(ctx)?;
     ctx.defer_ephemeral().await?;
-    let msg = with_store(ctx, move |store, _, _, _| {
+    let (title, body, footer) = with_store(ctx, move |store, _, _, _| {
         let s = if let Some(id) = session.as_deref() {
             store.load(id)?
         } else {
             active(&store)?
         };
         if s.annotations.is_empty() {
-            return Ok(format!("No annotations yet in `{}`.", s.id));
+            return Ok((
+                format!("Annotations · {}", s.id),
+                "No annotations yet.".to_owned(),
+                "0 total".to_owned(),
+            ));
         }
-        let mut lines = Vec::new();
-        for a in s.annotations.iter().rev().take(15).rev() {
+        let total = s.annotations.len();
+        let mut shown = Vec::new();
+        let mut used = 0usize;
+        for a in s.annotations.iter().rev() {
             let preview: String = a.reasoning.chars().take(240).collect();
             let mut extra = String::new();
             if let Some(ref p) = a.preference {
@@ -310,20 +316,46 @@ pub async fn notes(ctx: Context<'_>, session: Option<String>) -> Result<(), BotE
                     extra.push_str(&format!(" ({c}%)"));
                 }
             }
-            lines.push(format!(
+            let line = format!(
                 "• **Decision `{}`** (<@{}>): {preview}{extra}",
                 a.event, a.author
-            ));
+            );
+            let add_len = line.chars().count() + 1;
+            if !shown.is_empty() && used + add_len > 3800 {
+                break;
+            }
+            used += add_len;
+            shown.push(line);
+            if shown.len() >= 15 {
+                break;
+            }
         }
-        Ok(format!(
-            "**Annotations in `{}`** ({} total):\n{}",
-            s.id,
-            s.annotations.len(),
-            lines.join("\n")
-        ))
+        shown.reverse();
+        let skipped = total.saturating_sub(shown.len());
+        let footer = if skipped > 0 {
+            format!(
+                "Showing latest {} of {total} (+{skipped} earlier)",
+                shown.len()
+            )
+        } else {
+            format!("Showing all {total}")
+        };
+        Ok((format!("Annotations · {}", s.id), shown.join("\n"), footer))
     })
     .await?;
-    private(ctx, msg).await
+    let embed = serenity::CreateEmbed::new()
+        .color(0xF5B041)
+        .title(title)
+        .description(body)
+        .footer(serenity::CreateEmbedFooter::new(footer));
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .ephemeral(true)
+            .allowed_mentions(serenity::CreateAllowedMentions::new()),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Privately export a research session after the game ends.
