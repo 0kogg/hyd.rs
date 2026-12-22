@@ -76,6 +76,35 @@ fn hardcoded_default_weights() -> EvalWeights {
 }
 
 impl EvalWeights {
+    /// Optional per-mode override filename (e.g. `weights-blitzkrieg.json`).
+    pub fn mode_weights_filename(mode: GameMode) -> &'static str {
+        match mode {
+            GameMode::Conquest => "weights-conquest.json",
+            GameMode::Regicide => "weights-regicide.json",
+            GameMode::Blitzkrieg => "weights-blitzkrieg.json",
+            GameMode::Brawl => "weights-brawl.json",
+        }
+    }
+
+    /// Loads a dedicated per-mode `WeightsArtifact` from `config_dir` when present and valid,
+    /// falling back seamlessly to `EvalWeights::for_mode(mode, campaign)`.
+    pub fn load_for_mode(config_dir: &std::path::Path, mode: GameMode, campaign: bool) -> Self {
+        let path = config_dir.join(Self::mode_weights_filename(mode));
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(artifact) = serde_json::from_str::<WeightsArtifact>(&raw) {
+                if artifact.validate().is_ok() {
+                    let mut w = artifact.weights;
+                    if campaign {
+                        w.campaign_income *= 1.45;
+                        w.supply_penalty *= 1.35;
+                    }
+                    return w;
+                }
+            }
+        }
+        Self::for_mode(mode, campaign)
+    }
+
     /// Derives mode-tuned weights from the active trained baseline (no schema breakage).
     pub fn for_mode(mode: GameMode, campaign: bool) -> Self {
         let mut w = Self::default();
@@ -604,6 +633,19 @@ pub fn extract_nnue_features(
 ) -> [f32; NNUE_FEATURE_COUNT] {
     let empty = BTreeSet::new();
     nation_terms(board, None, &empty, None, weights, nation_idx)
+        .map(|t| t.features)
+        .unwrap_or([0.0; NNUE_FEATURE_COUNT])
+}
+
+/// Campaign-aware NNUE feature extractor passing cached economy, ammo, silo, and supply features.
+pub fn extract_nnue_features_with_campaign(
+    board: &FastBoard,
+    camp_cache: &CampaignCache,
+    weights: &EvalWeights,
+    nation_idx: usize,
+) -> [f32; NNUE_FEATURE_COUNT] {
+    let empty = BTreeSet::new();
+    nation_terms(board, None, &empty, Some(camp_cache), weights, nation_idx)
         .map(|t| t.features)
         .unwrap_or([0.0; NNUE_FEATURE_COUNT])
 }

@@ -111,6 +111,111 @@ impl FastRng {
     }
 }
 
+/// Applies Blitzkrieg 1-turn pocket annexation in place during rollouts (with exact undo tracking).
+fn collapse_blitzkrieg_pockets_in_place(
+    board: &mut FastBoard,
+    just_moved: usize,
+    undo_stack: &mut Vec<(usize, Option<usize>, bool)>,
+) {
+    let n = board.num_tiles();
+    let n_nations = board.nation_ids.len().min(16);
+    for def_idx in 0..n_nations {
+        if def_idx == just_moved || board.territory_count(def_idx) == 0 {
+            continue;
+        }
+        let mut visited = crate::board::Bitset::new(n);
+        let mut queue = std::collections::VecDeque::new();
+        for ti in 0..n {
+            if board.owner[ti] == Some(def_idx) && board.is_capital[ti] {
+                visited.set(ti);
+                queue.push_back(ti);
+            }
+        }
+        if queue.is_empty() {
+            continue;
+        }
+        while let Some(cur) = queue.pop_front() {
+            for &nb in board.adj(cur) {
+                if board.owner[nb] == Some(def_idx) && !visited.contains(nb) {
+                    visited.set(nb);
+                    queue.push_back(nb);
+                }
+            }
+        }
+        let mut changes: Vec<(usize, Option<usize>)> = Vec::new();
+        for ti in 0..n {
+            if board.owner[ti] != Some(def_idx) || visited.contains(ti) {
+                continue;
+            }
+            let mut counts = [0u8; 16];
+            for &nb in board.adj(ti) {
+                if let Some(o) = board.owner[nb] {
+                    if o != def_idx && o < counts.len() {
+                        counts[o] += 1;
+                    }
+                }
+            }
+            let mut best_owner = None;
+            let mut best_cnt = 0u8;
+            let mut tie = false;
+            for (ni, &cnt) in counts.iter().enumerate() {
+                if cnt > best_cnt {
+                    best_cnt = cnt;
+                    best_owner = Some(ni);
+                    tie = false;
+                } else if cnt > 0 && cnt == best_cnt {
+                    tie = true;
+                }
+            }
+            changes.push((ti, if tie { None } else { best_owner }));
+        }
+        for (ti, new_owner) in changes {
+            let prev = board.apply_claim(ti, new_owner, false);
+            undo_stack.push((ti, prev.0, prev.1));
+        }
+    }
+}
+
+/// Collapses disconnected non-capital Campaign tiles to neutral during deep rollout plies.
+fn collapse_unsupplied_campaign_in_place(
+    board: &mut FastBoard,
+    actor_idx: usize,
+    undo_stack: &mut Vec<(usize, Option<usize>, bool)>,
+) {
+    let n = board.num_tiles();
+    let mut visited = crate::board::Bitset::new(n);
+    let mut queue = std::collections::VecDeque::new();
+    for ti in 0..n {
+        if board.owner[ti] == Some(actor_idx) && board.is_capital[ti] {
+            visited.set(ti);
+            queue.push_back(ti);
+        }
+    }
+    if queue.is_empty() {
+        return;
+    }
+    while let Some(cur) = queue.pop_front() {
+        for &nb in board.adj(cur) {
+            let passable =
+                board.owner[nb].is_some_and(|o| o == actor_idx || board.are_allied(actor_idx, o));
+            if passable && !visited.contains(nb) {
+                visited.set(nb);
+                queue.push_back(nb);
+            }
+        }
+    }
+    let mut to_collapse = Vec::new();
+    for (ti, &o) in board.owner.iter().enumerate().take(n) {
+        if o == Some(actor_idx) && !visited.contains(ti) {
+            to_collapse.push(ti);
+        }
+    }
+    for ti in to_collapse {
+        let prev = board.apply_claim(ti, None, false);
+        undo_stack.push((ti, prev.0, prev.1));
+    }
+}
+
 /// One stochastic outcome edge under a decision move, keyed by the full resulting board hash.
 struct OutcomeEdge {
     state_hash: u64,
@@ -324,15 +429,20 @@ pub fn search_best_move_mcts_with_arc_and_workspace(
         };
     };
 
-    if let Some(exact) = solve_endgame_if_small(&root_board, root_ni, limit) {
-        let score = evaluate_board(&root_board, game, adjacency).score_for(&root_board, nation_id);
-        return MctsResult {
-            best_targets: exact,
-            expected_score: score,
-            iterations: 1,
-            tt_hits: 0,
-            extended_quiescence: false,
-        };
+    // Blitzkrieg allows multi-step snaking beyond the initial frontier, so never short-circuit
+    // Blitzkrieg turns with the fixed-frontier subset solver.
+    if root_board.mode != risk_core::GameMode::Blitzkrieg {
+        if let Some(exact) = solve_endgame_if_small(&root_board, root_ni, limit) {
+            let score =
+                evaluate_board(&root_board, game, adjacency).score_for(&root_board, nation_id);
+            return MctsResult {
+                best_targets: exact,
+                expected_score: score,
+                iterations: 1,
+                tt_hits: 0,
+                extended_quiescence: false,
+            };
+        }
     }
 
     let extended_quiescence = root_board.is_tactical_position(game);
@@ -515,6 +625,9 @@ pub fn search_best_move_mcts_with_arc_and_workspace(
                     work_board.apply_capture_with_rules(ti, actor, undo_stack);
                 }
             }
+            if work_board.mode == risk_core::GameMode::Blitzkrieg {
+                collapse_blitzkrieg_pockets_in_place(work_board, actor, undo_stack);
+            }
             let state_hash = work_board.hash;
             let next_actor = next_alive_actor(work_board, actor);
             rollout_actor = next_actor;
@@ -576,6 +689,12 @@ pub fn search_best_move_mcts_with_arc_and_workspace(
                     }
                 }
             }
+            // Dynamic rollout world rules: Blitzkrieg 1-turn pocket annexation & Campaign 3-ply collapse.
+            if work_board.mode == risk_core::GameMode::Blitzkrieg {
+                collapse_blitzkrieg_pockets_in_place(work_board, cursor_actor, undo_stack);
+            } else if work_board.campaign_enabled && _ply >= 2 {
+                collapse_unsupplied_campaign_in_place(work_board, cursor_actor, undo_stack);
+            }
             cursor_actor = next_alive_actor(work_board, cursor_actor);
         }
 
@@ -616,10 +735,10 @@ pub fn search_best_move_mcts_with_arc_and_workspace(
         iters += 1;
     }
 
-    // Pick root move with highest aggregate mean delta (priors + sampled outcomes).
+    // Use robust selection: start with Beam's #1 plan (index 0) and only switch to another
+    // root arm when MCTS has gathered enough rollout visits to clearly outperform it.
     let mut best_pos = 0usize;
-    let mut best_mean = f32::NEG_INFINITY;
-    let mut best_visits = 0f32;
+    let mut arm_means: Vec<(f32, f32)> = Vec::with_capacity(arena[0].moves.len());
     for m in 0..arena[0].moves.len() {
         let prior_v = arena[0].prior_visits.get(m).copied().unwrap_or(0) as f32;
         let prior_ev = arena[0].prior_ev.get(m).copied().unwrap_or(0.0);
@@ -630,13 +749,13 @@ pub fn search_best_move_mcts_with_arc_and_workspace(
             v += c.visits as f32;
             sum += c.value_sum[root_ni];
         }
-        if v <= 0.0 {
-            continue;
-        }
-        let mean = sum / v;
-        if mean > best_mean + 1e-4 || ((mean - best_mean).abs() <= 1e-4 && v > best_visits) {
+        let mean = if v > 0.0 { sum / v } else { f32::NEG_INFINITY };
+        arm_means.push((mean, v));
+    }
+    let (mut best_mean, base_v) = arm_means.first().copied().unwrap_or((0.0, 0.0));
+    for (m, &(mean, v)) in arm_means.iter().enumerate().skip(1) {
+        if (v >= 4.0 && mean > best_mean + 0.15) || (base_v < 2.0 && mean > best_mean) {
             best_mean = mean;
-            best_visits = v;
             best_pos = m;
         }
     }

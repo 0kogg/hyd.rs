@@ -96,6 +96,189 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("bench");
 
+    if mode == "elo" {
+        let pairs_per_map = args
+            .get(1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2);
+        let maps = ["malta", "ireland", "antarctica", "four-nations"];
+        let t0 = Instant::now();
+        let cfg = MctsConfig {
+            budget_ms: 25,
+            max_iterations: 48,
+            rollout_plies: 3,
+            exploration: 1.15,
+            ..Default::default()
+        };
+        let mut mcts_wins = 0usize;
+        let mut beam_wins = 0usize;
+        let mut draws = 0usize;
+        let mut rng_state = 0xE10A_BEEF_9999_1111u64;
+
+        for map_name in maps {
+            let map_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("res/maps")
+                .join(format!("{map_name}.rsm"));
+            let Ok(bytes) = std::fs::read(&map_path) else {
+                continue;
+            };
+            let Ok(risk_map::AnyMap::Rsm(rsm)) = risk_map::decode_any_map(&bytes) else {
+                continue;
+            };
+            let adj = risk_map::AdjacencyTable::from_map(&rsm.to_rkm_map());
+            let all_tids: Vec<String> = adj.territory_ids().map(str::to_owned).collect();
+            let mut mw = 0usize;
+            let mut bw = 0usize;
+            let mut dw = 0usize;
+
+            for pair_idx in 0..pairs_per_map {
+                let mut cap_a = 0usize;
+                let mut cap_b = 0usize;
+                for _ in 0..32 {
+                    rng_state = splitmix64(rng_state);
+                    cap_a = (rng_state as usize) % all_tids.len();
+                    rng_state = splitmix64(rng_state);
+                    cap_b = (rng_state as usize) % all_tids.len();
+                    if cap_a != cap_b {
+                        break;
+                    }
+                }
+                // Swap seats on identical starting capitals to cancel first-player & spawn bias.
+                for swap in 0..2 {
+                    let mut game = Game::new(
+                        "elo",
+                        GameMode::Blitzkrieg,
+                        GameConstants {
+                            initial_claim_amount: 3,
+                            ..Default::default()
+                        },
+                        palette_preset(None),
+                        vec![],
+                    )
+                    .unwrap();
+                    game.map_codename = map_name.to_owned();
+                    let pal = game.palette.clone();
+                    game.add_player("mcts", "MCTS").unwrap();
+                    let n_mcts = game
+                        .create_nation(&pal.sorted_color_set[0], "mcts")
+                        .unwrap()
+                        .identifier
+                        .id;
+                    game.add_player("beam", "Beam").unwrap();
+                    let n_beam = game
+                        .create_nation(&pal.sorted_color_set[1], "beam")
+                        .unwrap()
+                        .identifier
+                        .id;
+                    let (c_mcts, c_beam) = if swap == 0 {
+                        (&all_tids[cap_a], &all_tids[cap_b])
+                    } else {
+                        (&all_tids[cap_b], &all_tids[cap_a])
+                    };
+                    game.claims = vec![
+                        LegacyClaim {
+                            identifier: StringId::new(n_mcts.clone()),
+                            territory: LegacyClaimedTerritory {
+                                identity: LegacyTerritoryIdentity {
+                                    raw_value: c_mcts.clone(),
+                                },
+                                territory_type: TerritoryType::Capital,
+                            },
+                        },
+                        LegacyClaim {
+                            identifier: StringId::new(n_beam.clone()),
+                            territory: LegacyClaimedTerritory {
+                                identity: LegacyTerritoryIdentity {
+                                    raw_value: c_beam.clone(),
+                                },
+                                territory_type: TerritoryType::Capital,
+                            },
+                        },
+                    ];
+                    game.phase = GamePhase::Active;
+                    for turn in 0..24 {
+                        let mcts_turn = (turn + swap + pair_idx) % 2 == 0;
+                        let actor = if mcts_turn { &n_mcts } else { &n_beam };
+                        let limit = game.allowed_claim_amount(actor, &adj).min(4) as usize;
+                        if limit == 0 {
+                            break;
+                        }
+                        let targets = if mcts_turn {
+                            search_best_move_mcts(&game, &adj, actor, limit, cfg).best_targets
+                        } else {
+                            recommend_move(&game, &adj, actor, limit)
+                        };
+                        for tid in targets {
+                            game.claims
+                                .retain(|c| c.territory.identity.raw_value != tid);
+                            game.claims.push(LegacyClaim {
+                                identifier: StringId::new(actor.clone()),
+                                territory: LegacyClaimedTerritory {
+                                    identity: LegacyTerritoryIdentity { raw_value: tid },
+                                    territory_type: TerritoryType::Plain,
+                                },
+                            });
+                        }
+                        let _ = game.resolve_blitzkrieg_pockets(actor, &adj);
+                        let cm = game
+                            .claims
+                            .iter()
+                            .filter(|c| c.identifier.id == n_mcts)
+                            .count();
+                        let cb = game
+                            .claims
+                            .iter()
+                            .filter(|c| c.identifier.id == n_beam)
+                            .count();
+                        if cm == 0 || cb == 0 {
+                            break;
+                        }
+                    }
+                    let cm = game
+                        .claims
+                        .iter()
+                        .filter(|c| c.identifier.id == n_mcts)
+                        .count();
+                    let cb = game
+                        .claims
+                        .iter()
+                        .filter(|c| c.identifier.id == n_beam)
+                        .count();
+                    if cm > cb {
+                        mw += 1;
+                    } else if cb > cm {
+                        bw += 1;
+                    } else {
+                        dw += 1;
+                    }
+                }
+            }
+            println!("  {map_name:14}: MCTS {mw} - Beam {bw} - Draw {dw}");
+            mcts_wins += mw;
+            beam_wins += bw;
+            draws += dw;
+        }
+        let total = (mcts_wins + beam_wins + draws).max(1) as f64;
+        let score = (mcts_wins as f64 + 0.5 * draws as f64) / total;
+        let elo_diff = if score <= 0.01 {
+            -400.0
+        } else if score >= 0.99 {
+            400.0
+        } else {
+            -400.0 * (1.0 / score - 1.0).log10()
+        };
+        println!(
+            "Riskgine paired Elo arena ({} games in {:.2}s): MCTS {mcts_wins} - Beam {beam_wins} - Draws {draws} | Win%: {:.1}% | Elo delta: {:+.0}",
+            mcts_wins + beam_wins + draws,
+            t0.elapsed().as_secs_f64(),
+            score * 100.0,
+            elo_diff
+        );
+        return;
+    }
+
     if mode == "benchmark" {
         let games_per_map = args
             .get(1)

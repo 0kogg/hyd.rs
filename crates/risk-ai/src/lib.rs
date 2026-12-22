@@ -20,8 +20,9 @@ pub use dice_lut::win_probability;
 pub use eval::{
     embedded_weights_artifact, evaluate_board, evaluate_board_with_weights, evaluate_fast_board,
     evaluate_fast_board_linear, evaluate_fast_board_with_campaign, extract_nnue_features,
-    linear_score_nation, score_nation_core, score_nation_linear_with_cache,
-    score_nation_with_cache, EvalResult, EvalWeights, WeightsArtifact, WEIGHTS_SCHEMA_VERSION,
+    extract_nnue_features_with_campaign, linear_score_nation, score_nation_core,
+    score_nation_linear_with_cache, score_nation_with_cache, EvalResult, EvalWeights,
+    WeightsArtifact, WEIGHTS_SCHEMA_VERSION,
 };
 pub use mcts::{
     search_best_move_mcts, search_best_move_mcts_with_arc,
@@ -728,5 +729,13 @@ mod tests {
         let mut legacy_tt = std::collections::HashMap::new();
         let drop = enemy_best_response_loss(&game, &fb, &topo, &adj, &n1, &mut legacy_tt);
         assert!(drop > 0.0, "expected positive enemy reply drop, got {drop}");
+
+        // Regression test: MCTS in Blitzkrieg must NOT truncate to the 1-tile initial frontier.
+        let mcts_blitz = search_best_move_mcts(&game, &adj, &n1, 3, MctsConfig::default());
+        assert_eq!(
+            mcts_blitz.best_targets,
+            vec!["B", "C", "D"],
+            "MCTS must return full Blitzkrieg snake instead of fixed-frontier subset"
+        );
     }
 }
