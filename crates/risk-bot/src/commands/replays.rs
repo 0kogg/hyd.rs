@@ -204,10 +204,8 @@ fn gradable_claim_nation_id(frame: &ReplayFrame, before: &Game, after: &Game) ->
     if is_setup_capital_frame(frame, before, after, Some(&actor_nation_id)) {
         return None;
     }
-    if before.nation(&actor_nation_id).is_none() {
-        return None;
-    }
-    Some(actor_nation_id)
+   before.nation(&actor_nation_id)?;
+   Some(actor_nation_id)
 }
 
 /// Computes the Riskgine match summary embed with per-player Accuracy %, average Luck, and eval graph PNG.
