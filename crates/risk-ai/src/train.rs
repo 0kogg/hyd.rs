@@ -576,6 +576,7 @@ mod tests {
                 deltas: diff_claims(&game.claims, &after.claims),
                 eval_tag: None,
                 attempted_targets: None,
+                actor_nation_id: None,
             }],
         }
     }

@@ -583,6 +583,15 @@ pub async fn start(
         )
         .await?;
     let bundle = ctx.data().service.load_map(&game.map_codename).await?;
+    if let Err(error) = risk_storage::begin_active_replay(
+        &ctx.data().service.paths,
+        &gid,
+        &cid,
+        &bundle.rkm.display_name,
+        &game,
+    ) {
+        tracing::warn!(%error, "Failed to initialize active replay at game start");
+    }
     let png = ctx.data().service.render_game(game.clone()).await?;
     let mut spec = build_turn_embed(
         &game,

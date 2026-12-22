@@ -6,8 +6,11 @@ use risk_ai::{
     accuracy_from_avg_loss, analyze_transition_with_arc, format_eval_badge, MoveGrade,
     RISKGINE_FINEPRINT, RISKGINE_VERSION,
 };
+use risk_core::{Game, TerritoryType};
 use risk_service::GENERIC_CMD_RGB;
-use risk_storage::{apply_replay_frame_deltas, list_replays, load_replay, reconstruct_game_at};
+use risk_storage::{
+    apply_replay_frame_deltas, list_replays, load_replay, reconstruct_game_at, ReplayFrame,
+};
 
 use crate::state::{guild_and_channel, make_error_embed, BotError, BotState, Context};
 
@@ -90,22 +93,121 @@ async fn autocomplete_replays<'a>(
         .collect()
 }
 
-/// True once every nation has at least one territory on the board (i.e. Setup is finished).
-fn is_active_board(game: &risk_core::Game) -> bool {
-    !game.nations.is_empty()
-        && game.nations.iter().all(|n| {
-            game.claims
-                .iter()
-                .any(|c| c.identifier.id == n.identifier.id)
-        })
+/// Resolves the acting nation for a replay frame.
+///
+/// New replays record `actor_nation_id` directly (including bots and late-added nations).
+/// Older replay files fall back to the frozen starting roster via `nation_by_leader`.
+fn resolve_actor_nation_id(frame: &ReplayFrame, before: &Game) -> Option<String> {
+    if let Some(nation_id) = frame.actor_nation_id.as_deref() {
+        if before.nation(nation_id).is_some() {
+            return Some(nation_id.to_owned());
+        }
+    }
+    if let Some(nation) = before.nation_by_leader(&frame.actor_id) {
+        return Some(nation.identifier.id.clone());
+    }
+    // Legacy replay snapshots can predate a player's nation (e.g. a bot added mid-Setup).
+    // Infer that missing nation from territory ownership changes on this actor's frame.
+    let mut inferred: Option<&str> = None;
+    for delta in &frame.deltas {
+        let Some(owner) = delta.o.as_deref() else {
+            continue;
+        };
+        if before.nation(owner).is_some() {
+            continue;
+        }
+        match inferred {
+            Some(prev) if prev != owner => return None,
+            _ => inferred = Some(owner),
+        }
+    }
+    inferred.map(str::to_owned)
 }
 
-/// True when a replay frame represents a gradable `/claim` turn (skips `/skip` and `/give`).
-fn is_claim_frame(frame: &risk_storage::ReplayFrame) -> bool {
+/// True when a replay frame represents a gradable `/claim` turn (skips `/skip`, `/give`, etc.).
+///
+/// New bot frames carry `attempted_targets`; legacy bot frames are recognized by the summary
+/// phrases produced by `format_claim_summary`.
+fn is_claim_frame(frame: &ReplayFrame) -> bool {
     if frame.attempted_targets.is_some() {
         return true;
     }
-    frame.summary.contains("has claimed:")
+    const CLAIM_SUMMARY_MARKERS: &[&str] = &[
+        "has claimed:",
+        "has taken:",
+        "Territories defended:",
+        "Concentrated attacks:",
+        "has been defeated!",
+    ];
+    CLAIM_SUMMARY_MARKERS
+        .iter()
+        .any(|marker| frame.summary.contains(marker))
+}
+
+/// Detects legacy setup capital-placement frames.
+///
+/// Old replays captured `initial_state` on the first `/claim`, so they can start in Setup phase.
+/// A setup placement is a claim frame whose actor owned no territories before and exactly one
+/// capital after. Active turns are never excluded because other nations later lost all claims.
+fn is_setup_capital_frame(
+    frame: &ReplayFrame,
+    before: &Game,
+    after: &Game,
+    actor_nation_id: Option<&str>,
+) -> bool {
+    if !is_claim_frame(frame) {
+        return false;
+    }
+    let Some(nation_id) = actor_nation_id else {
+        // Legacy late-added nation missing from the initial roster: a frame adding only one
+        // capital is still a setup placement.
+        return frame.deltas.len() == 1
+            && frame.deltas[0]
+                .o
+                .as_deref()
+                .is_some_and(|owner| before.nation(owner).is_none())
+            && frame.deltas[0].c;
+    };
+    if before
+        .claims
+        .iter()
+        .any(|claim| claim.identifier.id == nation_id)
+    {
+        return false;
+    }
+    let mut claims_after = after
+        .claims
+        .iter()
+        .filter(|claim| claim.identifier.id == nation_id);
+    matches!(
+        (claims_after.next(), claims_after.next()),
+        (Some(claim), None) if claim.territory.territory_type == TerritoryType::Capital
+    )
+}
+
+/// True when a legacy replay frame is a Setup-phase capital placement that should be ignored
+/// entirely (including win-probability curves and turn markers).
+fn is_legacy_setup_frame(frame: &ReplayFrame, before: &Game, after: &Game) -> bool {
+    if !is_claim_frame(frame) {
+        return false;
+    }
+    let actor_nation_id = resolve_actor_nation_id(frame, before);
+    is_setup_capital_frame(frame, before, after, actor_nation_id.as_deref())
+}
+
+/// Returns the acting nation ID only when this frame is an active, gradable claim turn.
+fn gradable_claim_nation_id(frame: &ReplayFrame, before: &Game, after: &Game) -> Option<String> {
+    if !is_claim_frame(frame) {
+        return None;
+    }
+    let actor_nation_id = resolve_actor_nation_id(frame, before)?;
+    if is_setup_capital_frame(frame, before, after, Some(&actor_nation_id)) {
+        return None;
+    }
+    if before.nation(&actor_nation_id).is_none() {
+        return None;
+    }
+    Some(actor_nation_id)
 }
 
 /// Computes the Riskgine match summary embed with per-player Accuracy %, average Luck, and eval graph PNG.
@@ -161,9 +263,9 @@ pub async fn build_summary_embed(
             apply_replay_frame_deltas(&mut rolling, frame);
             let after = &rolling;
 
-            let ready = is_active_board(&before);
-            if !ready {
-                // Skip Setup capital placement so turn 1 doesn't distort graphs or Accuracy %.
+            if is_legacy_setup_frame(frame, &before, after) {
+                // Old replays started during Setup: skip capital placement so it doesn't
+                // distort curves, markers, or Accuracy %.
                 continue;
             }
 
@@ -183,14 +285,7 @@ pub async fn build_summary_embed(
                     .push(wp);
             }
 
-            if !is_claim_frame(frame) {
-                markers.push(risk_render::EvalMarker::None);
-                continue;
-            }
-            let Some(nation_id) = before
-                .nation_by_leader(&frame.actor_id)
-                .map(|n| n.identifier.id.clone())
-            else {
+            let Some(nation_id) = gradable_claim_nation_id(frame, &before, after) else {
                 markers.push(risk_render::EvalMarker::None);
                 continue;
             };
@@ -373,30 +468,25 @@ pub async fn build_turn_payload(
             reconstruct_game_at(&replay, idx - 1),
             reconstruct_game_at(&replay, idx),
         ) {
-            if is_active_board(&before) && is_claim_frame(frame) {
-                if let Some(nid) = before
-                    .nation_by_leader(&frame.actor_id)
-                    .map(|n| n.identifier.id.clone())
-                {
-                    let analysis = analyze_transition_with_arc(
-                        &before,
-                        &after,
-                        std::sync::Arc::clone(&bundle.topology),
-                        &bundle.adjacency,
-                        &nid,
-                        &frame.actor_name,
-                        frame.attempted_targets.as_deref(),
-                    );
-                    desc.push_str(&format!(
-                        "\n\n**Riskgine (Beta):** {}",
-                        format_eval_badge(&analysis)
-                    ));
-                    if analysis.has_luck && analysis.luck.abs() >= 0.4 {
-                        desc.push_str(&format!(" · Luck: {:+.1}", analysis.luck));
-                    }
-                    if !analysis.tags.is_empty() {
-                        desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
-                    }
+            if let Some(nid) = gradable_claim_nation_id(frame, &before, &after) {
+                let analysis = analyze_transition_with_arc(
+                    &before,
+                    &after,
+                    std::sync::Arc::clone(&bundle.topology),
+                    &bundle.adjacency,
+                    &nid,
+                    &frame.actor_name,
+                    frame.attempted_targets.as_deref(),
+                );
+                desc.push_str(&format!(
+                    "\n\n**Riskgine (Beta):** {}",
+                    format_eval_badge(&analysis)
+                ));
+                if analysis.has_luck && analysis.luck.abs() >= 0.4 {
+                    desc.push_str(&format!(" · Luck: {:+.1}", analysis.luck));
+                }
+                if !analysis.tags.is_empty() {
+                    desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
                 }
             }
         }
@@ -414,6 +504,161 @@ pub async fn build_turn_payload(
     Ok((embed, (*png).clone(), filename, rows))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReplayAction {
+    Summary,
+    End,
+    Turn(usize),
+}
+
+fn is_safe_id_component(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn parse_replay_custom_id<'a>(
+    custom_id: &'a str,
+    source_guild_id: Option<&str>,
+) -> Option<(&'a str, &'a str, ReplayAction)> {
+    let mut parts = custom_id.split(':');
+    if parts.next()? != "replay" {
+        return None;
+    }
+    let action = parts.next()?;
+    let gid = parts.next()?;
+    let replay_id = parts.next()?;
+    if !is_safe_id_component(gid) || !is_safe_id_component(replay_id) {
+        return None;
+    }
+    if source_guild_id.is_some_and(|expected| expected != gid) {
+        return None;
+    }
+    let parsed = match action {
+        "summary" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            ReplayAction::Summary
+        }
+        "end" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            ReplayAction::End
+        }
+        "turn" => {
+            let turn = parts.next()?.parse::<usize>().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            ReplayAction::Turn(turn)
+        }
+        _ => return None,
+    };
+    Some((gid, replay_id, parsed))
+}
+
+#[derive(Clone)]
+struct ReplayPayload {
+    embed: serenity::CreateEmbed,
+    components: Vec<serenity::CreateActionRow>,
+    attachment: Option<(Vec<u8>, String)>,
+}
+
+impl ReplayPayload {
+    fn summary(
+        embed: serenity::CreateEmbed,
+        components: Vec<serenity::CreateActionRow>,
+        graph_png: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            embed,
+            components,
+            attachment: graph_png.map(|png| (png, "eval-graph.png".to_owned())),
+        }
+    }
+
+    fn turn(
+        embed: serenity::CreateEmbed,
+        png: Vec<u8>,
+        filename: String,
+        components: Vec<serenity::CreateActionRow>,
+    ) -> Self {
+        Self {
+            embed,
+            components,
+            attachment: Some((png, filename)),
+        }
+    }
+
+    fn error(message: &str) -> Self {
+        Self {
+            embed: make_error_embed("replay", message),
+            components: Vec::new(),
+            attachment: None,
+        }
+    }
+
+    fn into_edit(self) -> serenity::EditInteractionResponse {
+        // Always set attachments explicitly so switching views clears the previous image.
+        let attachments = match self.attachment {
+            Some((bytes, filename)) => serenity::EditAttachments::new()
+                .add(serenity::CreateAttachment::bytes(bytes, filename)),
+            None => serenity::EditAttachments::new(),
+        };
+        serenity::EditInteractionResponse::new()
+            .embed(self.embed)
+            .components(self.components)
+            .attachments(attachments)
+    }
+
+    fn into_followup(self) -> serenity::CreateInteractionResponseFollowup {
+        let mut followup = serenity::CreateInteractionResponseFollowup::new()
+            .ephemeral(true)
+            .embed(self.embed)
+            .components(self.components);
+        if let Some((bytes, filename)) = self.attachment {
+            followup = followup.add_file(serenity::CreateAttachment::bytes(bytes, filename));
+        }
+        followup
+    }
+}
+
+async fn deliver_replay_payload(
+    ctx: &serenity::Context,
+    interaction: &serenity::ComponentInteraction,
+    payload: ReplayPayload,
+) -> Result<(), BotError> {
+    let interaction_id = interaction.id.get();
+    match interaction
+        .edit_response(&ctx.http, payload.clone().into_edit())
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::warn!(
+                interaction_id,
+                %error,
+                "Failed to edit replay component response; sending ephemeral followup fallback"
+            );
+            interaction
+                .create_followup(&ctx.http, payload.into_followup())
+                .await
+                .map(|_| ())
+                .map_err(|fallback_error| {
+                    tracing::warn!(
+                        interaction_id,
+                        error = %fallback_error,
+                        "Replay component fallback followup failed"
+                    );
+                    BotError::from(fallback_error)
+                })
+        }
+    }
+}
+
 /// Handles `replay:*` button interactions for both Victory embeds and `/replay` scrubbers.
 pub async fn handle_replay_component(
     ctx: &serenity::Context,
@@ -424,21 +669,25 @@ pub async fn handle_replay_component(
     if !cid.starts_with("replay:") {
         return Ok(false);
     }
-    let parts: Vec<&str> = cid.split(':').collect();
-    if parts.len() < 4 {
+    let source_guild_id = interaction.guild_id.map(|id| id.get().to_string());
+    let Some((gid, replay_id, action)) = parse_replay_custom_id(cid, source_guild_id.as_deref())
+    else {
+        tracing::warn!(
+            interaction_id = interaction.id.get(),
+            custom_id = %cid,
+            "Ignoring malformed replay component custom_id"
+        );
         return Ok(true);
-    }
-    let action = parts[1];
-    let gid = parts[2];
-    let replay_id = parts[3];
+    };
 
-    // Update the existing ephemeral viewer in place while scrubbing; only open a new ephemeral
-    // message when clicking Analysis/Replay from a public Victory embed.
+    // Ephemeral viewer buttons update their source message in place (type 6 ACK). Buttons on a
+    // public Victory embed instead defer a new ephemeral response (type 5) so the public embed
+    // stays untouched.
     let in_place = interaction
         .message
         .flags
         .is_some_and(|f| f.contains(serenity::MessageFlags::EPHEMERAL));
-    let _ = if in_place {
+    let ack = if in_place {
         interaction
             .create_response(&ctx.http, serenity::CreateInteractionResponse::Acknowledge)
             .await
@@ -452,63 +701,33 @@ pub async fn handle_replay_component(
             )
             .await
     };
+    if let Err(error) = ack {
+        tracing::warn!(
+            interaction_id = interaction.id.get(),
+            in_place,
+            %error,
+            "Failed to acknowledge replay component interaction"
+        );
+        return Ok(true);
+    }
 
-    match action {
-        "summary" => match build_summary_embed(state, gid, replay_id).await {
-            Ok((embed, rows, graph_png)) => {
-                let mut atts = serenity::EditAttachments::new();
-                if let Some(png) = graph_png {
-                    atts = atts.add(serenity::CreateAttachment::bytes(png, "eval-graph.png"));
-                }
-                let edit = serenity::EditInteractionResponse::new()
-                    .embed(embed)
-                    .components(rows)
-                    .attachments(atts);
-                let _ = interaction.edit_response(&ctx.http, edit).await;
-            }
-            Err(e) => {
-                let _ = interaction
-                    .edit_response(
-                        &ctx.http,
-                        serenity::EditInteractionResponse::new()
-                            .embed(make_error_embed("replay", &e)),
-                    )
-                    .await;
-            }
+    let payload = match action {
+        ReplayAction::Summary => match build_summary_embed(state, gid, replay_id).await {
+            Ok((embed, rows, graph_png)) => ReplayPayload::summary(embed, rows, graph_png),
+            Err(e) => ReplayPayload::error(&e),
         },
-        "end" | "turn" => {
-            let turn_opt = if action == "end" {
-                None
-            } else {
-                parts.get(4).and_then(|s| s.parse::<usize>().ok())
-            };
-            match build_turn_payload(state, gid, replay_id, turn_opt).await {
-                Ok((embed, png, filename, rows)) => {
-                    let atts = serenity::EditAttachments::new()
-                        .add(serenity::CreateAttachment::bytes(png, filename));
-                    let _ = interaction
-                        .edit_response(
-                            &ctx.http,
-                            serenity::EditInteractionResponse::new()
-                                .embed(embed)
-                                .components(rows)
-                                .attachments(atts),
-                        )
-                        .await;
-                }
-                Err(e) => {
-                    let _ = interaction
-                        .edit_response(
-                            &ctx.http,
-                            serenity::EditInteractionResponse::new()
-                                .embed(make_error_embed("replay", &e)),
-                        )
-                        .await;
-                }
+        ReplayAction::End => match build_turn_payload(state, gid, replay_id, None).await {
+            Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
+            Err(e) => ReplayPayload::error(&e),
+        },
+        ReplayAction::Turn(idx) => {
+            match build_turn_payload(state, gid, replay_id, Some(idx)).await {
+                Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
+                Err(e) => ReplayPayload::error(&e),
             }
         }
-        _ => {}
-    }
+    };
+    deliver_replay_payload(ctx, interaction, payload).await?;
     Ok(true)
 }
 
@@ -560,6 +779,28 @@ pub async fn replays(ctx: Context<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
+async fn edit_deferred_replay_response(
+    ctx: Context<'_>,
+    payload: ReplayPayload,
+) -> Result<(), BotError> {
+    let poise::Context::Application(app_ctx) = ctx else {
+        return Ok(());
+    };
+    app_ctx
+        .interaction
+        .edit_response(ctx.http(), payload.into_edit())
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            tracing::warn!(
+                command = "replay",
+                %error,
+                "Failed to edit deferred /replay response"
+            );
+            BotError::from(error)
+        })
+}
+
 /// View a past match replay or Riskgine (Beta, Experimental) analysis.
 #[poise::command(slash_command, guild_only)]
 pub async fn replay(
@@ -577,13 +818,9 @@ pub async fn replay(
         None => {
             let latest = list_replays(&ctx.data().service.paths, &gid, 1);
             let Some(first) = latest.first() else {
-                ctx.send(
-                    poise::CreateReply::default()
-                        .embed(make_error_embed(
-                            "replay",
-                            "No finished match replays from the last 7 days.",
-                        ))
-                        .ephemeral(true),
+                edit_deferred_replay_response(
+                    ctx,
+                    ReplayPayload::error("No finished match replays from the last 7 days."),
                 )
                 .await?;
                 return Ok(());
@@ -592,52 +829,280 @@ pub async fn replay(
         }
     };
 
-    match view.unwrap_or(ReplayViewChoice::Summary) {
+    let payload = match view.unwrap_or(ReplayViewChoice::Summary) {
         ReplayViewChoice::Summary => {
             match build_summary_embed(ctx.data(), &gid, &chosen_id).await {
-                Ok((embed, rows, graph_png)) => {
-                    let mut reply = poise::CreateReply::default()
-                        .embed(embed)
-                        .components(rows)
-                        .ephemeral(true);
-                    if let Some(png) = graph_png {
-                        reply = reply
-                            .attachment(serenity::CreateAttachment::bytes(png, "eval-graph.png"));
-                    }
-                    ctx.send(reply).await?;
-                }
-                Err(e) => {
-                    ctx.send(
-                        poise::CreateReply::default()
-                            .embed(make_error_embed("replay", &e))
-                            .ephemeral(true),
-                    )
-                    .await?;
-                }
+                Ok((embed, rows, graph_png)) => ReplayPayload::summary(embed, rows, graph_png),
+                Err(e) => ReplayPayload::error(&e),
             }
         }
         ReplayViewChoice::Turn => {
             match build_turn_payload(ctx.data(), &gid, &chosen_id, turn).await {
-                Ok((embed, png, filename, rows)) => {
-                    ctx.send(
-                        poise::CreateReply::default()
-                            .embed(embed)
-                            .components(rows)
-                            .attachment(serenity::CreateAttachment::bytes(png, filename))
-                            .ephemeral(true),
-                    )
-                    .await?;
-                }
-                Err(e) => {
-                    ctx.send(
-                        poise::CreateReply::default()
-                            .embed(make_error_embed("replay", &e))
-                            .ephemeral(true),
-                    )
-                    .await?;
-                }
+                Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
+                Err(e) => ReplayPayload::error(&e),
             }
         }
-    }
+    };
+    edit_deferred_replay_response(ctx, payload).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use risk_core::{
+        GameConstants, GameMode, GamePhase, LegacyClaim, LegacyClaimedTerritory,
+        LegacyTerritoryIdentity, StringId,
+    };
+    use risk_storage::ClaimDelta;
+
+    fn claim(owner: &str, tid: &str, territory_type: TerritoryType) -> LegacyClaim {
+        LegacyClaim {
+            identifier: StringId::new(owner),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: tid.to_owned(),
+                },
+                territory_type,
+            },
+        }
+    }
+
+    fn active_game() -> (Game, String, String) {
+        let palette = risk_core::palette_preset(None);
+        let mut game = Game::new(
+            "g1",
+            GameMode::Conquest,
+            GameConstants::default(),
+            palette.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        game.map_codename = "test".to_owned();
+        game.add_player("p1", "Alice").unwrap();
+        game.add_player("p2", "Bob").unwrap();
+        let n1 = game
+            .create_nation(&palette.sorted_color_set[0], "p1")
+            .unwrap();
+        let n2 = game
+            .create_nation(&palette.sorted_color_set[1], "p2")
+            .unwrap();
+        let n1_id = n1.identifier.id.clone();
+        let n2_id = n2.identifier.id.clone();
+        game.claims = vec![
+            claim(&n1_id, "A", TerritoryType::Capital),
+            claim(&n2_id, "B", TerritoryType::Capital),
+        ];
+        game.phase = GamePhase::Active;
+        (game, n1_id, n2_id)
+    }
+
+    fn frame(actor_id: &str, summary: &str, deltas: Vec<ClaimDelta>) -> ReplayFrame {
+        ReplayFrame {
+            turn: 1,
+            actor_id: actor_id.to_owned(),
+            actor_name: "Actor".to_owned(),
+            summary: summary.to_owned(),
+            deltas,
+            eval_tag: None,
+            attempted_targets: None,
+            actor_nation_id: None,
+        }
+    }
+
+    fn delta(tid: &str, owner: Option<&str>, capital: bool) -> ClaimDelta {
+        ClaimDelta {
+            t: tid.to_owned(),
+            o: owner.map(str::to_owned),
+            c: capital,
+        }
+    }
+
+    #[test]
+    fn legacy_setup_capital_frames_are_skipped() {
+        let (mut before, n1, _) = active_game();
+        before.phase = GamePhase::Setup;
+        before.claims.clear();
+        let mut after = before.clone();
+        after.claims.push(claim(&n1, "A", TerritoryType::Capital));
+        let setup = frame(
+            "p1",
+            "**Alice** has claimed: `A`",
+            vec![delta("A", Some(&n1), true)],
+        );
+
+        assert!(is_legacy_setup_frame(&setup, &before, &after));
+        assert_eq!(gradable_claim_nation_id(&setup, &before, &after), None);
+    }
+
+    #[test]
+    fn leave_kick_and_elimination_do_not_poison_later_active_grading() {
+        let (mut before, n1, n2) = active_game();
+        // Bob has left/been eliminated: the frozen initial roster still lists his nation,
+        // but his remaining claims are gone on every subsequent reconstructed board.
+        before.claims.retain(|c| c.identifier.id != n2);
+        let mut after = before.clone();
+        after.claims.push(claim(&n1, "C", TerritoryType::Plain));
+        let claim_frame = frame(
+            "p1",
+            "**Alice** has claimed: `C`",
+            vec![delta("C", Some(&n1), false)],
+        );
+
+        assert!(is_claim_frame(&claim_frame));
+        assert!(!is_legacy_setup_frame(&claim_frame, &before, &after));
+        assert_eq!(
+            gradable_claim_nation_id(&claim_frame, &before, &after),
+            Some(n1.clone())
+        );
+
+        let leave = frame(
+            "p2",
+            "**Bob** has left the game.",
+            vec![delta("B", None, false)],
+        );
+        assert!(!is_claim_frame(&leave));
+        assert_eq!(gradable_claim_nation_id(&leave, &before, &after), None);
+    }
+
+    #[test]
+    fn legacy_bot_claim_summaries_are_gradable_and_skips_are_not() {
+        assert!(is_claim_frame(&frame(
+            "bot",
+            "**Riskgine Bot #1** has claimed: `A`",
+            vec![]
+        )));
+        assert!(is_claim_frame(&frame(
+            "bot",
+            "**Riskgine Bot #1** has taken: `B`",
+            vec![]
+        )));
+        assert!(is_claim_frame(&frame(
+            "bot",
+            "Territories defended: `C`",
+            vec![]
+        )));
+        assert!(is_claim_frame(&frame(
+            "bot",
+            "Concentrated attacks: 2x `D` (captured on attempt 2)",
+            vec![]
+        )));
+        assert!(is_claim_frame(&frame(
+            "bot",
+            "**Bob** has been defeated!",
+            vec![]
+        )));
+        assert!(!is_claim_frame(&frame(
+            "p1",
+            "**Alice** has skipped their turn.",
+            vec![]
+        )));
+        assert!(!is_claim_frame(&frame(
+            "p2",
+            "**Bob** has left the game.",
+            vec![]
+        )));
+        assert!(!is_claim_frame(&frame(
+            "p2",
+            "**Bob** has been kicked from the game.",
+            vec![]
+        )));
+    }
+
+    #[test]
+    fn bot_actor_nation_and_attempted_targets_are_used() {
+        let (before, _, n2) = active_game();
+        let mut after = before.clone();
+        after.claims.push(claim(&n2, "C", TerritoryType::Plain));
+        let mut bot_frame = frame(
+            "bot-user-id",
+            "**Riskgine Bot #1** has claimed: `C`",
+            vec![delta("C", Some(&n2), false)],
+        );
+        bot_frame.actor_nation_id = Some(n2.clone());
+        bot_frame.attempted_targets = Some(vec!["C".to_owned()]);
+
+        assert_eq!(
+            resolve_actor_nation_id(&bot_frame, &before),
+            Some(n2.clone())
+        );
+        assert_eq!(
+            bot_frame.attempted_targets.as_deref(),
+            Some(&["C".to_owned()][..])
+        );
+        assert_eq!(
+            gradable_claim_nation_id(&bot_frame, &before, &after),
+            Some(n2)
+        );
+    }
+
+    #[test]
+    fn legacy_actor_resolution_falls_back_to_leader_and_unknown_delta_owner() {
+        let (before, n1, _) = active_game();
+        let legacy = frame(
+            "p1",
+            "**Alice** has claimed: `C`",
+            vec![delta("C", Some(&n1), false)],
+        );
+        assert_eq!(resolve_actor_nation_id(&legacy, &before), Some(n1.clone()));
+
+        // Legacy snapshots can miss a nation added after the first recorded frame. Its nation
+        // can still be inferred from ownership changes, but it is not graded against a roster
+        // that lacks that nation.
+        let unknown_nation = "late-nation-id";
+        let mut after = before.clone();
+        after
+            .claims
+            .push(claim(unknown_nation, "Z", TerritoryType::Plain));
+        let late = frame(
+            "late-player-id",
+            "**Late Bot** has taken: `Z`",
+            vec![delta("Z", Some(unknown_nation), false)],
+        );
+        assert_eq!(
+            resolve_actor_nation_id(&late, &before),
+            Some(unknown_nation.to_owned())
+        );
+        assert!(!is_legacy_setup_frame(&late, &before, &after));
+        assert_eq!(gradable_claim_nation_id(&late, &before, &after), None);
+    }
+
+    #[test]
+    fn unresolvable_single_claim_frame_is_not_misclassified_or_graded() {
+        let (before, n1, _) = active_game();
+        let mut after = before.clone();
+        after.claims.push(claim(&n1, "C", TerritoryType::Plain));
+        let ghost = frame(
+            "unknown-actor",
+            "**Ghost** has claimed: `C`",
+            vec![delta("C", Some(&n1), false)],
+        );
+
+        assert_eq!(resolve_actor_nation_id(&ghost, &before), None);
+        assert!(!is_legacy_setup_frame(&ghost, &before, &after));
+        assert_eq!(gradable_claim_nation_id(&ghost, &before, &after), None);
+    }
+
+    #[test]
+    fn replay_custom_id_requires_strict_valid_shape() {
+        assert_eq!(
+            parse_replay_custom_id("replay:summary:1:r-1", Some("1")),
+            Some(("1", "r-1", ReplayAction::Summary))
+        );
+        assert_eq!(
+            parse_replay_custom_id("replay:end:1:r-1", Some("1")),
+            Some(("1", "r-1", ReplayAction::End))
+        );
+        assert_eq!(
+            parse_replay_custom_id("replay:turn:1:r-1:4", Some("1")),
+            Some(("1", "r-1", ReplayAction::Turn(4)))
+        );
+
+        assert!(parse_replay_custom_id("replay:summary:1:r-1", Some("2")).is_none());
+        assert!(parse_replay_custom_id("replay:turn:1:r-1", Some("1")).is_none());
+        assert!(parse_replay_custom_id("replay:turn:1:r-1:4:extra", Some("1")).is_none());
+        assert!(parse_replay_custom_id("replay:turn:1:r-1:x", Some("1")).is_none());
+        assert!(parse_replay_custom_id("replay:summary:1:../evil", Some("1")).is_none());
+        assert!(parse_replay_custom_id("replay:unknown:1:r-1", Some("1")).is_none());
+    }
 }

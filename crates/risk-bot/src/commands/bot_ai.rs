@@ -417,7 +417,7 @@ pub async fn advance_bot_turns(
                 tracing::warn!(%error, "Bot turn commit failed");
                 return;
             }
-            risk_storage::record_active_replay_frame(
+            risk_storage::record_active_replay_frame_with_attempts(
                 &state.service.paths,
                 gid,
                 cid,
@@ -427,6 +427,7 @@ pub async fn advance_bot_turns(
                 &bot_id,
                 &bot_name,
                 &text,
+                attempted_targets.clone(),
             );
             if ended {
                 let _ = std::fs::remove_file(state.service.paths.auto_ping_file(gid, cid));

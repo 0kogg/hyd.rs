@@ -19,10 +19,11 @@ pub use env::load_dotenv;
 pub use migrate::{migrate_from_java, resolve_source_res_dir, MigrateOptions, MigrateReport};
 pub use paths::DataPaths;
 pub use replays::{
-    apply_replay_frame_deltas, diff_claims, finalize_active_replay, list_replays, load_replay,
-    load_training_replays, prune_expired_replays, reconstruct_game_at, record_active_replay_frame,
-    record_active_replay_frame_with_attempts, rounds_allowed_for_training, save_replay, ClaimDelta,
-    MatchReplay, ReplayFrame, ReplaySummary, REPLAY_TTL_SECONDS,
+    apply_replay_frame_deltas, begin_active_replay, diff_claims, finalize_active_replay,
+    list_replays, load_replay, load_training_replays, prune_expired_replays, reconstruct_game_at,
+    record_active_replay_frame, record_active_replay_frame_with_attempts,
+    rounds_allowed_for_training, save_replay, ClaimDelta, MatchReplay, ReplayFrame, ReplaySummary,
+    REPLAY_TTL_SECONDS,
 };
 
 #[cfg(test)]

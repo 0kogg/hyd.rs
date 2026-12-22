@@ -133,7 +133,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         interaction: serenity::Interaction::Component(comp),
                     } = event
                     {
-                        let _ = commands::replays::handle_replay_component(ctx, data, comp).await;
+                        let interaction_id = comp.id.get();
+                        if let Err(error) =
+                            commands::replays::handle_replay_component(ctx, data, comp).await
+                        {
+                            warn!(
+                                interaction_id,
+                                error = %error,
+                                "Replay component handler failed"
+                            );
+                        }
                     }
                     Ok(())
                 })

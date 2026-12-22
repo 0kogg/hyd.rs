@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use risk_core::{
-    Game, LegacyClaim, LegacyClaimedTerritory, LegacyInstant, LegacySave, LegacyTerritoryIdentity,
-    StringId, TerritoryType,
+    Game, GamePhase, LegacyClaim, LegacyClaimedTerritory, LegacyInstant, LegacySave,
+    LegacyTerritoryIdentity, StringId, TerritoryType,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,9 @@ pub struct ReplayFrame {
     /// Exact attempted target IDs for `/claim` turns (enables luck vs skill separation in replays).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempted_targets: Option<Vec<String>>,
+    /// Nation controlled by the actor when recorded. Absent in older replay files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_nation_id: Option<String>,
 }
 
 /// Compact action-delta match replay stored under `res/replays/<guild_id>/<id>.json`.
@@ -171,6 +174,34 @@ pub fn reconstruct_game_at(replay: &MatchReplay, frame_index: usize) -> Result<G
     Ok(game)
 }
 
+/// Initializes the channel's active replay from the post-setup game state at `/start`.
+/// Setup capital-placement frames are intentionally not stored; this snapshot becomes frame 0.
+pub fn begin_active_replay(
+    paths: &DataPaths,
+    guild_id: &str,
+    channel_id: &str,
+    map_display_name: &str,
+    game: &Game,
+) -> Result<(), StorageError> {
+    let path = paths.active_replay_file(guild_id, channel_id);
+    let now = LegacyInstant::now().seconds;
+    let replay = MatchReplay {
+        id: format!("active-{channel_id}"),
+        guild_id: guild_id.to_owned(),
+        channel_id: channel_id.to_owned(),
+        map_codename: game.map_codename.clone(),
+        map_display_name: map_display_name.to_owned(),
+        mode: game.mode.display_name().to_owned(),
+        winner_name: None,
+        started_at: now,
+        ended_at: 0,
+        allow_training_data: ServerConfig::training_allowed_for(paths, guild_id),
+        initial_state: game.to_legacy_save(),
+        frames: Vec::new(),
+    };
+    write_json_atomic(&path, &replay)
+}
+
 /// Appends a single turn delta to the channel's active sidecar replay file.
 #[allow(clippy::too_many_arguments)]
 pub fn record_active_replay_frame(
@@ -212,6 +243,13 @@ pub fn record_active_replay_frame_with_attempts(
     summary: &str,
     attempted_targets: Option<Vec<String>>,
 ) {
+    // Replays begin at `/start`; never record setup capital placement or other setup actions.
+    if before.phase == GamePhase::Setup {
+        return;
+    }
+    let actor_nation_id = before
+        .nation_by_leader(actor_id)
+        .map(|nation| nation.identifier.id.clone());
     let path = paths.active_replay_file(guild_id, channel_id);
     let mut replay = read_json::<MatchReplay>(&path)
         .ok()
@@ -244,6 +282,7 @@ pub fn record_active_replay_frame_with_attempts(
         deltas,
         eval_tag: None,
         attempted_targets,
+        actor_nation_id,
     });
     let _ = write_json_atomic(&path, &replay);
 }
@@ -395,4 +434,128 @@ pub fn prune_expired_replays(paths: &DataPaths, now_seconds: i64) -> usize {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use risk_core::{
+        GameConstants, GameMode, LegacyClaimedTerritory, LegacyTerritoryIdentity, StringId,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_paths(tag: &str) -> DataPaths {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        DataPaths::new(std::env::temp_dir().join(format!("heydan-{tag}-{nanos}")))
+    }
+
+    fn claim(owner: &str, tid: &str, territory_type: TerritoryType) -> LegacyClaim {
+        LegacyClaim {
+            identifier: StringId::new(owner),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: tid.to_owned(),
+                },
+                territory_type,
+            },
+        }
+    }
+
+    #[test]
+    fn legacy_replay_frame_json_defaults_new_fields() {
+        let frame: ReplayFrame = serde_json::from_str(
+            r#"{"turn":1,"actor_id":"p1","actor_name":"Alice","summary":"**Alice** has claimed: `A`"}"#,
+        )
+        .unwrap();
+        assert_eq!(frame.turn, 1);
+        assert!(frame.deltas.is_empty());
+        assert!(frame.attempted_targets.is_none());
+        assert!(frame.actor_nation_id.is_none());
+    }
+
+    #[test]
+    fn begin_active_replay_snapshots_start_and_records_actor_metadata() {
+        let paths = temp_paths("active-replay");
+        let palette = risk_core::palette_preset(None);
+        let mut game = Game::new(
+            "g1",
+            GameMode::Conquest,
+            GameConstants::default(),
+            palette.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        game.map_codename = "test".to_owned();
+        game.add_player("p1", "Alice").unwrap();
+        let nation = game
+            .create_nation(&palette.sorted_color_set[0], "p1")
+            .unwrap();
+        let nation_id = nation.identifier.id.clone();
+        game.phase = GamePhase::Active;
+        game.claims
+            .push(claim(&nation_id, "A", TerritoryType::Capital));
+
+        // Setup-phase actions are never recorded, even if no active replay exists yet.
+        let mut setup_before = game.clone();
+        setup_before.phase = GamePhase::Setup;
+        setup_before.claims.clear();
+        let mut setup_after = setup_before.clone();
+        setup_after
+            .claims
+            .push(claim(&nation_id, "A", TerritoryType::Capital));
+        record_active_replay_frame_with_attempts(
+            &paths,
+            "1",
+            "c1",
+            "Test Map",
+            &setup_before,
+            &setup_after,
+            "p1",
+            "Alice",
+            "setup claim",
+            Some(Vec::new()),
+        );
+        let active_path = paths.active_replay_file("1", "c1");
+        assert!(read_json::<MatchReplay>(&active_path).is_err());
+
+        begin_active_replay(&paths, "1", "c1", "Test Map", &game).unwrap();
+        let started = read_json::<MatchReplay>(&active_path).unwrap();
+        assert!(started.frames.is_empty());
+        assert_eq!(started.initial_state.claims.len(), 1);
+        assert_eq!(started.initial_state.phase, GamePhase::Active);
+
+        let mut after = game.clone();
+        after
+            .claims
+            .push(claim(&nation_id, "B", TerritoryType::Plain));
+        record_active_replay_frame_with_attempts(
+            &paths,
+            "1",
+            "c1",
+            "Test Map",
+            &game,
+            &after,
+            "p1",
+            "Alice",
+            "**Alice** has claimed: `B`",
+            Some(vec!["B".to_owned()]),
+        );
+        let active = read_json::<MatchReplay>(&active_path).unwrap();
+        assert_eq!(active.frames.len(), 1);
+        assert_eq!(
+            active.frames[0].actor_nation_id.as_deref(),
+            Some(nation_id.as_str())
+        );
+        assert_eq!(
+            active.frames[0].attempted_targets,
+            Some(vec!["B".to_owned()])
+        );
+        assert_eq!(active.frames[0].deltas.len(), 1);
+        assert_eq!(active.frames[0].deltas[0].t, "B");
+
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
 }
