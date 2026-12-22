@@ -36,16 +36,26 @@ const SAFE_EXACT_MESSAGES: &[&str] = &[
     "You cannot enter an alliance with yourself.",
     "You cannot break an alliance with yourself.",
     "You have already sent an alliance request to that person.",
+    "Territories can only be given during an active game.",
+    "Alliances are not enabled for this game.",
+    "You cannot give territories to yourself.",
+    "You can only give territories to a mutual ally.",
+    "Please specify at least one territory.",
+    "You must keep at least 1 territory.",
 ];
 
 const SAFE_PREFIXES: &[&str] = &[
     "The following territories do not exist or are otherwise invalid: ",
     "The following territories are already claimed by you: ",
     "The following territories are not neighboring your nation: ",
+    "The following territories are not neighboring your nation (or connected allies): ",
     "The following territories belong to allies: ",
     "The following territories are not claimed by you: ",
     "Trying to claim ",
     "Auto: Trying to claim ",
+    "Territory ",
+    "You do not own territory ",
+    "You cannot give away your capital ",
 ];
 
 /// Filters core error strings against the exact allowlist in `MessageUtil.java`,

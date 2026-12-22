@@ -56,6 +56,16 @@ mod tests {
             sanitize_error_message("SQL password leaked"),
             "Something went wrong while running that command. Try again in a moment."
         );
+        assert_eq!(
+            sanitize_error_message(
+                "The following territories are not neighboring your nation (or connected allies): 4A"
+            ),
+            "The following territories are not neighboring your nation (or connected allies): 4A"
+        );
+        assert_eq!(
+            sanitize_error_message("You cannot give away your capital (`1A`)."),
+            "You cannot give away your capital (`1A`)."
+        );
     }
 
     #[test]
