@@ -50,7 +50,7 @@ mod tests {
     use super::*;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
-    use risk_map::{decode_rkm, AdjacencyTable};
+    use risk_map::{decode_any_map, AdjacencyTable};
     use std::path::PathBuf;
 
     fn repo_root() -> PathBuf {
@@ -63,8 +63,10 @@ mod tests {
     }
 
     fn load_europe_adj() -> AdjacencyTable {
-        let bytes = std::fs::read(repo_root().join("res/maps/europe.rkm")).expect("europe.rkm");
-        let map = decode_rkm(&bytes).expect("decode europe.rkm");
+        let bytes = std::fs::read(repo_root().join("res/maps/europe.rsm")).expect("europe.rsm");
+        let map = decode_any_map(&bytes)
+            .expect("decode europe.rsm")
+            .to_rkm_map();
         AdjacencyTable::from_map(&map)
     }
 
@@ -187,8 +189,8 @@ mod tests {
 
     #[test]
     fn regicide_defeats_on_capital_loss_while_conquest_relocates() {
-        let bytes = std::fs::read(repo_root().join("res/maps/checkerboard.rkm")).unwrap();
-        let map = decode_rkm(&bytes).unwrap();
+        let bytes = std::fs::read(repo_root().join("res/maps/checkerboard.rsm")).unwrap();
+        let map = decode_any_map(&bytes).unwrap().to_rkm_map();
         let adj = AdjacencyTable::from_map(&map);
         let t1 = map.vertices[0].id.clone();
         let t2 = adj.neighbors(&t1).unwrap().iter().next().unwrap().clone();
@@ -324,8 +326,8 @@ mod tests {
 
     #[test]
     fn brawl_caps_claims_at_one_until_map_is_full() {
-        let bytes = std::fs::read(repo_root().join("res/maps/checkerboard.rkm")).unwrap();
-        let map = decode_rkm(&bytes).unwrap();
+        let bytes = std::fs::read(repo_root().join("res/maps/checkerboard.rsm")).unwrap();
+        let map = decode_any_map(&bytes).unwrap().to_rkm_map();
         let adj = AdjacencyTable::from_map(&map);
         let palette = two_player_palette();
         let constants = GameConstants {
