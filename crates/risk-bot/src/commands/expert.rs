@@ -8,7 +8,8 @@ use crate::state::{guild_and_channel, BotError, Context};
     slash_command,
     guild_only,
     subcommands(
-        "start", "add", "remove", "status", "stop", "list", "inspect", "export", "cancel", "delete"
+        "start", "add", "remove", "status", "stop", "list", "inspect", "notes", "export", "cancel",
+        "delete"
     ),
     subcommand_required
 )]
@@ -281,6 +282,50 @@ pub async fn inspect(ctx: Context<'_>, session: String) -> Result<(), BotError> 
     private(ctx, msg).await
 }
 
+/// Privately view the latest annotations recorded in a research session.
+#[poise::command(slash_command)]
+pub async fn notes(ctx: Context<'_>, session: Option<String>) -> Result<(), BotError> {
+    require_owner(ctx)?;
+    ctx.defer_ephemeral().await?;
+    let msg = with_store(ctx, move |store, _, _, _| {
+        let s = if let Some(id) = session.as_deref() {
+            store.load(id)?
+        } else {
+            active(&store)?
+        };
+        if s.annotations.is_empty() {
+            return Ok(format!("No annotations yet in `{}`.", s.id));
+        }
+        let mut lines = Vec::new();
+        for a in s.annotations.iter().rev().take(15).rev() {
+            let preview: String = a.reasoning.chars().take(240).collect();
+            let mut extra = String::new();
+            if let Some(ref p) = a.preference {
+                extra.push_str(&format!(
+                    " | pref: `{}` vs `{}`",
+                    p.preferred.join(", "),
+                    p.rejected.join(", ")
+                ));
+                if let Some(c) = p.confidence {
+                    extra.push_str(&format!(" ({c}%)"));
+                }
+            }
+            lines.push(format!(
+                "• **Decision `{}`** (<@{}>): {preview}{extra}",
+                a.event, a.author
+            ));
+        }
+        Ok(format!(
+            "**Annotations in `{}`** ({} total):\n{}",
+            s.id,
+            s.annotations.len(),
+            lines.join("\n")
+        ))
+    })
+    .await?;
+    private(ctx, msg).await
+}
+
 /// Privately export a research session after the game ends.
 #[poise::command(slash_command)]
 pub async fn export(ctx: Context<'_>, session: String) -> Result<(), BotError> {
@@ -366,7 +411,7 @@ pub async fn expertconsent(
     .await
 }
 
-/// Privately annotate a recorded decision with your reasoning.
+/// Annotate a recorded decision with your reasoning (private unless `public:true`).
 #[poise::command(slash_command, guild_only)]
 #[allow(clippy::too_many_arguments)]
 pub async fn annotate(
@@ -381,8 +426,11 @@ pub async fn annotate(
     confidence: Option<u8>,
     #[description = "ID of one of your annotations on this decision"] corrects: Option<String>,
     attachment: Option<serenity::Attachment>,
+    #[description = "Post a separate public EXPERT annotation embed in the channel (default: false)"]
+    public: Option<bool>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
+    let is_public = public.unwrap_or(false);
     let preference = match (preferred, rejected) {
         (Some(preferred), Some(rejected)) => {
             let preferred = risk_service::parse_territories(&preferred)?;
@@ -425,11 +473,53 @@ pub async fn annotate(
         )?)
     })
     .await?;
+    if is_public {
+        let member_nick = ctx.author_member().await.and_then(|m| m.nick.clone());
+        let handle = &ctx.author().name;
+        let display = member_nick
+            .or_else(|| ctx.author().global_name.clone())
+            .unwrap_or_else(|| handle.clone());
+        let label = if display.eq_ignore_ascii_case(handle) {
+            format!("@{handle}")
+        } else {
+            format!("{display} (@{handle})")
+        };
+        let mut embed = serenity::CreateEmbed::new()
+            .color(0xF5B041)
+            .title(format!("{label} (EXPERT) annotated:"))
+            .description(annotation.reasoning.chars().take(3800).collect::<String>())
+            .footer(serenity::CreateEmbedFooter::new(format!(
+                "Decision {} · Annotation {}",
+                annotation.event, annotation.id
+            )));
+        if let Some(ref pref) = annotation.preference {
+            embed = embed.field(
+                "Preferred",
+                format!("`{}`", pref.preferred.join(", ")),
+                true,
+            );
+            embed = embed.field("Rejected", format!("`{}`", pref.rejected.join(", ")), true);
+            if let Some(conf) = pref.confidence {
+                embed = embed.field("Confidence", format!("{conf}%"), true);
+            }
+        }
+        let _ = ctx
+            .channel_id()
+            .send_message(
+                ctx.http(),
+                serenity::CreateMessage::new()
+                    .embed(embed)
+                    .allowed_mentions(serenity::CreateAllowedMentions::new()),
+            )
+            .await;
+    }
     private(
         ctx,
         format!(
-            "Saved annotation `{}` for decision `{}`.",
-            annotation.id, annotation.event
+            "Saved annotation `{}` for decision `{}`{}.",
+            annotation.id,
+            annotation.event,
+            if is_public { " (posted publicly)" } else { "" }
         ),
     )
     .await
