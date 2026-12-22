@@ -197,6 +197,7 @@ pub async fn kick(
             summary.push_str(&format!(
                 "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
             ));
+            crate::commands::replays::queue_replay_analysis(ctx.data(), &gid, &rid);
             final_components = crate::commands::replays::victory_buttons(&gid, &rid);
         }
     }
@@ -246,6 +247,7 @@ pub async fn end(ctx: Context<'_>) -> Result<(), BotError> {
             desc.push_str(&format!(
                 "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
             ));
+            crate::commands::replays::queue_replay_analysis(ctx.data(), &gid, &rid);
             final_components = crate::commands::replays::victory_buttons(&gid, &rid);
         }
         let _ = send_public_followup_with_components(

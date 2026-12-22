@@ -428,6 +428,7 @@ pub fn prune_expired_replays(paths: &DataPaths, now_seconds: i64) -> usize {
                 if now_seconds.saturating_sub(replay.ended_at) > REPLAY_TTL_SECONDS
                     && std::fs::remove_file(&path).is_ok()
                 {
+                    let _ = std::fs::remove_file(path.with_extension("analysis"));
                     removed += 1;
                 }
             }

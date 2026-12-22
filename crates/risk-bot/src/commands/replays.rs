@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use poise::serenity_prelude as serenity;
@@ -208,30 +209,101 @@ fn gradable_claim_nation_id(frame: &ReplayFrame, before: &Game, after: &Game) ->
     Some(actor_nation_id)
 }
 
-/// Computes the Riskgine match summary embed with per-player Accuracy %, average Luck, and eval graph PNG.
-pub async fn build_summary_embed(
+const CHECKPOINT_INTERVAL: usize = 32;
+const REPLAY_CACHE_SCHEMA: u32 = 1;
+
+type SummaryStats = (
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    Option<(u32, String, f32)>,
+    BTreeMap<String, (f32, usize, f32, usize)>,
+    Option<Vec<u8>>,
+);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedAnalysis {
+    version: String,
+    ended_at: i64,
+    stats: SummaryStats,
+    badges: Vec<Option<String>>,
+    checkpoints: Vec<risk_core::LegacySave>,
+}
+
+fn analysis_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let weights = risk_ai::embedded_weights_artifact();
+        format!(
+            "{REPLAY_CACHE_SCHEMA}/{RISKGINE_VERSION}/{}",
+            serde_json::to_string(&weights).expect("valid embedded weights")
+        )
+    })
+}
+
+fn read_analysis(state: &BotState, replay: &risk_storage::MatchReplay) -> Option<SavedAnalysis> {
+    if !is_safe_id_component(&replay.id) || !is_safe_id_component(&replay.guild_id) {
+        return None;
+    }
+    let path = state
+        .service
+        .paths
+        .replay_file(&replay.guild_id, &replay.id)
+        .with_extension("analysis");
+    let saved: SavedAnalysis = risk_storage::read_json(&path).ok()?;
+    (saved.version == analysis_version()
+        && saved.ended_at == replay.ended_at
+        && saved.badges.len() == replay.frames.len()
+        && saved.checkpoints.len() == replay.frames.len() / CHECKPOINT_INTERVAL + 1)
+        .then_some(saved)
+}
+
+pub fn queue_replay_analysis(state: &Arc<BotState>, guild: &str, replay: &str) {
+    if let Some(ticket) = state.analysis_queue.try_reserve() {
+        let state = Arc::clone(state);
+        let guild = guild.to_owned();
+        let replay = replay.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = prepare_analysis(&state, &guild, &replay, Some(ticket)).await {
+                tracing::warn!(%error, %replay, "Replay precomputation failed");
+            }
+        });
+    }
+}
+
+async fn prepare_analysis(
     state: &BotState,
     gid: &str,
     replay_id: &str,
-) -> Result<
-    (
-        serenity::CreateEmbed,
-        Vec<serenity::CreateActionRow>,
-        Option<Vec<u8>>,
-    ),
-    String,
-> {
+    ticket: Option<crate::state::AnalysisTicket>,
+) -> Result<(risk_storage::MatchReplay, SavedAnalysis), String> {
+    if !is_safe_id_component(replay_id) {
+        return Err("Invalid replay ID.".to_owned());
+    }
     let replay = load_replay(&state.service.paths, gid, replay_id)
         .map_err(|_| "Replay not found (it may have expired after 7 days).".to_owned())?;
+    if let Some(saved) = read_analysis(state, &replay) {
+        return Ok((replay, saved));
+    }
+    // Bound the lock table while coalescing concurrent requests for the same replay.
+    static FLIGHTS: [tokio::sync::Mutex<()>; 64] =
+        [const { tokio::sync::Mutex::const_new(()) }; 64];
+    let mut key = DefaultHasher::new();
+    (gid, replay_id).hash(&mut key);
+    let _guard = FLIGHTS[key.finish() as usize % FLIGHTS.len()].lock().await;
+    if let Some(saved) = read_analysis(state, &replay) {
+        return Ok((replay, saved));
+    }
     let bundle = state
         .service
         .load_map(&replay.map_codename)
         .await
         .map_err(|e| format!("Failed to load map: {e}"))?;
 
-    let ticket = state
-        .analysis_queue
-        .try_reserve()
+    let ticket = ticket
+        .or_else(|| state.analysis_queue.try_reserve())
         .ok_or_else(|| "Analysis queue is busy right now. Try again in a moment.".to_owned())?;
     let permit = ticket
         .acquire()
@@ -241,7 +313,9 @@ pub async fn build_summary_embed(
     let replay_clone = replay.clone();
     let topo = Arc::clone(&bundle.topology);
     let adjacency = bundle.adjacency.clone();
+    let source_path = state.service.paths.replay_file(gid, replay_id);
     let stats_res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut brilliant = 0usize;
         let mut best = 0usize;
         let mut good = 0usize;
@@ -256,9 +330,14 @@ pub async fn build_summary_embed(
         let Ok(mut rolling) = reconstruct_game_at(&replay_clone, 0) else {
             return Err("Failed to load replay base state.".to_owned());
         };
-        for frame in &replay_clone.frames {
+        let mut checkpoints = vec![rolling.to_legacy_save()];
+        let mut badges = vec![None; replay_clone.frames.len()];
+        for (index, frame) in replay_clone.frames.iter().enumerate() {
             let before = rolling.clone();
             apply_replay_frame_deltas(&mut rolling, frame);
+            if (index + 1) % CHECKPOINT_INTERVAL == 0 {
+                checkpoints.push(rolling.to_legacy_save());
+            }
             let after = &rolling;
 
             if is_legacy_setup_frame(frame, &before, after) {
@@ -301,6 +380,14 @@ pub async fn build_summary_embed(
                 &label,
                 frame.attempted_targets.as_deref(),
             );
+            let mut badge = format!("**Riskgine (Beta):** {}", format_eval_badge(&analysis));
+            if analysis.has_luck && analysis.luck.abs() >= 0.4 {
+                badge.push_str(&format!(" · Luck: {:+.1}", analysis.luck));
+            }
+            if !analysis.tags.is_empty() {
+                badge.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
+            }
+            badges[index] = Some(badge);
             let entry = stats_by_player
                 .entry(label.clone())
                 .or_insert((0.0, 0, 0.0, 0));
@@ -349,20 +436,58 @@ pub async fn build_summary_embed(
             None
         };
 
-        Ok((
-            brilliant,
-            best,
-            good,
-            inaccuracy,
-            blunder,
-            biggest_swing,
-            stats_by_player,
-            graph_png,
-        ))
+        let saved = SavedAnalysis {
+            version: analysis_version().to_owned(),
+            ended_at: replay_clone.ended_at,
+            checkpoints,
+            badges,
+            stats: (
+                brilliant,
+                best,
+                good,
+                inaccuracy,
+                blunder,
+                biggest_swing,
+                stats_by_player,
+                graph_png,
+            ),
+        };
+        let path = source_path.with_extension("analysis");
+        if source_path.is_file() {
+            if let Err(error) = risk_storage::write_bytes_atomic(
+                &path,
+                &serde_json::to_vec(&saved).map_err(|e| e.to_string())?,
+            ) {
+                tracing::warn!(%error, "Could not persist replay analysis");
+            }
+            if !source_path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        Ok(saved)
     })
     .await;
-    drop(permit);
-    let stats = stats_res.map_err(|e| format!("Analysis worker failed: {e}"))??;
+    Ok((
+        replay,
+        stats_res.map_err(|e| format!("Analysis worker failed: {e}"))??,
+    ))
+}
+
+/// Computes the Riskgine match summary embed with per-player Accuracy %, average Luck, and eval graph PNG.
+pub async fn build_summary_embed(
+    state: &BotState,
+    gid: &str,
+    replay_id: &str,
+) -> Result<
+    (
+        serenity::CreateEmbed,
+        Vec<serenity::CreateActionRow>,
+        Option<Vec<u8>>,
+    ),
+    String,
+> {
+    let (replay, saved) = prepare_analysis(state, gid, replay_id, None).await?;
+    let stats = saved.stats;
 
     let (brilliant, best, good, inaccuracy, blunder, biggest_swing, stats_by_player, graph_png) =
         stats;
@@ -424,6 +549,24 @@ pub async fn build_summary_embed(
     Ok((embed, rows, graph_png))
 }
 
+fn restore_turn(
+    replay: &risk_storage::MatchReplay,
+    saved: Option<&SavedAnalysis>,
+    idx: usize,
+) -> Result<Game, String> {
+    let checkpoint = idx / CHECKPOINT_INTERVAL;
+    if let Some(mut game) = saved
+        .and_then(|s| s.checkpoints.get(checkpoint))
+        .and_then(|snapshot| Game::from_legacy_save(snapshot.clone()).ok())
+    {
+        for frame in &replay.frames[checkpoint * CHECKPOINT_INTERVAL..idx] {
+            apply_replay_frame_deltas(&mut game, frame);
+        }
+        return Ok(game);
+    }
+    reconstruct_game_at(replay, idx)
+}
+
 /// Renders a single turn snapshot + Riskgine badge + interactive scrubber buttons.
 pub async fn build_turn_payload(
     state: &BotState,
@@ -443,12 +586,8 @@ pub async fn build_turn_payload(
         .map_err(|_| "Replay not found (it may have expired after 7 days).".to_owned())?;
     let max_turn = replay.frames.len();
     let idx = turn_opt.unwrap_or(max_turn).min(max_turn);
-    let game = reconstruct_game_at(&replay, idx)?;
-    let bundle = state
-        .service
-        .load_map(&replay.map_codename)
-        .await
-        .map_err(|e| format!("Failed to load map: {e}"))?;
+    let saved = read_analysis(state, &replay);
+    let game = restore_turn(&replay, saved.as_ref(), idx)?;
     let png = state
         .service
         .render_game(game)
@@ -462,31 +601,9 @@ pub async fn build_turn_payload(
     if idx > 0 {
         let frame = &replay.frames[idx - 1];
         desc.push_str(&format!("\n\n{}", frame.summary));
-        if let (Ok(before), Ok(after)) = (
-            reconstruct_game_at(&replay, idx - 1),
-            reconstruct_game_at(&replay, idx),
-        ) {
-            if let Some(nid) = gradable_claim_nation_id(frame, &before, &after) {
-                let analysis = analyze_transition_with_arc(
-                    &before,
-                    &after,
-                    std::sync::Arc::clone(&bundle.topology),
-                    &bundle.adjacency,
-                    &nid,
-                    &frame.actor_name,
-                    frame.attempted_targets.as_deref(),
-                );
-                desc.push_str(&format!(
-                    "\n\n**Riskgine (Beta):** {}",
-                    format_eval_badge(&analysis)
-                ));
-                if analysis.has_luck && analysis.luck.abs() >= 0.4 {
-                    desc.push_str(&format!(" · Luck: {:+.1}", analysis.luck));
-                }
-                if !analysis.tags.is_empty() {
-                    desc.push_str(&format!("\n*{}*", analysis.tags.join(" · ")));
-                }
-            }
+        if let Some(badge) = saved.as_ref().and_then(|s| s.badges[idx - 1].as_deref()) {
+            desc.push_str("\n\n");
+            desc.push_str(badge);
         }
     }
     let embed = serenity::CreateEmbed::new()
@@ -725,7 +842,14 @@ pub async fn handle_replay_component(
             }
         }
     };
-    deliver_replay_payload(ctx, interaction, payload).await?;
+    if in_place && payload.components.is_empty() {
+        // A transient render or analysis failure should leave the current scrubber usable.
+        interaction
+            .create_followup(&ctx.http, payload.into_followup())
+            .await?;
+    } else {
+        deliver_replay_payload(ctx, interaction, payload).await?;
+    }
     Ok(true)
 }
 
@@ -827,7 +951,22 @@ pub async fn replay(
         }
     };
 
-    let payload = match view.unwrap_or(ReplayViewChoice::Summary) {
+    if !is_safe_id_component(&chosen_id) {
+        return edit_deferred_replay_response(ctx, ReplayPayload::error("Invalid replay ID."))
+            .await;
+    }
+    let cached = load_replay(&ctx.data().service.paths, &gid, &chosen_id)
+        .ok()
+        .is_some_and(|replay| read_analysis(ctx.data(), &replay).is_some());
+    if !cached {
+        queue_replay_analysis(ctx.data(), &gid, &chosen_id);
+    }
+    let default_view = if cached {
+        ReplayViewChoice::Summary
+    } else {
+        ReplayViewChoice::Turn
+    };
+    let payload = match view.unwrap_or(default_view) {
         ReplayViewChoice::Summary => {
             match build_summary_embed(ctx.data(), &gid, &chosen_id).await {
                 Ok((embed, rows, graph_png)) => ReplayPayload::summary(embed, rows, graph_png),
@@ -1102,5 +1241,56 @@ mod tests {
         assert!(parse_replay_custom_id("replay:turn:1:r-1:x", Some("1")).is_none());
         assert!(parse_replay_custom_id("replay:summary:1:../evil", Some("1")).is_none());
         assert!(parse_replay_custom_id("replay:unknown:1:r-1", Some("1")).is_none());
+    }
+
+    #[test]
+    fn persisted_checkpoints_match_linear_reconstruction() {
+        let (game, owner, opponent) = active_game();
+        let replay = risk_storage::MatchReplay {
+            id: "fixture".to_owned(),
+            guild_id: "1".to_owned(),
+            channel_id: "2".to_owned(),
+            map_codename: "test".to_owned(),
+            map_display_name: "Test".to_owned(),
+            mode: "Conquest".to_owned(),
+            winner_name: None,
+            started_at: 0,
+            ended_at: 100,
+            allow_training_data: true,
+            initial_state: game.to_legacy_save(),
+            frames: (0..70)
+                .map(|i| {
+                    let mut event = frame(
+                        "p1",
+                        "Claim",
+                        vec![delta(
+                            "C",
+                            Some(if i % 2 == 0 { &owner } else { &opponent }),
+                            false,
+                        )],
+                    );
+                    event.turn = i + 1;
+                    event
+                })
+                .collect(),
+        };
+        let saved = SavedAnalysis {
+            version: analysis_version().to_owned(),
+            ended_at: replay.ended_at,
+            stats: (0, 0, 0, 0, 0, None, BTreeMap::new(), None),
+            badges: vec![None; replay.frames.len()],
+            checkpoints: (0..=replay.frames.len())
+                .step_by(CHECKPOINT_INTERVAL)
+                .map(|idx| reconstruct_game_at(&replay, idx).unwrap().to_legacy_save())
+                .collect(),
+        };
+        let loaded: SavedAnalysis =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        for index in [0, 31, 32, 33, 64, 70] {
+            assert_eq!(
+                restore_turn(&replay, Some(&loaded), index).unwrap(),
+                reconstruct_game_at(&replay, index).unwrap()
+            );
+        }
     }
 }

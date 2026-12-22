@@ -321,7 +321,10 @@ mod tests {
 
         // Future timestamp past TTL prunes the replay.
         let future = loaded.ended_at + REPLAY_TTL_SECONDS + 10;
+        let analysis_path = paths.replay_file("1", &rid).with_extension("analysis");
+        std::fs::write(&analysis_path, b"cached").unwrap();
         assert_eq!(prune_expired_replays(&paths, future), 1);
+        assert!(!analysis_path.exists());
         assert!(list_replays(&paths, "1", 10).is_empty());
 
         let _ = std::fs::remove_dir_all(&base);

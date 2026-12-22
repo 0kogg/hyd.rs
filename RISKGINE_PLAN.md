@@ -24,7 +24,7 @@ Store action deltas instead of full board snapshots per turn:
 - **Size estimate:** ~1.5-3 KB raw per 50-turn match (`<1 KB` compressed). 1,000 matches in a week fit in ~1 MB.
 - **Storage path:** `res/replays/<guild_id>/<ended_unix>-<channel_id>.json` (or deflate-compressed).
 - **Cleanup:** Piggyback on the existing background sweep in `crates/risk-bot/src/services.rs` to delete replays older than `7 * 86400` seconds.
-- **Rendering:** Zero saved PNGs. Replay renders frames on demand through `risk-render` and the existing LRU cache.
+- **Rendering and analysis:** Finalized rounds queue background analysis and save a versioned sidecar with the summary graph, turn badges, and a state checkpoint every 32 turns. The sidecar expires with the replay. Older rounds queue analysis on first open and show a board while it runs. Board PNGs render on demand through the existing LRU cache.
 
 ## 3. Riskgine Engine (`crates/risk-ai`)
 Pure Rust library crate inside the `hyd.rs` workspace (zero Discord dependencies, reuses `risk-core` and `risk-map` directly).

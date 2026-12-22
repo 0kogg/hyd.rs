@@ -104,6 +104,7 @@ pub async fn ally(
             desc.push_str(&format!(
                 "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
             ));
+            crate::commands::replays::queue_replay_analysis(ctx.data(), &gid, &rid);
             final_components = crate::commands::replays::victory_buttons(&gid, &rid);
         }
         let png = ctx.data().service.render_game(game).await?;

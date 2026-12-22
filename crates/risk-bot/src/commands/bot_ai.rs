@@ -438,6 +438,7 @@ pub async fn advance_bot_turns(
                     text.push_str(&format!(
                         "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
                     ));
+                    crate::commands::replays::queue_replay_analysis(&state, gid, &rid);
                     final_components = crate::commands::replays::victory_buttons(gid, &rid);
                 }
             }
