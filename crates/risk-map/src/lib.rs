@@ -518,16 +518,18 @@ mod tests {
 
         for entry in std::fs::read_dir(&maps_dir).expect("read res/maps") {
             let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|s| s.to_str()) != Some("rkm") {
+            if path.extension().and_then(|s| s.to_str()) != Some("rsm") {
                 continue;
             }
-            let bytes = std::fs::read(&path).expect("read rkm");
-            let map = decode_rkm(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let bytes = std::fs::read(&path).expect("read rsm");
+            let map = decode_any_map(&bytes)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+                .to_rkm_map();
             assert!(!map.codename.is_empty());
             assert!(!map.display_name.is_empty());
             assert!(map.base_layer_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
-            let header_name = read_display_name(&bytes).expect("header read");
+            let header_name = read_any_display_name(&bytes).expect("header read");
             assert_eq!(header_name.as_deref(), Some(map.display_name.as_str()));
 
             let adj = AdjacencyTable::from_map(&map);
@@ -535,14 +537,16 @@ mod tests {
             count += 1;
         }
 
-        assert!(count >= 17, "expected at least 17 repo maps, got {count}");
+        assert!(count == 17, "expected exactly 17 repo maps, got {count}");
     }
 
     #[test]
     fn europe_counts_and_metadata_match_fixture() {
         let maps_dir = repo_maps_dir();
-        let bytes = std::fs::read(maps_dir.join("europe.rkm")).expect("read europe.rkm");
-        let map = decode_rkm(&bytes).expect("decode europe.rkm");
+        let bytes = std::fs::read(maps_dir.join("europe.rsm")).expect("read europe.rsm");
+        let map = decode_any_map(&bytes)
+            .expect("decode europe.rsm")
+            .to_rkm_map();
         assert_eq!(map.codename, "europe");
         assert_eq!(map.display_name, "Europe");
         assert_eq!(map.vertices.len(), 303);
@@ -565,38 +569,64 @@ mod tests {
             Err(MapError::InvalidSignature)
         ));
 
-        let mut bytes =
-            std::fs::read(repo_maps_dir().join("checkerboard.rkm")).expect("read checkerboard.rkm");
-        if let Some(last) = bytes.last_mut() {
+        let path = repo_maps_dir().join("checkerboard.rsm");
+        let bytes = std::fs::read(&path).expect("read checkerboard.rsm");
+        let map = decode_any_map(&bytes)
+            .expect("decode checkerboard.rsm")
+            .to_rkm_map();
+        let mut corrupt = encode_rkm(&map).expect("encode rkm");
+
+        if let Some(last) = corrupt.last_mut() {
             *last ^= 0xFF;
         }
         assert!(matches!(
-            decode_rkm(&bytes),
+            decode_rkm(&corrupt),
             Err(MapError::ChecksumMismatch)
         ));
     }
 
     #[test]
     fn encode_rkm_round_trips_checkerboard_and_europe() {
-        for name in ["checkerboard.rkm", "europe.rkm"] {
+        for name in ["checkerboard.rsm", "europe.rsm"] {
             let bytes = std::fs::read(repo_maps_dir().join(name)).expect("read map");
-            let decoded = decode_rkm(&bytes).expect("decode original");
+            let decoded = decode_any_map(&bytes)
+                .expect("decode original")
+                .to_rkm_map();
             let reencoded = encode_rkm(&decoded).expect("encode");
             let redecoded = decode_rkm(&reencoded).expect("decode reencoded");
-            assert_eq!(decoded, redecoded);
+            // Check that between decoded and redecoded no field has changed.
+            assert_eq!(decoded.codename, redecoded.codename, "codename changed");
+            assert_eq!(
+                decoded.display_name, redecoded.display_name,
+                "display_name changed"
+            );
+            assert_eq!(decoded.author, redecoded.author, "author changed");
+            assert_eq!(decoded.vertices, redecoded.vertices, "vertices changed");
+            assert_eq!(decoded.edges, redecoded.edges, "edges changed");
+            assert_eq!(
+                decoded.base_layer_png, redecoded.base_layer_png,
+                "base_layer_png changed"
+            );
+            assert_eq!(
+                decoded.text_layer_png, redecoded.text_layer_png,
+                "text_layer_png changed"
+            );
+            // Source checksum is synthetic (see to_rkm_map()); encode_rkm recomputes CKSM from bytes.
+            // coverage is not lost, decode_rkm(&redecoded) succeeding proves the CKSM verifies (lib.rs 331-336)
+            assert_eq!(encode_rkm(&redecoded).expect("encode redecoded"), reencoded);
         }
     }
 
     #[test]
     fn rsm_converts_round_trips_validates_and_unpacks_europe() {
         let maps_dir = repo_maps_dir();
-        let rkm_bytes = std::fs::read(maps_dir.join("europe.rkm")).expect("read europe.rkm");
-        let rkm = decode_rkm(&rkm_bytes).expect("decode europe.rkm");
+        let rsm_bytes = std::fs::read(maps_dir.join("europe.rsm")).expect("read europe.rsm");
+        let bundled = decode_rsm(&rsm_bytes).expect("decode europe.rsm");
         let meta: RkmMetadata =
             serde_json::from_slice(&std::fs::read(maps_dir.join("metadata/europe.json")).unwrap())
                 .unwrap();
 
-        let mut rsm = rsm_from_rkm(&rkm, Some(&meta));
+        let mut rsm = rsm_from_rkm(&bundled.to_rkm_map(), Some(&meta));
         // Mutate a biome, edge kind, tag, and unknown future field to verify round-trip.
         rsm.manifest.nodes[0].biome = Biome::Mountain;
         rsm.manifest.nodes[0].tags.push("coastal".to_owned());
@@ -630,6 +660,7 @@ mod tests {
         assert_eq!(AdjacencyTable::from_map(&back).len(), 303);
 
         // Format sniffer handles both .rkm and .rsm.
+        let rkm_bytes = encode_rkm(&rsm.to_rkm_map()).expect("encode rkm for sniffer");
         assert!(matches!(
             decode_any_map(&rkm_bytes).unwrap(),
             AnyMap::Rkm(_)
