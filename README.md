@@ -146,7 +146,7 @@ Riskgine trains locally on eligible finished replays, retained expert recordings
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run --release -p risk-soak -- .. spike-out
+cargo run --release -p risk-soak 
 ```
 
 Benchmarks and Phase 2 notes: [BENCHMARKS.md](BENCHMARKS.md) and [PHASE0_INVENTORY.md](PHASE0_INVENTORY.md).
