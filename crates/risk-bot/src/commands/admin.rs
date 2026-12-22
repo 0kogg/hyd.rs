@@ -14,7 +14,8 @@ use risk_storage::{
 use crate::state::{guild_and_channel, make_error_embed, make_success_embed, BotError, Context};
 use crate::util::{
     annotate_turn_spec_handles, download_trusted_attachment, format_player_bold,
-    send_public_followup, turn_mention_for, turn_spec_to_embed,
+    send_public_followup, send_public_followup_with_components, turn_mention_for,
+    turn_spec_to_embed,
 };
 
 #[derive(poise::ChoiceParameter)]
@@ -141,6 +142,7 @@ pub async fn kick(
         .unwrap_or_else(|| "Player".to_owned());
     let kicked_bold = format_player_bold(&game, ctx.cache(), &leader_id, &kicked_name);
 
+    let before_kick = game.clone();
     game.remove_player(&leader_id)?;
     let bundle = if !game.map_codename.is_empty() {
         Some(ctx.data().service.load_map(&game.map_codename).await?)
@@ -169,8 +171,34 @@ pub async fn kick(
             ),
         )
         .await?;
+    let mut summary = format!("{kicked_bold} has been kicked from the game.");
+    let map_display = bundle
+        .as_ref()
+        .map(|b| b.rkm.display_name.as_str())
+        .unwrap_or(&game.map_codename);
+    risk_storage::record_active_replay_frame(
+        &ctx.data().service.paths,
+        &gid,
+        &cid,
+        map_display,
+        &before_kick,
+        &game,
+        &leader_id,
+        &kicked_name,
+        &format!("{kicked_name} has been kicked from the game."),
+    );
+    let mut final_components = Vec::new();
     if ended {
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
+        let winner_name = game.players.front().map(|p| p.name.clone());
+        if let Some(rid) =
+            risk_storage::finalize_active_replay(&ctx.data().service.paths, &gid, &cid, winner_name)
+        {
+            summary.push_str(&format!(
+                "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
+            ));
+            final_components = crate::commands::replays::victory_buttons(&gid, &rid);
+        }
     }
 
     let mut spec = build_turn_embed(
@@ -180,17 +208,18 @@ pub async fn kick(
             .map(|b| b.rkm.display_name.as_str())
             .unwrap_or(""),
         update_ev.as_ref(),
-        &format!("{kicked_bold} has been kicked from the game."),
+        &summary,
         bundle.as_ref().map(|b| &b.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
     let mention = turn_mention_for(ctx.data(), &gid, &spec, ended);
-    send_public_followup(
+    let _ = send_public_followup_with_components(
         ctx,
         Some("You have kicked a player from the game."),
         mention,
         turn_spec_to_embed(&spec),
         None,
+        final_components,
     )
     .await?;
     Ok(())
@@ -209,15 +238,26 @@ pub async fn end(ctx: Context<'_>) -> Result<(), BotError> {
     let _guard = lock.lock().await;
     if ctx.data().service.delete_game(&gid, &cid).await? {
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
-        send_public_followup(
+        let mut desc = "The game has been ended.".to_owned();
+        let mut final_components = Vec::new();
+        if let Some(rid) =
+            risk_storage::finalize_active_replay(&ctx.data().service.paths, &gid, &cid, None)
+        {
+            desc.push_str(&format!(
+                "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
+            ));
+            final_components = crate::commands::replays::victory_buttons(&gid, &rid);
+        }
+        let _ = send_public_followup_with_components(
             ctx,
             Some("You have ended the game."),
             None,
             serenity::CreateEmbed::new()
                 .color(DEFAULT_BORDER_RGB)
                 .title("Game Ended")
-                .description("The game has been ended."),
+                .description(desc),
             None,
+            final_components,
         )
         .await?;
     } else {

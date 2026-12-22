@@ -1128,6 +1128,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     };
     let leaving_bold = format_player_bold(&game, ctx.cache(), &uid, &leaving_raw);
 
+    let before_leave = game.clone();
     game.remove_player(&uid)?;
     let bundle = if !game.map_codename.is_empty() {
         Some(ctx.data().service.load_map(&game.map_codename).await?)
@@ -1152,8 +1153,34 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
             ended.then_some(update_ev.as_ref().map_or(EndReason::None, |e| e.end_reason)),
         )
         .await?;
+    let mut summary = format!("{leaving_bold} has left the game.");
+    let map_display = bundle
+        .as_ref()
+        .map(|b| b.rkm.display_name.as_str())
+        .unwrap_or(&game.map_codename);
+    risk_storage::record_active_replay_frame(
+        &ctx.data().service.paths,
+        &gid,
+        &cid,
+        map_display,
+        &before_leave,
+        &game,
+        &uid,
+        &leaving_raw,
+        &format!("{leaving_raw} has left the game."),
+    );
+    let mut final_components = Vec::new();
     if ended {
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
+        let winner_name = game.players.front().map(|p| p.name.clone());
+        if let Some(rid) =
+            risk_storage::finalize_active_replay(&ctx.data().service.paths, &gid, &cid, winner_name)
+        {
+            summary.push_str(&format!(
+                "\n\nReplay saved (7 days): `/replay id:{rid}` · `/replays`"
+            ));
+            final_components = crate::commands::replays::victory_buttons(&gid, &rid);
+        }
     }
 
     let mut spec = build_turn_embed(
@@ -1163,7 +1190,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
             .map(|b| b.rkm.display_name.as_str())
             .unwrap_or(""),
         update_ev.as_ref(),
-        &format!("{leaving_bold} has left the game."),
+        &summary,
         bundle.as_ref().map(|b| &b.adjacency),
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
@@ -1177,12 +1204,13 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
             .unwrap_or_else(|| "map.png".to_owned());
         attachment = Some(serenity::CreateAttachment::bytes((*png).clone(), filename));
     }
-    send_public_followup(
+    let _ = send_public_followup_with_components(
         ctx,
         Some("You have left the game."),
         mention,
         turn_spec_to_embed(&spec),
         attachment,
+        final_components,
     )
     .await?;
     Ok(())
