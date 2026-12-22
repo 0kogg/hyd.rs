@@ -1,0 +1,167 @@
+{
+  "identifier": {
+    "id": "100"
+  },
+  "constants": {
+    "minimumPlayers": 2,
+    "maximumPlayers": 2,
+    "initialClaimAmount": 1,
+    "claimIncreaseThreshold": 5,
+    "capitalAttackBonus": 2,
+    "capitalDefenseBonus": 1
+  },
+  "palette": {
+    "name": "Test",
+    "textColor": {
+      "order": -2147483648,
+      "name": "Text",
+      "r": 116,
+      "g": 79,
+      "b": 40
+    },
+    "borderColor": {
+      "order": -2147483648,
+      "name": "Border",
+      "r": 116,
+      "g": 79,
+      "b": 40
+    },
+    "territoryColor": {
+      "order": -2147483648,
+      "name": "Territory",
+      "r": 224,
+      "g": 219,
+      "b": 227
+    },
+    "landColor": {
+      "order": -2147483648,
+      "name": "Land",
+      "r": 200,
+      "g": 183,
+      "b": 173
+    },
+    "waterColor": {
+      "order": -2147483648,
+      "name": "Water",
+      "r": 192,
+      "g": 163,
+      "b": 146
+    },
+    "connectionColor": {
+      "order": -2147483648,
+      "name": "Connection",
+      "r": 148,
+      "g": 125,
+      "b": 111
+    },
+    "sortedColorSet": [
+      {
+        "order": 0,
+        "name": "Salmon",
+        "r": 255,
+        "g": 140,
+        "b": 150
+      },
+      {
+        "order": 1,
+        "name": "Lavender",
+        "r": 155,
+        "g": 120,
+        "b": 190
+      }
+    ]
+  },
+  "creationTime": {
+    "seconds": 1700000000,
+    "nanos": 0
+  },
+  "updatedTime": {
+    "seconds": 1700000000,
+    "nanos": 0
+  },
+  "phase": "ACTIVE",
+  "mapCodename": "europe",
+  "players": [
+    {
+      "identifier": {
+        "id": "1"
+      },
+      "name": "0kogg"
+    },
+    {
+      "identifier": {
+        "id": "2"
+      },
+      "name": "ddwmv"
+    }
+  ],
+  "nations": [
+    {
+      "identifier": {
+        "id": "n1"
+      },
+      "colorId": 0,
+      "leaderIdentifier": {
+        "id": "1"
+      }
+    },
+    {
+      "identifier": {
+        "id": "n2"
+      },
+      "colorId": 1,
+      "leaderIdentifier": {
+        "id": "2"
+      }
+    }
+  ],
+  "claims": [
+    {
+      "identifier": {
+        "id": "n1"
+      },
+      "territory": {
+        "identity": {
+          "rawValue": "10L"
+        },
+        "type": "CAPITAL"
+      }
+    },
+    {
+      "identifier": {
+        "id": "n1"
+      },
+      "territory": {
+        "identity": {
+          "rawValue": "11L"
+        },
+        "type": "PLAIN"
+      }
+    },
+    {
+      "identifier": {
+        "id": "n2"
+      },
+      "territory": {
+        "identity": {
+          "rawValue": "12F"
+        },
+        "type": "CAPITAL"
+      }
+    },
+    {
+      "identifier": {
+        "id": "n2"
+      },
+      "territory": {
+        "identity": {
+          "rawValue": "1F"
+        },
+        "type": "PLAIN"
+      }
+    }
+  ],
+  "alliances": [],
+  "featureFlags": [],
+  "type": "com.riskrieg.core.api.game.mode.Conquest"
+}

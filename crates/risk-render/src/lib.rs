@@ -252,9 +252,8 @@ mod tests {
             std::fs::read(root.join("res/images/capital-mask.png")).expect("capital-mask.png");
         let mask = CapitalMask::from_png_bytes(&mask_bytes).expect("load mask");
 
-        let save_raw =
-            std::fs::read_to_string(root.join("src/test/resources/fixtures/conquest.json"))
-                .expect("conquest.json");
+        let save_raw = std::fs::read_to_string(root.join("tests/fixtures/conquest.json"))
+            .expect("conquest.json");
         let save: LegacySave = serde_json::from_str(&save_raw).expect("parse save");
         let game = Game::from_legacy_save(save).expect("game");
 
@@ -303,9 +302,7 @@ mod tests {
         assert_eq!(img.height(), 144);
 
         let root = repo_root();
-        let save_raw =
-            std::fs::read_to_string(root.join("src/test/resources/fixtures/conquest.json"))
-                .unwrap();
+        let save_raw = std::fs::read_to_string(root.join("tests/fixtures/conquest.json")).unwrap();
         let save: LegacySave = serde_json::from_str(&save_raw).unwrap();
         let mut game = Game::from_legacy_save(save).unwrap();
         game.feature_flags.push(risk_core::LegacyFeatureFlag {
@@ -332,7 +329,7 @@ mod tests {
         )
         .unwrap();
         let save: LegacySave = serde_json::from_slice(
-            &std::fs::read(root.join("src/test/resources/fixtures/conquest.json")).unwrap(),
+            &std::fs::read(root.join("tests/fixtures/conquest.json")).unwrap(),
         )
         .unwrap();
         let mut game = Game::from_legacy_save(save).unwrap();

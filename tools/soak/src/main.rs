@@ -63,8 +63,8 @@ fn main() {
     let mask_bytes =
         std::fs::read(repo_root.join("res/images/capital-mask.png")).expect("capital-mask.png");
     let mask = CapitalMask::from_png_bytes(&mask_bytes).expect("mask");
-    let save: LegacySave = read_json(&repo_root.join("src/test/resources/fixtures/conquest.json"))
-        .expect("conquest.json");
+    let save: LegacySave =
+        read_json(&repo_root.join("tests/fixtures/conquest.json")).expect("conquest.json");
     let game = Game::from_legacy_save(save).expect("game");
 
     // 3. Typography engine init & spike sheet

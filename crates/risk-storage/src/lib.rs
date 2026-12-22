@@ -160,7 +160,7 @@ mod tests {
         .unwrap();
         std::fs::write(src.join("res/saves/100/.riskrieg-stale.tmp"), b"ignore me").unwrap();
 
-        let fixture = repo_root().join("src/test/resources/fixtures/conquest.json");
+        let fixture = repo_root().join("tests/fixtures/conquest.json");
         std::fs::copy(&fixture, src.join("res/saves/100/200.json")).unwrap();
 
         // Dry run validates without creating destination files.
@@ -263,7 +263,7 @@ mod tests {
                 .as_nanos()
         ));
         let paths = DataPaths::new(&base);
-        let fixture = repo_root().join("src/test/resources/fixtures/conquest.json");
+        let fixture = repo_root().join("tests/fixtures/conquest.json");
         let raw = std::fs::read_to_string(&fixture).unwrap();
         let save: risk_core::LegacySave = serde_json::from_str(&raw).unwrap();
         let before = risk_core::Game::from_legacy_save(save).unwrap();

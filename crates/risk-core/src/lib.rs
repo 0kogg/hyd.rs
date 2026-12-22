@@ -93,6 +93,87 @@ mod tests {
         }
     }
 
+    fn conquest_fixture_save() -> LegacySave {
+        let palette = two_player_palette();
+        let constants = GameConstants {
+            maximum_players: 2,
+            ..Default::default()
+        };
+        let mut game = Game::new(
+            "100",
+            GameMode::Conquest,
+            constants,
+            palette.clone(),
+            vec![],
+        )
+        .expect("new game");
+        game.select_map("europe").expect("select map");
+        game.add_player("1", "0kogg").expect("add player 1");
+        game.add_player("2", "ddwmv").expect("add player 2");
+        game.create_nation(&palette.sorted_color_set[0], "1")
+            .expect("nation 1");
+        game.create_nation(&palette.sorted_color_set[1], "2")
+            .expect("nation 2");
+
+        // determinism override 1: fixed nation IDs (kills Uuid::new_v4 randomness)
+        game.nations[0].identifier.id = "n1".to_owned();
+        game.nations[1].identifier.id = "n2".to_owned();
+        let n1_id = game.nations[0].identifier.clone();
+        let n2_id = game.nations[1].identifier.clone();
+
+        // claims via direct pushes.
+        // chosen over game.claim() as it's subject to per-turn allowance, phase rules, RNG and timestamp bumps.
+        // direct legacyClaim pushes are quote-unquote "established pattern in this codebase's tests" (Muse Ember 1.1)
+        // (regicide test line ~240, render tests) and are explicit + deterministic.
+        game.claims.push(LegacyClaim {
+            identifier: n1_id.clone(),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: "10L".to_owned(),
+                },
+                territory_type: TerritoryType::Capital,
+            },
+        });
+        game.claims.push(LegacyClaim {
+            identifier: n1_id.clone(),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: "11L".to_owned(),
+                },
+                territory_type: TerritoryType::Plain,
+            },
+        });
+        game.claims.push(LegacyClaim {
+            identifier: n2_id.clone(),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: "12F".to_owned(),
+                },
+                territory_type: TerritoryType::Capital,
+            },
+        });
+        game.claims.push(LegacyClaim {
+            identifier: n2_id.clone(),
+            territory: LegacyClaimedTerritory {
+                identity: LegacyTerritoryIdentity {
+                    raw_value: "1F".to_owned(),
+                },
+                territory_type: TerritoryType::Plain,
+            },
+        });
+
+        game.phase = GamePhase::Active;
+        game.creation_time = LegacyInstant {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        };
+        game.updated_time = LegacyInstant {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        };
+        game.to_legacy_save()
+    }
+
     struct AlwaysWin;
     impl AttackResolver for AlwaysWin {
         fn success(
@@ -111,9 +192,10 @@ mod tests {
 
     #[test]
     fn round_trips_conquest_fixture_and_preserves_state() {
-        let path = repo_root().join("src/test/resources/fixtures/conquest.json");
+        let path = repo_root().join("tests/fixtures/conquest.json");
         let raw = std::fs::read_to_string(&path).expect("read conquest.json");
         let save: LegacySave = serde_json::from_str(&raw).expect("deserialize conquest.json");
+        assert_eq!(save, conquest_fixture_save(), "committed fixture drifted from the builder, regenerate the file or repair the builder.");
 
         let game = Game::from_legacy_save(save.clone()).expect("build game");
         assert_eq!(game.identifier.id, "100");
