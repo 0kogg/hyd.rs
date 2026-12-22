@@ -393,15 +393,12 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
         && game
             .current_player()
             .is_some_and(|p| crate::commands::bot_ai::is_riskgine_bot_id(&p.identifier.id));
-    let mut attachment = None;
-    if !ended {
-        let png = ctx.data().service.render_game(game).await?;
-        let filename = spec
-            .image_filename
-            .clone()
-            .unwrap_or_else(|| "map.png".to_owned());
-        attachment = Some(serenity::CreateAttachment::bytes((*png).clone(), filename));
-    }
+    let png = ctx.data().service.render_game(game).await?;
+    let filename = spec
+        .image_filename
+        .clone()
+        .unwrap_or_else(|| "map.png".to_owned());
+    let attachment = Some(serenity::CreateAttachment::bytes((*png).clone(), filename));
     let mention = turn_mention_for(ctx.data(), &gid, &spec, ended);
     let _ = send_public_followup_with_components(
         ctx,
@@ -1197,7 +1194,7 @@ pub async fn leave(ctx: Context<'_>) -> Result<(), BotError> {
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
     let mention = turn_mention_for(ctx.data(), &gid, &spec, ended);
     let mut attachment = None;
-    if !ended && !game.map_codename.is_empty() {
+    if !game.map_codename.is_empty() {
         let png = ctx.data().service.render_game(game).await?;
         let filename = spec
             .image_filename
