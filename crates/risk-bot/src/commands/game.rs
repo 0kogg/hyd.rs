@@ -272,6 +272,7 @@ pub async fn claim(
             ctx.serenity_context().http.clone(),
             ctx.channel_id(),
             ctx.data().clone(),
+            ctx.cache(),
             &gid,
             &cid,
         )
@@ -418,6 +419,7 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), BotError> {
             ctx.serenity_context().http.clone(),
             ctx.channel_id(),
             ctx.data().clone(),
+            ctx.cache(),
             &gid,
             &cid,
         )

@@ -615,6 +615,7 @@ pub async fn start(
             ctx.serenity_context().http.clone(),
             ctx.channel_id(),
             ctx.data().clone(),
+            ctx.cache(),
             &gid,
             &cid,
         )

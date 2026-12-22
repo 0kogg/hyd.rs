@@ -11,7 +11,10 @@ use risk_core::{
 use risk_service::{build_turn_embed, parse_color, DEFAULT_BORDER_RGB};
 
 use crate::state::{guild_and_channel, make_error_embed, BotError, BotState, Context};
-use crate::util::{send_public_followup, turn_spec_to_embed};
+use crate::util::{
+    annotate_turn_spec_handles, send_public_followup, spawn_riskgine_card_edit,
+    turn_mention_for, turn_spec_to_embed,
+};
 
 pub const BOT_ID_PREFIX: &str = "riskgine:";
 
@@ -203,6 +206,7 @@ pub async fn advance_bot_turns(
     http: Arc<serenity::Http>,
     channel_id: serenity::ChannelId,
     state: Arc<BotState>,
+    cache: &serenity::Cache,
     gid: &str,
     cid: &str,
 ) {
@@ -360,6 +364,14 @@ pub async fn advance_bot_turns(
                 "failure": claim_res.as_ref().err().map(ToString::to_string),
             });
         }
+        let attempted_targets: Option<Vec<String>> = claim_res.as_ref().ok().map(|ev| {
+            ev.free_claims
+                .iter()
+                .chain(ev.won_claims.iter())
+                .chain(ev.defended_claims.iter())
+                .map(|c| c.territory.identity.raw_value.clone())
+                .collect()
+        });
         let summary = match claim_res {
             Ok(ev) => {
                 let _ = game.resolve_blitzkrieg_pockets(&nation_id, &bundle.adjacency);
@@ -431,14 +443,17 @@ pub async fn advance_bot_turns(
         }
         drop(guard);
 
-        let spec = build_turn_embed(
+        let mut spec = build_turn_embed(
             &game,
             &bundle.rkm.display_name,
             summary.1.as_ref(),
             &text,
             Some(&bundle.adjacency),
         );
-        let Ok(png) = state.service.render_game(game).await else {
+        annotate_turn_spec_handles(&mut spec, &game, cache);
+        let mention = turn_mention_for(&state, gid, &spec, ended);
+        let base_embed = turn_spec_to_embed(&spec);
+        let Ok(png) = state.service.render_game(game.clone()).await else {
             return;
         };
         let filename = spec
@@ -446,12 +461,42 @@ pub async fn advance_bot_turns(
             .clone()
             .unwrap_or_else(|| "map.png".to_owned());
         let mut msg = serenity::CreateMessage::new()
-            .embed(turn_spec_to_embed(&spec))
+            .embed(base_embed.clone())
             .add_file(serenity::CreateAttachment::bytes((*png).clone(), filename));
+        if let Some(mention_text) = mention {
+            msg = msg
+                .content(mention_text)
+                .allowed_mentions(serenity::CreateAllowedMentions::new().all_users(true));
+        }
         if !final_components.is_empty() {
             msg = msg.components(final_components);
         }
-        let _ = channel_id.send_message(&http, msg).await;
+        let sent_msg = match channel_id.send_message(&http, msg).await {
+            Ok(sent) => sent,
+            Err(error) => {
+                tracing::warn!(%error, "Bot turn message failed to send");
+                return;
+            }
+        };
+        let analysis_enabled = before_game.is_feature_enabled(Feature::Analysis);
+        if analysis_enabled
+            && before_game.phase == GamePhase::Active
+            && game.phase == GamePhase::Active
+        {
+            spawn_riskgine_card_edit(
+                Arc::clone(&http),
+                Arc::clone(&state.analysis_queue),
+                sent_msg,
+                base_embed,
+                before_game,
+                game,
+                Arc::clone(&bundle.topology),
+                bundle.adjacency.clone(),
+                nation_id,
+                bot_name,
+                attempted_targets,
+            );
+        }
         if ended {
             return;
         }
