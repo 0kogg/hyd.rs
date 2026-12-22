@@ -222,21 +222,25 @@ pub fn render_game_png_with_campaign(
 mod tests {
     use super::*;
     use risk_core::{Game, LegacySave};
-    use risk_map::decode_rkm;
+    use risk_map::decode_any_map;
     use std::path::PathBuf;
 
     fn repo_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..")
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = dir
+            .ancestors()
+            .nth(2)
+            .expect("crates/risk-render must sit under workspace root.");
+        root.to_path_buf()
     }
 
     #[test]
     fn renders_europe_conquest_fixture_and_typography_spike() {
         let root = repo_root();
-        let rkm_bytes = std::fs::read(root.join("res/maps/europe.rkm")).expect("europe.rkm");
-        let rkm = decode_rkm(&rkm_bytes).expect("decode europe.rkm");
+        let rsm_bytes = std::fs::read(root.join("res/maps/europe.rsm")).expect("europe.rsm");
+        let rkm = decode_any_map(&rsm_bytes)
+            .expect("decode europe.rsm")
+            .to_rkm_map();
         let template = MapRenderTemplate::build(&rkm).expect("build template");
         assert_eq!(template.width, 2360);
         assert_eq!(template.height, 1480);
@@ -248,9 +252,8 @@ mod tests {
             std::fs::read(root.join("res/images/capital-mask.png")).expect("capital-mask.png");
         let mask = CapitalMask::from_png_bytes(&mask_bytes).expect("load mask");
 
-        let save_raw =
-            std::fs::read_to_string(root.join("src/test/resources/fixtures/conquest.json"))
-                .expect("conquest.json");
+        let save_raw = std::fs::read_to_string(root.join("tests/fixtures/conquest.json"))
+            .expect("conquest.json");
         let save: LegacySave = serde_json::from_str(&save_raw).expect("parse save");
         let game = Game::from_legacy_save(save).expect("game");
 
@@ -272,9 +275,6 @@ mod tests {
             .expect("decode rendered png")
             .into_rgba8();
         assert_eq!(decoded.width(), MAP_TARGET_WIDTH);
-        let preview_dir = root.join("heydan-rs/spike-out");
-        let _ = std::fs::create_dir_all(&preview_dir);
-        let _ = std::fs::write(preview_dir.join("classic-borders-europe.png"), &png);
 
         // Verify typography spike renders cleanly with label caching.
         let (sw, sh, s_rgba) = typo.render_typography_spike();
@@ -302,9 +302,7 @@ mod tests {
         assert_eq!(img.height(), 144);
 
         let root = repo_root();
-        let save_raw =
-            std::fs::read_to_string(root.join("src/test/resources/fixtures/conquest.json"))
-                .unwrap();
+        let save_raw = std::fs::read_to_string(root.join("tests/fixtures/conquest.json")).unwrap();
         let save: LegacySave = serde_json::from_str(&save_raw).unwrap();
         let mut game = Game::from_legacy_save(save).unwrap();
         game.feature_flags.push(risk_core::LegacyFeatureFlag {
@@ -323,15 +321,15 @@ mod tests {
     #[test]
     fn renders_campaign_icons_rails_and_unsupplied_hatch() {
         let root = repo_root();
-        let rkm_bytes = std::fs::read(root.join("res/maps/europe.rkm")).unwrap();
-        let rkm = decode_rkm(&rkm_bytes).unwrap();
+        let rsm_bytes = std::fs::read(root.join("res/maps/europe.rsm")).unwrap();
+        let rkm = decode_any_map(&rsm_bytes).unwrap().to_rkm_map();
         let template = MapRenderTemplate::build(&rkm).unwrap();
         let meta: RkmMetadata = serde_json::from_slice(
             &std::fs::read(root.join("res/maps/metadata/europe.json")).unwrap(),
         )
         .unwrap();
         let save: LegacySave = serde_json::from_slice(
-            &std::fs::read(root.join("src/test/resources/fixtures/conquest.json")).unwrap(),
+            &std::fs::read(root.join("tests/fixtures/conquest.json")).unwrap(),
         )
         .unwrap();
         let mut game = Game::from_legacy_save(save).unwrap();
@@ -424,10 +422,9 @@ mod tests {
         unsupplied.insert("11F".to_owned());
 
         let mut typo = TypographyEngine::new(&root.join("res/font"));
-        let europe_rsm = risk_map::decode_rsm(
-            &std::fs::read(root.join("heydan-rs/res/maps/europe.rsm")).unwrap(),
-        )
-        .expect("decode europe.rsm");
+        let europe_rsm =
+            risk_map::decode_rsm(&std::fs::read(root.join("res/maps/europe.rsm")).unwrap())
+                .expect("decode europe.rsm");
         let biomes: HashMap<String, Biome> = europe_rsm
             .manifest
             .nodes
@@ -447,9 +444,6 @@ mod tests {
         .expect("render campaign");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(png.len() > 20_000);
-        let out_dir = root.join("heydan-rs/spike-out");
-        let _ = std::fs::create_dir_all(&out_dir);
-        let _ = std::fs::write(out_dir.join("campaign-europe.png"), &png);
 
         // Render a richer 4-nation Europe Campaign preview to visually verify Unciv/WorldBox borders + tints.
         let mut multi = Game::new(
@@ -583,16 +577,14 @@ mod tests {
             Some(&biomes),
         )
         .expect("render multi campaign");
-        let _ = std::fs::write(out_dir.join("campaign-borders-europe.png"), &multi_png);
+        assert!(multi_png.starts_with(b"\x89PNG\r\n\x1a\n"))
     }
 
     #[test]
     fn decodes_all_bundled_rsm_maps_with_real_biomes_and_renders_previews() {
         let root = repo_root();
-        let maps_dir = root.join("heydan-rs/res/maps");
-        let out_dir = root.join("heydan-rs/spike-out");
-        let _ = std::fs::create_dir_all(&out_dir);
-        let mut typo = TypographyEngine::new(&root.join("heydan-rs/res/font"));
+        let maps_dir = root.join("res/maps");
+        let mut typo = TypographyEngine::new(&root.join("res/font"));
         let mut count = 0usize;
 
         for entry in std::fs::read_dir(&maps_dir)
@@ -657,7 +649,7 @@ mod tests {
                     Some(&biomes),
                 )
                 .expect("render preview");
-                let _ = std::fs::write(out_dir.join(format!("biome-{stem}.png")), &png);
+                assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
             }
         }
         assert_eq!(count, 17, "expected all 17 bundled .rsm maps");
