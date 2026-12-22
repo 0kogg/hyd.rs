@@ -103,6 +103,24 @@ fn extract_replay(
         return out;
     };
 
+    // Data-quality filter: drop short rage-quit/kick games so Riskgine never learns from throws.
+    let claim_frames = replay
+        .frames
+        .iter()
+        .filter(|f| f.attempted_targets.is_some() || f.summary.contains("has claimed:"))
+        .count();
+    let ended_by_quit = replay.frames.last().is_some_and(|f| {
+        f.summary.contains("has left the game") || f.summary.contains("has been kicked")
+    });
+    if ended_by_quit && claim_frames < 6 {
+        return out;
+    }
+    let clean_human_boost = if !ended_by_quit && claim_frames >= 8 {
+        1.25f32
+    } else {
+        1.0f32
+    };
+
     for (frame_idx, frame) in replay.frames.iter().enumerate() {
         if excluded_turns.contains(&frame.turn) {
             continue;
@@ -116,15 +134,16 @@ fn extract_replay(
                 .filter(|&ni| board.territory_count(ni) > 0)
                 .count();
             if alive >= 2 && board.territory_count(winner_idx) > 0 {
+                let is_bot = frame.actor_id.starts_with("riskgine:");
                 out.positions.push(ReplaySample {
                     board: board.clone(),
                     winner_idx,
-                    source: if frame.actor_id.starts_with("riskgine:") {
+                    source: if is_bot {
                         Source::MixedBot
                     } else {
                         Source::Human
                     },
-                    importance: 1.0,
+                    importance: if is_bot { 0.8 } else { clean_human_boost },
                 });
             }
         }

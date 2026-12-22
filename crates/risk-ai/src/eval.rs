@@ -75,6 +75,41 @@ fn hardcoded_default_weights() -> EvalWeights {
     }
 }
 
+impl EvalWeights {
+    /// Derives mode-tuned weights from the active trained baseline (no schema breakage).
+    pub fn for_mode(mode: GameMode, campaign: bool) -> Self {
+        let mut w = Self::default();
+        match mode {
+            GameMode::Blitzkrieg => {
+                // Defense dice do nothing in Blitzkrieg; pocket cuts & expansion speed dominate.
+                w.supply_penalty *= 1.9;
+                w.growth_reach *= 1.35;
+                w.weak_enemy_bonus *= 1.4;
+                w.interior *= 0.55;
+                w.frontier *= 0.55;
+                w.capital_defense *= 0.45;
+            }
+            GameMode::Regicide => {
+                // Losing your capital is instant elimination.
+                w.capital_defense *= 2.6;
+                w.counter_threat *= 1.5;
+                w.chokepoint *= 1.35;
+            }
+            GameMode::Brawl => {
+                // 1-claim cap during expansion rewards compact defensible growth.
+                w.interior *= 1.25;
+                w.component_penalty *= 1.25;
+            }
+            GameMode::Conquest => {}
+        }
+        if campaign {
+            w.campaign_income *= 1.45;
+            w.supply_penalty *= 1.35;
+        }
+        w
+    }
+}
+
 impl Default for EvalWeights {
     fn default() -> Self {
         static ACTIVE: OnceLock<EvalWeights> = OnceLock::new();
@@ -346,6 +381,7 @@ fn nation_terms(
     let mut chokepoints = 0usize;
     let mut contested_tiles = 0usize;
     let mut enemy_edges = 0usize;
+    let mut bordering_enemy_mask = 0u64;
 
     for ti in 0..n_tiles {
         if board.owner[ti] != Some(nation_idx) {
@@ -365,6 +401,9 @@ fn nation_terms(
                     if !board.are_allied(nation_idx, o) {
                         enemy_nbs += 1;
                         enemy_edges += 1;
+                        if o < 64 {
+                            bordering_enemy_mask |= 1u64 << o;
+                        }
                         if enemy_border_seen.contains(nb) {
                             if !contested_seen.contains(nb) {
                                 contested_seen.set(nb);
@@ -469,6 +508,18 @@ fn nation_terms(
     let border_pressure_penalty =
         enemy_edges as f32 * weights.border_pressure * pm.border_efficiency;
 
+    // Multi-front dogpile awareness in 3p+ games: penalize overextending against many rivals
+    // when you are already leading in territory (encourages cleaner fronts & consolidation).
+    let bordering_enemies = bordering_enemy_mask.count_ones() as usize;
+    let dogpile_penalty = if alive_enemies >= 2 && bordering_enemies >= 2 && owned > max_enemy_tiles
+    {
+        let lead_frac =
+            ((owned_f - max_enemy_tiles as f32) / n_tiles.max(1) as f32).clamp(0.0, 0.5);
+        (bordering_enemies - 1) as f32 * (0.35 + lead_frac * 3.0) * pm.border_efficiency
+    } else {
+        0.0
+    };
+
     let linear = owned_f * weights.territory
         + claim_bonus
         + shape_bonus
@@ -482,7 +533,8 @@ fn nation_terms(
         - exposed_cap_penalty
         - supply_penalty
         - counter_threat
-        - border_pressure_penalty;
+        - border_pressure_penalty
+        - dogpile_penalty;
 
     let inv_owned = 1.0 / owned_f.max(1.0);
     let inv_tiles = 1.0 / n_tiles.max(1) as f32;
@@ -581,9 +633,10 @@ pub fn score_nation_core(
     )
 }
 
-/// Evaluates public board state for all nations using default tuned weights.
+/// Evaluates public board state for all nations using mode-specific tuned weights.
 pub fn evaluate_board(board: &FastBoard, game: &Game, adjacency: &AdjacencyTable) -> EvalResult {
-    evaluate_board_with_weights(board, game, adjacency, &EvalWeights::default())
+    let weights = EvalWeights::for_mode(board.mode, board.campaign_enabled);
+    evaluate_board_with_weights(board, game, adjacency, &weights)
 }
 
 /// Fast clone-free board-only evaluation for rollouts (no `Game` clone required).

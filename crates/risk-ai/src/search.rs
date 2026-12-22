@@ -483,6 +483,22 @@ pub(crate) fn tile_ev(
             value += (cut as f64 * weight).min(4.5);
         }
     }
+    // Exact 1-turn Blitzkrieg pocket-annexation bonus (spots real encirclement kills).
+    if board.mode == GameMode::Blitzkrieg && board.owner[nb].is_some() {
+        let annexed = board.blitzkrieg_pocket_gain(ni, nb);
+        if annexed > 0 {
+            value += (annexed as f64 * 1.45).min(12.0);
+        }
+    }
+    // Finishing-blow elimination bonus against a dying nation (snowballs Conquest/Regicide).
+    if let Some(def_idx) = board.owner[nb] {
+        let def_tiles = board.territory_count(def_idx);
+        if def_tiles == 1 {
+            value += 2.2;
+        } else if def_tiles == 2 {
+            value += 0.9;
+        }
+    }
     value * p_win
 }
 
@@ -577,7 +593,7 @@ pub fn analyze_transition_with_arc(
     );
     let actual_delta = (a_score - b_score) - reply_drop * 0.16;
 
-    let weights = EvalWeights::default();
+    let weights = EvalWeights::for_mode(before_board.mode, before_board.campaign_enabled);
     let best_ev = exact_expected_delta_for_targets(
         before,
         &before_board,
@@ -1175,10 +1191,10 @@ fn enemy_best_response_loss_keyed(
         return 0.0;
     };
     let unsup = after_board.unsupplied_tiles(after, adjacency);
-    let weights = EvalWeights::default();
-    // Warm the shared TT with the actor's base score.
-    let _ = cached_nation_score(after_board, &weights, actor_ni, tt);
-    let mut scratch = SearchScratch::new(after_board);
+    let weights = EvalWeights::for_mode(after_board.mode, after_board.campaign_enabled);
+    let actor_base = cached_nation_score(after_board, &weights, actor_ni, tt);
+    let mut work = after_board.clone();
+    let mut undo_stack: Vec<(usize, Option<usize>, bool)> = Vec::with_capacity(24);
 
     let mut worst_drop = 0.0f32;
 
@@ -1192,42 +1208,58 @@ fn enemy_best_response_loss_keyed(
         {
             continue;
         }
-        // Model the enemy's real legal claim allowance instead of a hardcoded 3-4 cap.
         let enemy_limit = after.allowed_claim_amount(enemy_id, adjacency) as usize;
         if enemy_limit == 0 {
             continue;
         }
-        let enemy_plan = recommend_move_with_board_and_deadline(
+        // Inspect the enemy's top 2 candidate plans to catch sneaky counter-attacks & capital snipes.
+        let enemy_plans = recommend_move_beam_all_with_deadline(
             after,
             after_board,
             enemy_id,
             enemy_limit,
             &unsup,
+            2,
             deadline,
         );
-        let hits_actor: Vec<usize> = enemy_plan
-            .iter()
-            .filter_map(|tid| after_board.id_to_idx().get(tid).copied())
-            .filter(|&ti| after_board.owner[ti] == Some(actor_ni))
-            .collect();
-        if hits_actor.is_empty() {
-            continue;
-        }
-        // Joint adaptive Expectimax over the enemy's actual reply targets against `actor_ni`.
-        let actor_delta = expected_delta_for_indices_with_scratch(
-            Some(after),
-            after_board,
-            actor_ni,
-            &hits_actor,
-            &unsup,
-            &weights,
-            tt,
-            EXACT_ADAPTIVE_SAMPLES,
-            &mut scratch,
-        );
-        let drop = (-actor_delta).max(0.0);
-        if drop > worst_drop {
-            worst_drop = drop;
+        for enemy_plan in enemy_plans {
+            let hits_actor: Vec<(usize, f64)> = enemy_plan
+                .iter()
+                .filter_map(|tid| after_board.id_to_idx().get(tid).copied())
+                .filter(|&ti| after_board.owner[ti] == Some(actor_ni))
+                .filter_map(|ti| {
+                    let p = after_board.attack_win_prob_with_game(after, ei, ti, &unsup);
+                    (p > 0.0).then_some((ti, p))
+                })
+                .collect();
+            if hits_actor.is_empty() {
+                continue;
+            }
+            // Joint 2^m Expectimax where the **enemy `ei`** captures `hits_actor` and we
+            // measure the resulting score drop from **`actor_ni`'s** perspective.
+            let m = hits_actor.len().min(4);
+            let mut exp_drop = 0.0f64;
+            for mask in 1usize..(1usize << m) {
+                let mut bprob = 1.0f64;
+                for (bit, &(_, p)) in hits_actor.iter().take(m).enumerate() {
+                    bprob *= if (mask >> bit) & 1 == 1 { p } else { 1.0 - p };
+                }
+                if bprob < 1e-9 {
+                    continue;
+                }
+                let mark = undo_stack.len();
+                for (bit, &(ti, _)) in hits_actor.iter().take(m).enumerate() {
+                    if (mask >> bit) & 1 == 1 {
+                        work.apply_capture_with_rules(ti, ei, &mut undo_stack);
+                    }
+                }
+                let after_s = cached_nation_score(&work, &weights, actor_ni, tt);
+                exp_drop += bprob * (actor_base - after_s).max(0.0) as f64;
+                work.rollback_to(&mut undo_stack, mark);
+            }
+            if (exp_drop as f32) > worst_drop {
+                worst_drop = exp_drop as f32;
+            }
         }
     }
     worst_drop

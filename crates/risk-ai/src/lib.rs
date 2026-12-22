@@ -659,4 +659,74 @@ mod tests {
         assert!(!mcts.best_targets.is_empty());
         assert!(mcts.expected_score.is_finite());
     }
+
+    #[test]
+    fn v8_mode_weights_blitzkrieg_pocket_and_enemy_reply() {
+        // 1. Mode-specific weights diverge properly.
+        let w_blitz = EvalWeights::for_mode(GameMode::Blitzkrieg, false);
+        let w_regi = EvalWeights::for_mode(GameMode::Regicide, false);
+        let w_camp = EvalWeights::for_mode(GameMode::Conquest, true);
+        assert!(w_blitz.supply_penalty > w_regi.supply_penalty);
+        assert!(w_regi.capital_defense > w_blitz.capital_defense);
+        assert!(w_camp.campaign_income > EvalWeights::default().campaign_income);
+
+        // 2. Blitzkrieg pocket annexation + enemy reply loss (> 0.0 when exposed!).
+        let vertices = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|id| Territory {
+                id: id.to_owned(),
+                nuclei: vec![],
+            })
+            .collect();
+        let edges = [("A", "B"), ("B", "C"), ("C", "D")]
+            .into_iter()
+            .map(|(a, b)| Border {
+                from: a.to_owned(),
+                to: b.to_owned(),
+            })
+            .collect();
+        let adj = AdjacencyTable::from_map(&RkmMap {
+            codename: "v8-blitz".to_owned(),
+            display_name: "V8 Blitz".to_owned(),
+            author: "test".to_owned(),
+            vertices,
+            edges,
+            base_layer_png: vec![],
+            text_layer_png: None,
+            checksum: [0; 64],
+        });
+        let mut game = Game::new(
+            "g-v8",
+            GameMode::Blitzkrieg,
+            GameConstants::default(),
+            risk_core::palette_preset(None),
+            vec![],
+        )
+        .unwrap();
+        let pal = game.palette.clone();
+        game.map_codename = "v8-blitz".to_owned();
+        game.add_player("p1", "Alice").unwrap();
+        game.create_nation(&pal.sorted_color_set[0], "p1").unwrap();
+        game.add_player("p2", "Bob").unwrap();
+        game.create_nation(&pal.sorted_color_set[1], "p2").unwrap();
+        let n1 = game.nations[0].identifier.id.clone();
+        let n2 = game.nations[1].identifier.id.clone();
+        game.claims = vec![
+            claim(&n1, "A", TerritoryType::Capital),
+            claim(&n2, "B", TerritoryType::Plain),
+            claim(&n2, "C", TerritoryType::Plain),
+            claim(&n2, "D", TerritoryType::Capital),
+        ];
+        game.phase = GamePhase::Active;
+
+        let fb = FastBoard::from_game(&game, &adj);
+        let idx_c = fb.id_to_idx()["C"];
+        assert_eq!(fb.blitzkrieg_pocket_gain(0, idx_c), 1);
+
+        // Enemy best-response loss MUST be > 0.0 when Alice has an exposed tile Bob can take.
+        let topo = FastTopology::from_adjacency(&adj);
+        let mut legacy_tt = std::collections::HashMap::new();
+        let drop = enemy_best_response_loss(&game, &fb, &topo, &adj, &n1, &mut legacy_tt);
+        assert!(drop > 0.0, "expected positive enemy reply drop, got {drop}");
+    }
 }

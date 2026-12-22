@@ -906,6 +906,70 @@ impl FastBoard {
         owned_other.saturating_sub(reached)
     }
 
+    /// Estimates how many enemy tiles would be immediately **annexed by `attacker_idx`**
+    /// (cut off from defender's capital with `attacker_idx` holding majority borders)
+    /// under `GameMode::Blitzkrieg` if `target_idx` is captured.
+    pub fn blitzkrieg_pocket_gain(&self, attacker_idx: usize, target_idx: usize) -> usize {
+        let Some(defender_idx) = self.owner[target_idx] else {
+            return 0;
+        };
+        if defender_idx == attacker_idx || self.is_capital[target_idx] {
+            return 0;
+        }
+        let n = self.num_tiles();
+        let mut visited = Bitset::new(n);
+        let mut queue = VecDeque::new();
+        for ti in 0..n {
+            if ti != target_idx && self.owner[ti] == Some(defender_idx) && self.is_capital[ti] {
+                visited.set(ti);
+                queue.push_back(ti);
+            }
+        }
+        if queue.is_empty() {
+            return 0;
+        }
+        while let Some(cur) = queue.pop_front() {
+            for &nb in self.adj(cur) {
+                if nb != target_idx && self.owner[nb] == Some(defender_idx) && !visited.contains(nb)
+                {
+                    visited.set(nb);
+                    queue.push_back(nb);
+                }
+            }
+        }
+        let mut annexed = 0usize;
+        for ti in 0..n {
+            if ti == target_idx || self.owner[ti] != Some(defender_idx) || visited.contains(ti) {
+                continue;
+            }
+            // Count border control around this cut-off tile (treating `target_idx` as attacker's).
+            let mut atk_borders = 0usize;
+            let mut max_other = 0usize;
+            let mut other_counts = [0u8; 16];
+            for &nb in self.adj(ti) {
+                let eff_owner = if nb == target_idx {
+                    Some(attacker_idx)
+                } else {
+                    self.owner[nb]
+                };
+                match eff_owner {
+                    Some(o) if o == attacker_idx => atk_borders += 1,
+                    Some(o) if o != defender_idx && o < other_counts.len() => {
+                        other_counts[o] += 1;
+                        if other_counts[o] as usize > max_other {
+                            max_other = other_counts[o] as usize;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if atk_borders > max_other {
+                annexed += 1;
+            }
+        }
+        annexed
+    }
+
     pub fn compute_zobrist(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for (ti, &o) in self.owner.iter().enumerate() {

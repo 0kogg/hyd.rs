@@ -96,6 +96,150 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("bench");
 
+    if mode == "benchmark" {
+        let games_per_map = args
+            .get(1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(6);
+        let maps = ["malta", "ireland", "antarctica", "four-nations", "europe"];
+        let t0 = Instant::now();
+        let mut total_brier = 0.0f64;
+        let mut total_logloss = 0.0f64;
+        let mut total_snaps = 0usize;
+        let mut rng_state = 0xBADC_0FFE_E123_4567u64;
+        for map_name in maps {
+            let map_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("res/maps")
+                .join(format!("{map_name}.rsm"));
+            let Ok(bytes) = std::fs::read(&map_path) else {
+                continue;
+            };
+            let Ok(risk_map::AnyMap::Rsm(rsm)) = risk_map::decode_any_map(&bytes) else {
+                continue;
+            };
+            let adj = risk_map::AdjacencyTable::from_map(&rsm.to_rkm_map());
+            let topo = Arc::new(FastTopology::from_adjacency(&adj));
+            let all_tids = topo.ids.clone();
+            let mut m_brier = 0.0f64;
+            let mut m_ll = 0.0f64;
+            let mut m_snaps = 0usize;
+            for g_idx in 0..games_per_map {
+                let gm = if g_idx % 2 == 0 {
+                    GameMode::Blitzkrieg
+                } else {
+                    GameMode::Conquest
+                };
+                let mut game = Game::new(
+                    "bm",
+                    gm,
+                    GameConstants {
+                        initial_claim_amount: 3,
+                        ..Default::default()
+                    },
+                    palette_preset(None),
+                    vec![],
+                )
+                .unwrap();
+                game.map_codename = map_name.to_owned();
+                let pal = game.palette.clone();
+                let players = 4usize;
+                let mut nids = Vec::with_capacity(players);
+                for (p, color) in pal.sorted_color_set.iter().enumerate().take(players) {
+                    let pid = format!("p{p}");
+                    game.add_player(pid.clone(), format!("Bot-{p}")).unwrap();
+                    nids.push(game.create_nation(color, &pid).unwrap().identifier.id);
+                }
+                let mut used = std::collections::HashSet::new();
+                for nid in &nids {
+                    for _ in 0..64 {
+                        rng_state = splitmix64(rng_state);
+                        let idx = (rng_state as usize) % all_tids.len();
+                        if used.insert(idx) {
+                            game.claims.push(LegacyClaim {
+                                identifier: StringId::new(nid.clone()),
+                                territory: LegacyClaimedTerritory {
+                                    identity: LegacyTerritoryIdentity {
+                                        raw_value: all_tids[idx].clone(),
+                                    },
+                                    territory_type: TerritoryType::Capital,
+                                },
+                            });
+                            break;
+                        }
+                    }
+                }
+                game.phase = GamePhase::Active;
+                let mut snaps = Vec::new();
+                for turn in 0..(players * 8) {
+                    let actor = &nids[(turn + g_idx) % players];
+                    let limit = game.allowed_claim_amount(actor, &adj).min(4) as usize;
+                    if limit == 0 {
+                        continue;
+                    }
+                    let targets = recommend_move(&game, &adj, actor, limit);
+                    for tid in targets {
+                        game.claims
+                            .retain(|c| c.territory.identity.raw_value != tid);
+                        game.claims.push(LegacyClaim {
+                            identifier: StringId::new(actor.clone()),
+                            territory: LegacyClaimedTerritory {
+                                identity: LegacyTerritoryIdentity { raw_value: tid },
+                                territory_type: TerritoryType::Plain,
+                            },
+                        });
+                    }
+                    if gm == GameMode::Blitzkrieg {
+                        let _ = game.resolve_blitzkrieg_pockets(actor, &adj);
+                    }
+                    if turn >= players && turn % players == 0 {
+                        let fb = FastBoard::from_game_with_arc(&game, Arc::clone(&topo));
+                        snaps.push(evaluate_board(&fb, &game, &adj).win_probs);
+                    }
+                }
+                let winner_idx = (0..players)
+                    .max_by_key(|&p| {
+                        game.claims
+                            .iter()
+                            .filter(|c| c.identifier.id == nids[p])
+                            .count()
+                    })
+                    .unwrap_or(0);
+                for probs in snaps {
+                    let mut sq = 0.0f64;
+                    for (pi, &wp) in probs.iter().enumerate() {
+                        let y = if pi == winner_idx { 1.0 } else { 0.0 };
+                        let pf = (wp as f64).clamp(1e-6, 1.0 - 1e-6);
+                        sq += (pf - y) * (pf - y);
+                    }
+                    m_brier += sq;
+                    m_ll += -(probs[winner_idx] as f64).clamp(1e-6, 1.0).ln();
+                    m_snaps += 1;
+                }
+            }
+            if m_snaps > 0 {
+                println!(
+                    "  {map_name:14} ({m_snaps:3} snaps): Brier={:.4}  LogLoss={:.4}",
+                    m_brier / m_snaps as f64,
+                    m_ll / m_snaps as f64
+                );
+                total_brier += m_brier;
+                total_logloss += m_ll;
+                total_snaps += m_snaps;
+            }
+        }
+        if total_snaps > 0 {
+            println!(
+                "Riskgine v8 multi-map benchmark ({total_snaps} snaps in {:.2}s): Brier={:.4}  LogLoss={:.4}",
+                t0.elapsed().as_secs_f64(),
+                total_brier / total_snaps as f64,
+                total_logloss / total_snaps as f64
+            );
+        }
+        return;
+    }
+
     if mode == "train" {
         let mut data_root: Option<std::path::PathBuf> = None;
         let mut apply = false;

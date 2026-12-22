@@ -156,8 +156,8 @@ impl TreeNode {
     }
 }
 
-const MAX_TREE_DEPTH: u8 = 3;
-const MAX_TREE_NODES: usize = 1024;
+const MAX_TREE_DEPTH: u8 = 5;
+const MAX_TREE_NODES: usize = 2048;
 
 /// True exact small-endgame Expectimax solver: when `<= 6` legal frontier tiles exist,
 /// enumerates every subset of size `limit.min(f)` and evaluates exact probability-weighted
@@ -174,7 +174,7 @@ pub fn solve_endgame_if_small(
     if frontier.is_empty() || frontier.len() > 6 {
         return None;
     }
-    let weights = EvalWeights::default();
+    let weights = EvalWeights::for_mode(board.mode, board.campaign_enabled);
     let f = frontier.len();
     let take_k = limit.min(f);
     let mut best_ev = f32::NEG_INFINITY;
@@ -382,7 +382,7 @@ pub fn search_best_move_mcts_with_arc_and_workspace(
         })
         .collect();
 
-    let weights = EvalWeights::default();
+    let weights = EvalWeights::for_mode(root_board.mode, root_board.campaign_enabled);
     let num_nations = root_board.nation_ids.len().max(1);
     let tt_limit = cfg.tt_entries.clamp(256, 16_384);
     let base_scores: Vec<f32> = (0..num_nations)
