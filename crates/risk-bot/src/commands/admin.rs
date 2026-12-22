@@ -213,21 +213,12 @@ pub async fn kick(
     );
     annotate_turn_spec_handles(&mut spec, &game, ctx.cache());
     let mention = turn_mention_for(ctx.data(), &gid, &spec, ended);
-    let mut attachment = None;
-    if bundle.is_some() {
-        let png = ctx.data().service.render_game(game).await?;
-        let filename = spec
-            .image_filename
-            .clone()
-            .unwrap_or_else(|| "map.png".to_owned());
-        attachment = Some(serenity::CreateAttachment::bytes((*png).clone(), filename));
-    }
     let _ = send_public_followup_with_components(
         ctx,
         Some("You have kicked a player from the game."),
         mention,
         turn_spec_to_embed(&spec),
-        attachment,
+        None,
         final_components,
     )
     .await?;
@@ -245,7 +236,6 @@ pub async fn end(ctx: Context<'_>) -> Result<(), BotError> {
     let (gid, cid) = guild_and_channel(ctx)?;
     let lock = ctx.data().service.game_lock(&gid, &cid);
     let _guard = lock.lock().await;
-    let existing_game = ctx.data().service.load_game(&gid, &cid)?;
     if ctx.data().service.delete_game(&gid, &cid).await? {
         let _ = std::fs::remove_file(ctx.data().service.paths.auto_ping_file(&gid, &cid));
         let mut desc = "The game has been ended.".to_owned();
@@ -258,23 +248,15 @@ pub async fn end(ctx: Context<'_>) -> Result<(), BotError> {
             ));
             final_components = crate::commands::replays::victory_buttons(&gid, &rid);
         }
-        let mut embed = serenity::CreateEmbed::new()
-            .color(DEFAULT_BORDER_RGB)
-            .title("Game Ended")
-            .description(desc);
-        let mut attachment = None;
-        if let Some(game) = existing_game.filter(|g| !g.map_codename.is_empty()) {
-            if let Ok(png) = ctx.data().service.render_game(game).await {
-                embed = embed.image("attachment://map.png");
-                attachment = Some(serenity::CreateAttachment::bytes((*png).clone(), "map.png"));
-            }
-        }
         let _ = send_public_followup_with_components(
             ctx,
             Some("You have ended the game."),
             None,
-            embed,
-            attachment,
+            serenity::CreateEmbed::new()
+                .color(DEFAULT_BORDER_RGB)
+                .title("Game Ended")
+                .description(desc),
+            None,
             final_components,
         )
         .await?;
