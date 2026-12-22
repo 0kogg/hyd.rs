@@ -249,6 +249,7 @@ pub async fn claim(
         if let Some(msg) = sent_msg {
             spawn_riskgine_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
+                std::sync::Arc::clone(&ctx.data().analysis_queue),
                 msg,
                 base_embed,
                 before_game,

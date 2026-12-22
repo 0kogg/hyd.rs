@@ -377,10 +377,11 @@ pub fn build_riskgine_embed(analysis: &risk_ai::MoveAnalysis) -> serenity::Creat
 }
 
 /// Runs Riskgine evaluation in the background for `/claim` turns (with exact attempted targets
-/// so decision EV and dice luck are separated cleanly).
+/// so decision EV and dice luck are separated cleanly), throttled via `AnalysisQueue`.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_riskgine_card_edit(
     http: std::sync::Arc<serenity::Http>,
+    queue: std::sync::Arc<crate::state::AnalysisQueue>,
     mut msg: serenity::Message,
     base_embed: serenity::CreateEmbed,
     before_game: risk_core::Game,
@@ -391,8 +392,15 @@ pub fn spawn_riskgine_card_edit(
     actor_label: String,
     attempted_targets: Option<Vec<String>>,
 ) {
+    let Some(ticket) = queue.try_reserve() else {
+        tracing::debug!("Skipping realtime Riskgine edit: analysis queue saturated");
+        return;
+    };
     tokio::spawn(async move {
-        let Ok(analysis) = tokio::task::spawn_blocking(move || {
+        let Some(permit) = ticket.acquire().await else {
+            return;
+        };
+        let res = tokio::task::spawn_blocking(move || {
             risk_ai::analyze_transition_with_arc(
                 &before_game,
                 &after_game,
@@ -403,8 +411,10 @@ pub fn spawn_riskgine_card_edit(
                 attempted_targets.as_deref(),
             )
         })
-        .await
-        else {
+        .await;
+        // Release CPU permit before the Discord REST edit.
+        drop(permit);
+        let Ok(analysis) = res else {
             return;
         };
         let riskgine_embed = build_riskgine_embed(&analysis);
@@ -425,6 +435,7 @@ pub fn spawn_riskgine_card_edit(
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_riskgine_campaign_card_edit(
     http: std::sync::Arc<serenity::Http>,
+    queue: std::sync::Arc<crate::state::AnalysisQueue>,
     mut msg: serenity::Message,
     base_embed: serenity::CreateEmbed,
     before_game: risk_core::Game,
@@ -434,8 +445,15 @@ pub fn spawn_riskgine_campaign_card_edit(
     nation_id: String,
     actor_label: String,
 ) {
+    let Some(ticket) = queue.try_reserve() else {
+        tracing::debug!("Skipping Campaign Riskgine edit: analysis queue saturated");
+        return;
+    };
     tokio::spawn(async move {
-        let Ok(analysis) = tokio::task::spawn_blocking(move || {
+        let Some(permit) = ticket.acquire().await else {
+            return;
+        };
+        let res = tokio::task::spawn_blocking(move || {
             risk_ai::analyze_campaign_action_with_arc(
                 &before_game,
                 &after_game,
@@ -445,8 +463,10 @@ pub fn spawn_riskgine_campaign_card_edit(
                 &actor_label,
             )
         })
-        .await
-        else {
+        .await;
+        // Release CPU permit before the Discord REST edit.
+        drop(permit);
+        let Ok(analysis) = res else {
             return;
         };
         let riskgine_embed = build_riskgine_embed(&analysis);

@@ -732,6 +732,7 @@ pub async fn build(
         if let Some(msg) = sent_msg {
             spawn_riskgine_campaign_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
+                std::sync::Arc::clone(&ctx.data().analysis_queue),
                 msg,
                 base_embed,
                 before_game,
@@ -902,6 +903,7 @@ pub async fn strike(
         if let Some(msg) = sent_msg {
             spawn_riskgine_campaign_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
+                std::sync::Arc::clone(&ctx.data().analysis_queue),
                 msg,
                 base_embed,
                 before_game,
@@ -1045,6 +1047,7 @@ pub async fn research(
         if let Some(msg) = sent_msg {
             spawn_riskgine_campaign_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
+                std::sync::Arc::clone(&ctx.data().analysis_queue),
                 msg,
                 base_embed,
                 before_game,
@@ -1235,6 +1238,7 @@ pub async fn nuke(
         if let Some(msg) = sent_msg {
             spawn_riskgine_campaign_card_edit(
                 std::sync::Arc::clone(&ctx.serenity_context().http),
+                std::sync::Arc::clone(&ctx.data().analysis_queue),
                 msg,
                 base_embed,
                 before_game,

@@ -67,25 +67,67 @@ pub enum TurnOrderChoice {
     Random,
 }
 
+fn feature_autocomplete_choices(partial: &str) -> Vec<(String, String)> {
+    const BASE: &[(&str, &str)] = &[
+        ("Alliances", "alliances"),
+        ("Campaign", "campaign"),
+        ("Analysis (Beta, Experimental)", "analysis"),
+        ("All", "all"),
+        ("Random", "random"),
+    ];
+    let (prefix_tokens, current_raw) = match partial.rfind(',') {
+        Some(idx) => {
+            let before = partial[..idx]
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            (before, partial[idx + 1..].trim())
+        }
+        None => (Vec::new(), partial.trim()),
+    };
+
+    // If `all` or `random` was already chosen, don't suggest extra conflicting items.
+    if prefix_tokens.iter().any(|t| t == "all" || t == "random") {
+        return Vec::new();
+    }
+
+    let token = current_raw.to_ascii_lowercase();
+    let prefix_str = if prefix_tokens.is_empty() {
+        String::new()
+    } else {
+        format!("{}, ", prefix_tokens.join(", "))
+    };
+
+    BASE.iter()
+        .copied()
+        .filter(|(_, val)| {
+            // Hide `all`/`random` once a specific feature is already listed, and skip duplicates.
+            if !prefix_tokens.is_empty() && (*val == "all" || *val == "random") {
+                return false;
+            }
+            !prefix_tokens.iter().any(|t| t == val)
+        })
+        .filter(|(label, val)| {
+            token.is_empty() || label.to_ascii_lowercase().contains(&token) || val.contains(&token)
+        })
+        .map(|(label, val)| {
+            let display = if prefix_str.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{prefix_str}{label}")
+            };
+            (display, format!("{prefix_str}{val}"))
+        })
+        .collect()
+}
+
 async fn autocomplete_features<'a>(
     _ctx: Context<'a>,
     partial: &'a str,
 ) -> Vec<serenity::AutocompleteChoice> {
-    let p = partial.to_ascii_lowercase();
-    let choices = [
-        ("Alliances", "alliances"),
-        ("Campaign", "campaign"),
-        ("Analysis (Beta, Experimental)", "analysis"),
-        ("Alliances + Campaign", "alliances,campaign"),
-        ("Campaign + Analysis (Beta)", "campaign,analysis"),
-        ("All", "all"),
-        ("Random", "random"),
-    ];
-    choices
+    feature_autocomplete_choices(partial)
         .into_iter()
-        .filter(|(label, val)| {
-            p.is_empty() || label.to_ascii_lowercase().contains(&p) || val.contains(&p)
-        })
         .map(|(label, val)| serenity::AutocompleteChoice::new(label, val))
         .collect()
 }
@@ -116,7 +158,7 @@ pub async fn create(
     #[description = "Game mode"] mode: CreateModeChoice,
     #[description = "Color palette preset"] palette: Option<PaletteChoice>,
     #[description = "Custom palette JSON file"] file: Option<serenity::Attachment>,
-    #[description = "Optional features (alliances, campaign, all, random)"]
+    #[description = "Comma-separated features (e.g. alliances, campaign, analysis)"]
     #[autocomplete = "autocomplete_features"]
     features: Option<String>,
 ) -> Result<(), BotError> {
@@ -579,4 +621,33 @@ pub async fn start(
         .await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_autocomplete_supports_commas_and_dedups() {
+        let base = feature_autocomplete_choices("");
+        assert_eq!(base.len(), 5);
+        assert!(base.iter().any(|(_, v)| v == "analysis"));
+
+        let after_comma = feature_autocomplete_choices("Analysis, Alliance");
+        assert_eq!(
+            after_comma,
+            vec![(
+                "analysis, Alliances".to_owned(),
+                "analysis, alliances".to_owned()
+            )]
+        );
+
+        let next = feature_autocomplete_choices("analysis, ");
+        assert_eq!(next.len(), 2);
+        assert!(next.iter().any(|(_, v)| v == "analysis, alliances"));
+        assert!(next.iter().any(|(_, v)| v == "analysis, campaign"));
+
+        assert!(feature_autocomplete_choices("all, ").is_empty());
+        assert!(feature_autocomplete_choices("random, ").is_empty());
+    }
 }

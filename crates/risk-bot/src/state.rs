@@ -1,11 +1,105 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use poise::serenity_prelude as serenity;
 use risk_service::GameService;
 use risk_storage::{AuthConfig, LocalizationBundles, NameStyleConfig};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+
+/// Maximum total Riskgine CPU jobs (active + waiting) before shedding new requests.
+const MAX_QUEUED_ANALYSIS_JOBS: usize = 16;
+
+/// Bounded FIFO gate for heavy Riskgine CPU tasks (`/claim`, Campaign cards, `/replay` Summary,
+/// and AI bot turns). Caps concurrent execution to protect dual-core hosts while keeping game
+/// turns non-blocking and releasing permits strictly before Discord REST calls.
+pub struct AnalysisQueue {
+    semaphore: Arc<Semaphore>,
+    in_flight: Arc<AtomicUsize>,
+    max_queued: usize,
+}
+
+impl AnalysisQueue {
+    pub fn auto() -> Self {
+        let active = (std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            / 2)
+        .clamp(1, 4);
+        Self::new(active, MAX_QUEUED_ANALYSIS_JOBS)
+    }
+
+    pub fn new(active_limit: usize, max_queued: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(active_limit.max(1))),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_queued: max_queued.max(active_limit.max(1)),
+        }
+    }
+
+    /// Reserves a slot in the bounded queue without blocking. Returns `None` if saturated.
+    pub fn try_reserve(&self) -> Option<AnalysisTicket> {
+        let mut current = self.in_flight.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max_queued {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(AnalysisTicket {
+                        semaphore: Arc::clone(&self.semaphore),
+                        in_flight: Arc::clone(&self.in_flight),
+                    });
+                }
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+
+/// Reserved slot waiting for a CPU permit. Decrements `in_flight` on drop even if cancelled.
+pub struct AnalysisTicket {
+    semaphore: Arc<Semaphore>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl AnalysisTicket {
+    /// Waits FIFO until an active CPU permit is available.
+    pub async fn acquire(self) -> Option<AnalysisPermit> {
+        let permit = Arc::clone(&self.semaphore).acquire_owned().await.ok()?;
+        let in_flight = Arc::clone(&self.in_flight);
+        // Transfer counter ownership to `AnalysisPermit` so `Drop` only runs once.
+        std::mem::forget(self);
+        Some(AnalysisPermit {
+            _permit: permit,
+            in_flight,
+        })
+    }
+}
+
+impl Drop for AnalysisTicket {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Held while running a single CPU-bound Riskgine job. Drop strictly before network `.await`.
+pub struct AnalysisPermit {
+    _permit: OwnedSemaphorePermit,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for AnalysisPermit {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub struct BotState {
     pub service: Arc<GameService>,
@@ -16,6 +110,8 @@ pub struct BotState {
     pub name_style_lock: AsyncMutex<()>,
     pub saved_name_style: RwLock<Option<NameStyleConfig>>,
     pub ping_paused: std::sync::atomic::AtomicBool,
+    /// Bounded FIFO queue throttling concurrent Riskgine CPU jobs.
+    pub analysis_queue: Arc<AnalysisQueue>,
     /// Local-only RAC profile (cached under res/config/riskgine/calibration.json).
     pub calibration: RwLock<risk_ai::CalibrationProfile>,
     pub upstream_invite_default: String,
@@ -59,6 +155,7 @@ impl BotState {
             name_style_lock: AsyncMutex::new(()),
             saved_name_style: RwLock::new(saved_name_style),
             ping_paused: std::sync::atomic::AtomicBool::new(false),
+            analysis_queue: Arc::new(AnalysisQueue::auto()),
             calibration: RwLock::new(calibration),
             upstream_invite_default,
             uptime_kuma_url,
@@ -125,4 +222,23 @@ pub fn make_success_embed(cmd_name: &str, msg: &str) -> serenity::CreateEmbed {
         .color(risk_service::SUCCESS_EMBED_RGB)
         .title(format!("/{cmd_name}"))
         .description(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn analysis_queue_caps_and_releases_cleanly() {
+        let q = AnalysisQueue::new(1, 2);
+        let t1 = q.try_reserve().expect("slot 1");
+        let t2 = q.try_reserve().expect("slot 2");
+        assert!(q.try_reserve().is_none(), "queue should cap at 2");
+        let p1 = t1.acquire().await.expect("permit 1");
+        drop(t2);
+        // Dropping cancelled ticket restores 1 slot even while p1 runs.
+        let t3 = q.try_reserve().expect("slot restored");
+        drop(p1);
+        let _p3 = t3.acquire().await.expect("permit 3");
+    }
 }

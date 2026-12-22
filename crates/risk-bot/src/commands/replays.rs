@@ -129,10 +129,19 @@ pub async fn build_summary_embed(
         .await
         .map_err(|e| format!("Failed to load map: {e}"))?;
 
+    let ticket = state
+        .analysis_queue
+        .try_reserve()
+        .ok_or_else(|| "Analysis queue is busy right now. Try again in a moment.".to_owned())?;
+    let permit = ticket
+        .acquire()
+        .await
+        .ok_or_else(|| "Analysis queue unavailable.".to_owned())?;
+
     let replay_clone = replay.clone();
     let topo = Arc::clone(&bundle.topology);
     let adjacency = bundle.adjacency.clone();
-    let stats = tokio::task::spawn_blocking(move || {
+    let stats_res = tokio::task::spawn_blocking(move || {
         let mut brilliant = 0usize;
         let mut best = 0usize;
         let mut good = 0usize;
@@ -258,8 +267,9 @@ pub async fn build_summary_embed(
             graph_png,
         ))
     })
-    .await
-    .map_err(|e| format!("Analysis worker failed: {e}"))??;
+    .await;
+    drop(permit);
+    let stats = stats_res.map_err(|e| format!("Analysis worker failed: {e}"))??;
 
     let (brilliant, best, good, inaccuracy, blunder, biggest_swing, stats_by_player, graph_png) =
         stats;

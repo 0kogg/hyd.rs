@@ -248,6 +248,10 @@ pub async fn advance_bot_turns(
             .read()
             .map(|c| c.clone())
             .unwrap_or_else(|_| risk_ai::calibrate_local());
+        let _ai_permit = match state.analysis_queue.try_reserve() {
+            Some(ticket) => ticket.acquire().await,
+            None => None,
+        };
         let (chosen, search) = tokio::task::spawn_blocking(move || {
             if is_hard {
                 let base_cfg = MctsConfig {
@@ -285,6 +289,7 @@ pub async fn advance_bot_turns(
         })
         .await
         .unwrap_or_default();
+        drop(_ai_permit);
 
         let lock = state.service.game_lock(gid, cid);
         let guard = lock.lock().await;
