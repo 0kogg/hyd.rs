@@ -612,7 +612,7 @@ mod tests {
                 "text_layer_png changed"
             );
             // Source checksum is synthetic (see to_rkm_map()); encode_rkm recomputes CKSM from bytes.
-            // coverage is not lost, decode_rkm(&redecoded) succeeding proves the CKSM verifies (lib.rs 331-336)
+            // coverage is not lost, decode_rkm(&reencoded) succeeding proves the CKSM verifies (lib.rs 331-336)
             assert_eq!(encode_rkm(&redecoded).expect("encode redecoded"), reencoded);
         }
     }

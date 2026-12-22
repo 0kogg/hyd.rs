@@ -31,7 +31,7 @@ fn main() {
     println!("=== heydan.rs Phase 2 Spike & Benchmark ===");
     println!("repo_root = {}", repo_root.display());
 
-    // 1. RKM decode benchmark (europe.rkm)
+    // 1. RSM decode benchmark (europe.rsm)
     let bytes = std::fs::read(repo_root.join("res/maps/europe.rsm")).expect("europe.rsm");
     let t0 = Instant::now();
     let rkm = decode_any_map(&bytes)
