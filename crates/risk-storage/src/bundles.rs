@@ -130,7 +130,7 @@ mod tests {
                 ],
             ),
             (
-                "id-ID",
+                "id",
                 &[
                     ("create.name", "buat"),
                     ("create.description", "Buat permainan baru."),
@@ -142,14 +142,14 @@ mod tests {
             loc.names,
             HashMap::from([
                 ("en-US".to_string(), "create".to_string()),
-                ("id-ID".to_string(), "buat".to_string()),
+                ("id".to_string(), "buat".to_string()),
             ])
         );
         assert_eq!(
             loc.descriptions,
             HashMap::from([
                 ("en-US".to_string(), "Creates a new game.".to_string()),
-                ("id-ID".to_string(), "Buat permainan baru.".to_string()),
+                ("id".to_string(), "Buat permainan baru.".to_string()),
             ])
         );
     }
@@ -168,13 +168,13 @@ mod tests {
                     ),
                 ],
             ),
-            ("id-ID", &[("ping.name", "ping")]),
+            ("id", &[("ping.name", "ping")]),
         ]);
         let loc = bundles.command_localizations("ping");
         assert!(loc.names.contains_key("en-US"));
-        assert!(loc.names.contains_key("id-ID"));
+        assert!(loc.names.contains_key("id"));
         assert!(loc.descriptions.contains_key("en-US"));
-        assert!(!loc.descriptions.contains_key("id-ID"));
+        assert!(!loc.descriptions.contains_key("id"));
     }
 
     /// Test that command_localizations returns an empty CommandLocalizations if called with a key that doesn't exist.
@@ -217,7 +217,7 @@ mod tests {
                 ],
             ),
             (
-                "id-ID",
+                "id",
                 &[
                     ("create.name", long_name.as_str()),
                     ("create.description", long_desc.as_str()),
@@ -228,8 +228,8 @@ mod tests {
         let loc = bundles.command_localizations("create");
         assert!(loc.names.contains_key("en-US"));
         assert!(loc.descriptions.contains_key("en-US"));
-        assert!(!loc.names.contains_key("id-ID"));
-        assert!(!loc.descriptions.contains_key("id-ID"));
+        assert!(!loc.names.contains_key("id"));
+        assert!(!loc.descriptions.contains_key("id"));
         assert!(!loc.names.contains_key("tr"));
         assert!(!loc.descriptions.contains_key("tr"));
     }

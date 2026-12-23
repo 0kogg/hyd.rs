@@ -663,16 +663,13 @@ mod tests {
         let mut commands = vec![commands::general::ping()];
         apply_command_localizations(&mut commands, &bundles);
         assert_eq!(
-            commands[0]
-                .name_localizations
-                .get("id-ID")
-                .map(String::as_str),
+            commands[0].name_localizations.get("id").map(String::as_str),
             Some("ping")
         );
         assert_eq!(
             commands[0]
                 .description_localizations
-                .get("id-ID")
+                .get("id")
                 .map(String::as_str),
             Some("Periksa apabila bot sedang online dan berfungsi dengan baik.")
         );
