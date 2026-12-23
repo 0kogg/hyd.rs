@@ -12,11 +12,11 @@ use risk_render::TypographyEngine;
 use risk_service::GameService;
 use risk_storage::{
     load_dotenv, migrate_from_java, read_json, write_json_atomic, AuthConfig, BotConfig, DataPaths,
-    MigrateOptions,
+    LocalizationBundles, MigrateOptions,
 };
 use tracing::{info, warn};
 
-use crate::state::BotState;
+use crate::state::{BotError, BotState};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -84,49 +84,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let framework_state = Arc::clone(&state);
     let register_on_startup = bot_cfg.register_commands_on_startup;
 
+    let mut commands = vec![
+        commands::general::ping(),
+        commands::general::help(),
+        commands::general::maps(),
+        commands::setup::create(),
+        commands::setup::join(),
+        commands::setup::map_select(),
+        commands::setup::start(),
+        commands::game::claim(),
+        commands::game::skip(),
+        commands::game::turn(),
+        commands::game::palette(),
+        commands::game::stats(),
+        commands::game::leave(),
+        commands::alliances::ally(),
+        commands::alliances::unally(),
+        commands::alliances::alliances(),
+        commands::alliances::give(),
+        commands::admin::kick(),
+        commands::admin::end(),
+        commands::admin::analysis(),
+        commands::admin::services(),
+        commands::admin::config(),
+        commands::admin::addmap(),
+        commands::admin::adjustmap(),
+        commands::admin::namestyle(),
+        commands::admin::train(),
+        commands::expert::expertrec(),
+        commands::expert::expertconsent(),
+        commands::expert::annotate(),
+        commands::admin::calibrate(),
+        commands::campaign::campaign(),
+        commands::campaign::build(),
+        commands::campaign::research(),
+        commands::campaign::strike(),
+        commands::campaign::nuke(),
+        commands::campaign::spy(),
+        commands::replays::replays(),
+        commands::replays::replay(),
+        commands::bot_ai::addbot(),
+    ];
+    apply_command_localizations(&mut commands, &state.locales);
+
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
-            commands: vec![
-                commands::general::ping(),
-                commands::general::help(),
-                commands::general::maps(),
-                commands::setup::create(),
-                commands::setup::join(),
-                commands::setup::map_select(),
-                commands::setup::start(),
-                commands::game::claim(),
-                commands::game::skip(),
-                commands::game::turn(),
-                commands::game::palette(),
-                commands::game::stats(),
-                commands::game::leave(),
-                commands::alliances::ally(),
-                commands::alliances::unally(),
-                commands::alliances::alliances(),
-                commands::alliances::give(),
-                commands::admin::kick(),
-                commands::admin::end(),
-                commands::admin::analysis(),
-                commands::admin::services(),
-                commands::admin::config(),
-                commands::admin::addmap(),
-                commands::admin::adjustmap(),
-                commands::admin::namestyle(),
-                commands::admin::train(),
-                commands::expert::expertrec(),
-                commands::expert::expertconsent(),
-                commands::expert::annotate(),
-                commands::admin::calibrate(),
-                commands::campaign::campaign(),
-                commands::campaign::build(),
-                commands::campaign::research(),
-                commands::campaign::strike(),
-                commands::campaign::nuke(),
-                commands::campaign::spy(),
-                commands::replays::replays(),
-                commands::replays::replay(),
-                commands::bot_ai::addbot(),
-            ],
+            commands,
             event_handler: |ctx, event, _framework, data| {
                 Box::pin(async move {
                     if let serenity::FullEvent::InteractionCreate {
@@ -626,4 +629,66 @@ fn run_pack_map(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send 
         encoded.len()
     );
     Ok(())
+}
+
+fn apply_command_localizations(
+    commands: &mut [poise::Command<Arc<BotState>, BotError>],
+    bundles: &LocalizationBundles,
+) {
+    for cmd in commands.iter_mut() {
+        let loc = bundles.command_localizations(&cmd.name);
+        cmd.name_localizations = loc.names;
+        cmd.description_localizations = loc.descriptions;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::PathBuf;
+
+    fn repo_root() -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = dir
+            .ancestors()
+            .nth(2)
+            .expect("crate risk-bot must be under workspace root.");
+        root.to_path_buf()
+    }
+
+    #[test]
+    fn apply_command_localizations_populates_ping_from_modules() {
+        let bundles = LocalizationBundles::load_from_dir(&repo_root().join("res/lang/command"));
+        let mut commands = vec![commands::general::ping()];
+        apply_command_localizations(&mut commands, &bundles);
+        assert_eq!(
+            commands[0].name_localizations.get("id").map(String::as_str),
+            Some("ping")
+        );
+        assert_eq!(
+            commands[0]
+                .description_localizations
+                .get("id")
+                .map(String::as_str),
+            Some("Periksa apabila bot sedang online dan berfungsi dengan baik.")
+        );
+        assert_eq!(
+            commands[0]
+                .description_localizations
+                .get("en-US")
+                .map(String::as_str),
+            Some("Check whether the bot is online and functional.")
+        );
+    }
+
+    #[test]
+    fn apply_command_localizations_leaves_unbundled_commands_untouched() {
+        let bundles = LocalizationBundles::load_from_dir(&repo_root().join("res/lang/command"));
+        let mut bot = vec![commands::bot_ai::addbot()];
+        apply_command_localizations(&mut bot, &bundles);
+        assert!(
+            bot[0].name_localizations.is_empty() && bot[0].description_localizations.is_empty()
+        );
+    }
 }

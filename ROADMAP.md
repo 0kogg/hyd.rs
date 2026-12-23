@@ -11,7 +11,7 @@ Tracks planned features and polish items after the core port, `.rsm`/`.rsp` form
 ## Completed Milestones
 
 - Core Rust port of `heydan.risk` (23 Java-parity commands + 3 `Campaign` commands).
-- Standalone repo with bundled `res/` assets (17 `.rsm` maps, 12 fonts, images, palettes, 3 locales).
+- Standalone repo with bundled `res/` assets (17 `.rsm` maps, 12 fonts, images, palettes, 4 locales).
 - Java-to-Rust migration CLI (`risk-bot --migrate`).
 - `.rsm` (Rusky Map) and `.rsp` (Rusky Palette) v1 codecs, auto-detection, and `--convert-map` / `--unpack-map` / `--pack-map`.
 - `Campaign (Beta, unfinished)` / **Twilight** update (supply BFS, 3/4-turn collapse, leave/kick cleanup, concentrated attacks with breakdown summary, biome defense cap, funds, manpower, civilians, non-bottlenecking ammo + `Ammo Camp`, settlements, factories, forts, airports, anti-air, `Command Post`, `Repair Depot`, `Research Center -> Lv3 Nuclear Silo`, `Spy Center` Lv1-Lv3, demolish/repair-all, 3-branch tech tree, `/spy` covert intel & sabotage, `/strike`, `/nuke` Bomber/Missile/Stealth Missile, research loss on lab hits, label-safe rails, classic & Campaign outer nation borders, `/campaign` Status/Guide/Tech views, procedural badged map icons).

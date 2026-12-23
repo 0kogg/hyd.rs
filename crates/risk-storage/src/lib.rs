@@ -10,7 +10,7 @@ pub mod replays;
 
 pub use atomic::{read_json, write_bytes_atomic, write_json_atomic, StorageError};
 pub use backup::{create_saves_backup, DEFAULT_RETENTION};
-pub use bundles::LocalizationBundles;
+pub use bundles::{CommandLocalizations, LocalizationBundles};
 pub use configs::{
     AuthConfig, AutomaticPingConfig, BotConfig, Interval, IntervalUnit, NameStyleConfig,
     PlayersColorEntry, PlayersColorFile, PlayersColorId, ServerConfig,
@@ -89,6 +89,15 @@ mod tests {
         assert_eq!(bundles.get("en-US", "create.name"), Some("create"));
         assert!(bundles.get("es-ES", "create.description").is_some());
         assert!(bundles.get("tr", "ping.description").is_some());
+        assert_eq!(bundles.get("id", "create.name"), Some("buat"));
+        assert_eq!(bundles.get("id", "end.name"), Some("akhiri"));
+        assert!(bundles.get("id", "ping.description").is_some());
+        for locale in bundles.locales() {
+            assert!(
+                ["en-US", "es-ES", "tr", "id"].contains(&locale),
+                "unsupported discord locale: {locale}"
+            );
+        }
     }
 
     #[test]
