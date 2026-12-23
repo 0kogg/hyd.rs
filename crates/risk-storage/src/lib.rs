@@ -10,7 +10,7 @@ pub mod replays;
 
 pub use atomic::{read_json, write_bytes_atomic, write_json_atomic, StorageError};
 pub use backup::{create_saves_backup, DEFAULT_RETENTION};
-pub use bundles::LocalizationBundles;
+pub use bundles::{CommandLocalizations, LocalizationBundles};
 pub use configs::{
     AuthConfig, AutomaticPingConfig, BotConfig, Interval, IntervalUnit, NameStyleConfig,
     PlayersColorEntry, PlayersColorFile, PlayersColorId, ServerConfig,
