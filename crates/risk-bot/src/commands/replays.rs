@@ -716,6 +716,17 @@ impl ReplayPayload {
         }
     }
 
+    /// Single-callback response payload for `UPDATE_MESSAGE` / ephemeral `CHANNEL_MESSAGE_WITH_SOURCE`.
+    fn into_response_message(self) -> serenity::CreateInteractionResponseMessage {
+        let mut message = serenity::CreateInteractionResponseMessage::new()
+            .embed(self.embed)
+            .components(self.components);
+        if let Some((bytes, filename)) = self.attachment {
+            message = message.add_file(serenity::CreateAttachment::bytes(bytes, filename));
+        }
+        message
+    }
+
     fn into_edit(self) -> serenity::EditInteractionResponse {
         // Always set attachments explicitly so switching views clears the previous image.
         let attachments = match self.attachment {
@@ -741,7 +752,69 @@ impl ReplayPayload {
     }
 }
 
-async fn deliver_replay_payload(
+fn analysis_cached(state: &BotState, gid: &str, replay_id: &str) -> bool {
+    load_replay(&state.service.paths, gid, replay_id)
+        .ok()
+        .is_some_and(|replay| read_analysis(state, &replay).is_some())
+}
+
+/// True when the clicked component lives on an ephemeral replay viewer rather than a public
+/// Victory embed, using both the message flags and the scrubber's distinctive button IDs.
+fn is_replay_viewer_source(ephemeral_flag: bool, components: &[serenity::ActionRow]) -> bool {
+    if ephemeral_flag {
+        return true;
+    }
+    // Scrubber buttons (`replay:turn:*`) only ever appear on the ephemeral replay viewer, so
+    // their presence identifies the viewer even if Discord omits message flags.
+    components.iter().any(|row| {
+        row.components.iter().any(|component| match component {
+            serenity::ActionRowComponent::Button(button) => match &button.data {
+                serenity::ButtonKind::NonLink { custom_id, .. } => {
+                    custom_id.starts_with("replay:turn:")
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    })
+}
+
+fn is_replay_viewer_message(interaction: &serenity::ComponentInteraction) -> bool {
+    is_replay_viewer_source(
+        interaction
+            .message
+            .flags
+            .is_some_and(|flags| flags.contains(serenity::MessageFlags::EPHEMERAL)),
+        &interaction.message.components,
+    )
+}
+
+async fn build_replay_payload(
+    state: &BotState,
+    gid: &str,
+    replay_id: &str,
+    action: ReplayAction,
+) -> ReplayPayload {
+    match action {
+        ReplayAction::Summary => match build_summary_embed(state, gid, replay_id).await {
+            Ok((embed, rows, graph_png)) => ReplayPayload::summary(embed, rows, graph_png),
+            Err(e) => ReplayPayload::error(&e),
+        },
+        ReplayAction::End => match build_turn_payload(state, gid, replay_id, None).await {
+            Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
+            Err(e) => ReplayPayload::error(&e),
+        },
+        ReplayAction::Turn(idx) => match build_turn_payload(state, gid, replay_id, Some(idx)).await
+        {
+            Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
+            Err(e) => ReplayPayload::error(&e),
+        },
+    }
+}
+
+/// Resolves a deferred component interaction even if the full payload edit fails, so Discord
+/// never leaves the user stuck on "thinking...".
+async fn deliver_deferred_payload(
     ctx: &serenity::Context,
     interaction: &serenity::ComponentInteraction,
     payload: ReplayPayload,
@@ -756,19 +829,38 @@ async fn deliver_replay_payload(
             tracing::warn!(
                 interaction_id,
                 %error,
-                "Failed to edit replay component response; sending ephemeral followup fallback"
+                "Failed to edit replay component response; clearing deferred state"
             );
+            let fallback = ReplayPayload {
+                embed: make_error_embed(
+                    "replay",
+                    "Could not render this replay view. Please try again.",
+                ),
+                components: payload.components.clone(),
+                attachment: None,
+            };
+            if let Err(fallback_error) = interaction
+                .edit_response(&ctx.http, fallback.into_edit())
+                .await
+            {
+                tracing::warn!(
+                    interaction_id,
+                    error = %fallback_error,
+                    "Minimal replay component edit failed; deleting deferred response"
+                );
+                let _ = interaction.delete_response(&ctx.http).await;
+            }
             interaction
                 .create_followup(&ctx.http, payload.into_followup())
                 .await
                 .map(|_| ())
-                .map_err(|fallback_error| {
+                .map_err(|followup_error| {
                     tracing::warn!(
                         interaction_id,
-                        error = %fallback_error,
+                        error = %followup_error,
                         "Replay component fallback followup failed"
                     );
-                    BotError::from(fallback_error)
+                    BotError::from(followup_error)
                 })
         }
     }
@@ -795,60 +887,89 @@ pub async fn handle_replay_component(
         return Ok(true);
     };
 
-    // Ephemeral viewer buttons update their source message in place (type 6 ACK). Buttons on a
-    // public Victory embed instead defer a new ephemeral response (type 5) so the public embed
-    // stays untouched.
-    let in_place = interaction
-        .message
-        .flags
-        .is_some_and(|f| f.contains(serenity::MessageFlags::EPHEMERAL));
-    let ack = if in_place {
-        interaction
-            .create_response(&ctx.http, serenity::CreateInteractionResponse::Acknowledge)
-            .await
-    } else {
-        interaction
-            .create_response(
-                &ctx.http,
-                serenity::CreateInteractionResponse::Defer(
-                    serenity::CreateInteractionResponseMessage::new().ephemeral(true),
-                ),
-            )
-            .await
+    // Scrubber/Start buttons only exist on the ephemeral viewer and must update it in place;
+    // the post-game Victory embed's Replay/Analysis buttons must open a new ephemeral response
+    // so the public embed stays untouched.
+    let in_place = match action {
+        ReplayAction::Turn(_) => true,
+        ReplayAction::End => false,
+        ReplayAction::Summary => is_replay_viewer_message(interaction),
     };
-    if let Err(error) = ack {
-        tracing::warn!(
-            interaction_id = interaction.id.get(),
-            in_place,
-            %error,
-            "Failed to acknowledge replay component interaction"
-        );
+
+    // Only a cold Riskgine analysis needs a deferred response. Fast views (including turn
+    // snapshots and cached summaries) answer with a single interaction callback, avoiding both
+    // stuck "thinking..." states and fragile @original PATCH edits.
+    let needs_defer =
+        matches!(action, ReplayAction::Summary) && !analysis_cached(state, gid, replay_id);
+    if needs_defer {
+        let ack = if in_place {
+            interaction
+                .create_response(&ctx.http, serenity::CreateInteractionResponse::Acknowledge)
+                .await
+        } else {
+            interaction
+                .create_response(
+                    &ctx.http,
+                    serenity::CreateInteractionResponse::Defer(
+                        serenity::CreateInteractionResponseMessage::new().ephemeral(true),
+                    ),
+                )
+                .await
+        };
+        if let Err(error) = ack {
+            tracing::warn!(
+                interaction_id = interaction.id.get(),
+                in_place,
+                %error,
+                "Failed to acknowledge replay component interaction"
+            );
+            return Ok(true);
+        }
+
+        let payload = build_replay_payload(state, gid, replay_id, action).await;
+        if in_place && payload.components.is_empty() {
+            // A transient failure should leave the current scrubber usable.
+            interaction
+                .create_followup(&ctx.http, payload.into_followup())
+                .await?;
+        } else {
+            deliver_deferred_payload(ctx, interaction, payload).await?;
+        }
         return Ok(true);
     }
 
-    let payload = match action {
-        ReplayAction::Summary => match build_summary_embed(state, gid, replay_id).await {
-            Ok((embed, rows, graph_png)) => ReplayPayload::summary(embed, rows, graph_png),
-            Err(e) => ReplayPayload::error(&e),
-        },
-        ReplayAction::End => match build_turn_payload(state, gid, replay_id, None).await {
-            Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
-            Err(e) => ReplayPayload::error(&e),
-        },
-        ReplayAction::Turn(idx) => {
-            match build_turn_payload(state, gid, replay_id, Some(idx)).await {
-                Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
-                Err(e) => ReplayPayload::error(&e),
-            }
-        }
-    };
+    let payload = build_replay_payload(state, gid, replay_id, action).await;
     if in_place && payload.components.is_empty() {
         // A transient render or analysis failure should leave the current scrubber usable.
         interaction
-            .create_followup(&ctx.http, payload.into_followup())
+            .create_response(
+                &ctx.http,
+                serenity::CreateInteractionResponse::Message(
+                    payload.into_response_message().ephemeral(true),
+                ),
+            )
             .await?;
     } else {
-        deliver_replay_payload(ctx, interaction, payload).await?;
+        let response = if in_place {
+            serenity::CreateInteractionResponse::UpdateMessage(
+                payload.clone().into_response_message(),
+            )
+        } else {
+            serenity::CreateInteractionResponse::Message(
+                payload.clone().into_response_message().ephemeral(true),
+            )
+        };
+        if let Err(error) = interaction.create_response(&ctx.http, response).await {
+            tracing::warn!(
+                interaction_id = interaction.id.get(),
+                in_place,
+                %error,
+                "Failed to send replay component response; sending ephemeral followup fallback"
+            );
+            interaction
+                .create_followup(&ctx.http, payload.into_followup())
+                .await?;
+        }
     }
     Ok(true)
 }
@@ -908,19 +1029,46 @@ async fn edit_deferred_replay_response(
     let poise::Context::Application(app_ctx) = ctx else {
         return Ok(());
     };
-    app_ctx
+    match app_ctx
         .interaction
-        .edit_response(ctx.http(), payload.into_edit())
+        .edit_response(ctx.http(), payload.clone().into_edit())
         .await
-        .map(|_| ())
-        .map_err(|error| {
+    {
+        Ok(_) => Ok(()),
+        Err(error) => {
             tracing::warn!(
                 command = "replay",
                 %error,
-                "Failed to edit deferred /replay response"
+                "Failed to edit deferred /replay response; clearing deferred state"
             );
-            BotError::from(error)
-        })
+            let fallback = ReplayPayload {
+                embed: make_error_embed(
+                    "replay",
+                    "Could not render this replay view. Please try again.",
+                ),
+                components: payload.components.clone(),
+                attachment: None,
+            };
+            if let Err(fallback_error) = app_ctx
+                .interaction
+                .edit_response(ctx.http(), fallback.into_edit())
+                .await
+            {
+                tracing::warn!(
+                    command = "replay",
+                    error = %fallback_error,
+                    "Minimal /replay edit failed; deleting deferred response"
+                );
+                let _ = app_ctx.interaction.delete_response(ctx.http()).await;
+            }
+            app_ctx
+                .interaction
+                .create_followup(ctx.http(), payload.into_followup())
+                .await
+                .map(|_| ())
+                .map_err(BotError::from)
+        }
+    }
 }
 
 /// View a past match replay or Riskgine (Beta, Experimental) analysis.
@@ -955,9 +1103,7 @@ pub async fn replay(
         return edit_deferred_replay_response(ctx, ReplayPayload::error("Invalid replay ID."))
             .await;
     }
-    let cached = load_replay(&ctx.data().service.paths, &gid, &chosen_id)
-        .ok()
-        .is_some_and(|replay| read_analysis(ctx.data(), &replay).is_some());
+    let cached = analysis_cached(ctx.data(), &gid, &chosen_id);
     if !cached {
         queue_replay_analysis(ctx.data(), &gid, &chosen_id);
     }
@@ -1292,5 +1438,43 @@ mod tests {
                 reconstruct_game_at(&replay, index).unwrap()
             );
         }
+    }
+
+    fn model_rows(builder_rows: &[serenity::CreateActionRow]) -> Vec<serenity::ActionRow> {
+        builder_rows
+            .iter()
+            .map(|row| serde_json::from_value(serde_json::to_value(row).unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn victory_and_scrubber_buttons_route_to_distinct_targets() {
+        let victory = model_rows(&victory_buttons("1", "r-1"));
+        let scrubber = model_rows(&replay_scrubber_buttons("1", "r-1", 5, 10));
+
+        assert!(!is_replay_viewer_source(false, &victory));
+        assert!(is_replay_viewer_source(false, &scrubber));
+        assert!(is_replay_viewer_source(true, &victory));
+    }
+
+    #[test]
+    fn replay_payload_response_message_carries_embed_components_and_attachment() {
+        let payload = ReplayPayload::turn(
+            serenity::CreateEmbed::new().title("Replay"),
+            vec![1, 2, 3],
+            "board.png".to_owned(),
+            replay_scrubber_buttons("1", "r-1", 0, 10),
+        );
+        let json = serde_json::to_value(payload.into_response_message()).unwrap();
+        assert_eq!(json["embeds"][0]["title"], "Replay");
+        assert_eq!(
+            json["components"][0]["components"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(json["attachments"][0]["filename"], "board.png");
+        assert_eq!(json["attachments"][0]["id"], 0);
     }
 }
