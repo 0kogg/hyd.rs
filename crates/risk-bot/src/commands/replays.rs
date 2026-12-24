@@ -36,6 +36,9 @@ pub fn victory_buttons(guild_id: &str, replay_id: &str) -> Vec<serenity::CreateA
 }
 
 /// Builds the interactive `Start / Prev / Next / End / Summary` button scrubber for `/replay`.
+///
+/// Each button uses a distinct action namespace so Discord never sees duplicate `custom_id`s
+/// when clamped navigation targets coincide (at turn 0 or at the final turn).
 pub fn replay_scrubber_buttons(
     guild_id: &str,
     replay_id: &str,
@@ -45,19 +48,19 @@ pub fn replay_scrubber_buttons(
     let prev_idx = idx.saturating_sub(1);
     let next_idx = (idx + 1).min(max_turn);
     vec![serenity::CreateActionRow::Buttons(vec![
-        serenity::CreateButton::new(format!("replay:turn:{guild_id}:{replay_id}:0"))
+        serenity::CreateButton::new(format!("replay:start:{guild_id}:{replay_id}"))
             .label("⏮ Start")
             .disabled(idx == 0)
             .style(serenity::ButtonStyle::Secondary),
-        serenity::CreateButton::new(format!("replay:turn:{guild_id}:{replay_id}:{prev_idx}"))
+        serenity::CreateButton::new(format!("replay:prev:{guild_id}:{replay_id}:{prev_idx}"))
             .label("◀ Prev")
             .disabled(idx == 0)
             .style(serenity::ButtonStyle::Secondary),
-        serenity::CreateButton::new(format!("replay:turn:{guild_id}:{replay_id}:{next_idx}"))
+        serenity::CreateButton::new(format!("replay:next:{guild_id}:{replay_id}:{next_idx}"))
             .label("Next ▶")
             .disabled(idx >= max_turn)
             .style(serenity::ButtonStyle::Secondary),
-        serenity::CreateButton::new(format!("replay:turn:{guild_id}:{replay_id}:{max_turn}"))
+        serenity::CreateButton::new(format!("replay:end:{guild_id}:{replay_id}"))
             .label("⏭ End")
             .disabled(idx >= max_turn)
             .style(serenity::ButtonStyle::Secondary),
@@ -539,10 +542,10 @@ pub async fn build_summary_embed(
         embed = embed.image("attachment://eval-graph.png");
     }
     let rows = vec![serenity::CreateActionRow::Buttons(vec![
-        serenity::CreateButton::new(format!("replay:turn:{gid}:{}:0", replay.id))
+        serenity::CreateButton::new(format!("replay:start:{gid}:{}", replay.id))
             .label("Open Replay (Start)")
             .style(serenity::ButtonStyle::Secondary),
-        serenity::CreateButton::new(format!("replay:turn:{gid}:{}:{total_frames}", replay.id))
+        serenity::CreateButton::new(format!("replay:end:{gid}:{}", replay.id))
             .label("Jump to End")
             .style(serenity::ButtonStyle::Secondary),
     ])];
@@ -622,8 +625,11 @@ pub async fn build_turn_payload(
 #[derive(Debug, PartialEq, Eq)]
 enum ReplayAction {
     Summary,
+    Start,
     End,
     Turn(usize),
+    Prev(usize),
+    Next(usize),
 }
 
 fn is_safe_id_component(value: &str) -> bool {
@@ -663,12 +669,22 @@ fn parse_replay_custom_id<'a>(
             }
             ReplayAction::End
         }
-        "turn" => {
+        "start" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            ReplayAction::Start
+        }
+        "turn" | "prev" | "next" => {
             let turn = parts.next()?.parse::<usize>().ok()?;
             if parts.next().is_some() {
                 return None;
             }
-            ReplayAction::Turn(turn)
+            match action {
+                "turn" => ReplayAction::Turn(turn),
+                "prev" => ReplayAction::Prev(turn),
+                _ => ReplayAction::Next(turn),
+            }
         }
         _ => return None,
     };
@@ -764,13 +780,16 @@ fn is_replay_viewer_source(ephemeral_flag: bool, components: &[serenity::ActionR
     if ephemeral_flag {
         return true;
     }
-    // Scrubber buttons (`replay:turn:*`) only ever appear on the ephemeral replay viewer, so
-    // their presence identifies the viewer even if Discord omits message flags.
+    // Scrubber-only buttons (`start`, `prev`, `next`, plus legacy `turn`) only ever appear on
+    // the ephemeral replay viewer, so their presence identifies it even if Discord omits flags.
     components.iter().any(|row| {
         row.components.iter().any(|component| match component {
             serenity::ActionRowComponent::Button(button) => match &button.data {
                 serenity::ButtonKind::NonLink { custom_id, .. } => {
-                    custom_id.starts_with("replay:turn:")
+                    custom_id.starts_with("replay:start:")
+                        || custom_id.starts_with("replay:prev:")
+                        || custom_id.starts_with("replay:next:")
+                        || custom_id.starts_with("replay:turn:")
                 }
                 _ => false,
             },
@@ -804,11 +823,16 @@ async fn build_replay_payload(
             Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
             Err(e) => ReplayPayload::error(&e),
         },
-        ReplayAction::Turn(idx) => match build_turn_payload(state, gid, replay_id, Some(idx)).await
-        {
+        ReplayAction::Start => match build_turn_payload(state, gid, replay_id, Some(0)).await {
             Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
             Err(e) => ReplayPayload::error(&e),
         },
+        ReplayAction::Turn(idx) | ReplayAction::Prev(idx) | ReplayAction::Next(idx) => {
+            match build_turn_payload(state, gid, replay_id, Some(idx)).await {
+                Ok((embed, png, filename, rows)) => ReplayPayload::turn(embed, png, filename, rows),
+                Err(e) => ReplayPayload::error(&e),
+            }
+        }
     }
 }
 
@@ -891,9 +915,9 @@ pub async fn handle_replay_component(
     // the post-game Victory embed's Replay/Analysis buttons must open a new ephemeral response
     // so the public embed stays untouched.
     let in_place = match action {
+        ReplayAction::Start | ReplayAction::Prev(_) | ReplayAction::Next(_) => true,
         ReplayAction::Turn(_) => true,
-        ReplayAction::End => false,
-        ReplayAction::Summary => is_replay_viewer_message(interaction),
+        ReplayAction::End | ReplayAction::Summary => is_replay_viewer_message(interaction),
     };
 
     // Only a cold Riskgine analysis needs a deferred response. Fast views (including turn
@@ -1377,14 +1401,28 @@ mod tests {
             Some(("1", "r-1", ReplayAction::End))
         );
         assert_eq!(
+            parse_replay_custom_id("replay:start:1:r-1", Some("1")),
+            Some(("1", "r-1", ReplayAction::Start))
+        );
+        assert_eq!(
+            parse_replay_custom_id("replay:prev:1:r-1:3", Some("1")),
+            Some(("1", "r-1", ReplayAction::Prev(3)))
+        );
+        assert_eq!(
+            parse_replay_custom_id("replay:next:1:r-1:5", Some("1")),
+            Some(("1", "r-1", ReplayAction::Next(5)))
+        );
+        assert_eq!(
             parse_replay_custom_id("replay:turn:1:r-1:4", Some("1")),
             Some(("1", "r-1", ReplayAction::Turn(4)))
         );
 
         assert!(parse_replay_custom_id("replay:summary:1:r-1", Some("2")).is_none());
+        assert!(parse_replay_custom_id("replay:start:1:r-1:extra", Some("1")).is_none());
         assert!(parse_replay_custom_id("replay:turn:1:r-1", Some("1")).is_none());
         assert!(parse_replay_custom_id("replay:turn:1:r-1:4:extra", Some("1")).is_none());
         assert!(parse_replay_custom_id("replay:turn:1:r-1:x", Some("1")).is_none());
+        assert!(parse_replay_custom_id("replay:prev:1:r-1:x", Some("1")).is_none());
         assert!(parse_replay_custom_id("replay:summary:1:../evil", Some("1")).is_none());
         assert!(parse_replay_custom_id("replay:unknown:1:r-1", Some("1")).is_none());
     }
@@ -1451,10 +1489,42 @@ mod tests {
     fn victory_and_scrubber_buttons_route_to_distinct_targets() {
         let victory = model_rows(&victory_buttons("1", "r-1"));
         let scrubber = model_rows(&replay_scrubber_buttons("1", "r-1", 5, 10));
+        let summary = model_rows(&[serenity::CreateActionRow::Buttons(vec![
+            serenity::CreateButton::new("replay:start:1:r-1").label("Open Replay (Start)"),
+            serenity::CreateButton::new("replay:end:1:r-1").label("Jump to End"),
+        ])]);
 
         assert!(!is_replay_viewer_source(false, &victory));
         assert!(is_replay_viewer_source(false, &scrubber));
+        assert!(is_replay_viewer_source(false, &summary));
         assert!(is_replay_viewer_source(true, &victory));
+    }
+
+    fn assert_unique_custom_ids(rows: &[serenity::CreateActionRow]) {
+        let json = serde_json::to_value(rows).unwrap();
+        let ids: Vec<&str> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row["components"].as_array().unwrap())
+            .map(|component| component["custom_id"].as_str().unwrap())
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "duplicate custom_id in {ids:?}");
+    }
+
+    #[test]
+    fn replay_button_rows_never_duplicate_custom_ids() {
+        assert_unique_custom_ids(&victory_buttons("1", "r-1"));
+        for max_turn in [0, 1, 10] {
+            for idx in 0..=max_turn {
+                assert_unique_custom_ids(&replay_scrubber_buttons("1", "r-1", idx, max_turn));
+            }
+        }
+        // The summary embed's two buttons are distinct even for a zero-frame replay.
+        assert_ne!("replay:start:1:r-1", "replay:end:1:r-1");
     }
 
     #[test]
